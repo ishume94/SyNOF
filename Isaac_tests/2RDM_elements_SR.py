@@ -6,7 +6,7 @@ from pysr import PySRRegressor
 from sklearn.model_selection import train_test_split
 import pandas as pd
 import os
-
+from natsort import natsorted
 import glob
 
 #R_values = np.linspace(0.5, 5.5, 10)
@@ -16,6 +16,8 @@ import glob
 file_n_list = [f for f in os.listdir('.') if f.endswith("_n.npy")]
 file_dab_list = [f for f in os.listdir('.') if f.endswith("_Dab.npy")]
 file_daa_list = [f for f in os.listdir('.') if f.endswith("_Daa.npy")]
+file_n_list = natsorted(file_n_list)
+file_dab_list = natsorted(file_dab_list)
 
 #file_n_list = [
 #    f for f in os.listdir('.')
@@ -60,12 +62,12 @@ end
 """
 # Learn equations
 model = PySRRegressor(
-    niterations=10,
-    populations=100,
+    niterations=50,
+    populations=30,
     maxsize=7,
     maxdepth=10,
     #complexity_of_constants=4,
-    elementwise_loss=elementwise_loss,
+    #elementwise_loss=elementwise_loss,
     binary_operators=["*"],#, "+", "-"],
     unary_operators=["sqrt"], #, "sqr(x)=x^2"], #, "omx(x)=1-x"],  # Custom operator
     #extra_sympy_mappings={"sqr": lambda x: x**2},
