@@ -177,31 +177,14 @@ def run_regression():
             binary_operators=["*"],
             unary_operators=["sqrt"],
         )
-        #print('n_data',X) 
-        #print('Dab_data',Dab_data)
-        #print('y_reshaped',y_reshaped.shape) 
-        #assert 0 
         model.fit(X, y_reshaped)
-        equations = []
-        for output_idx in range(n_outputs):
-            try:
-                #eq = model.sympy(output_idx)
-                eq = model.sympy([output_idx])
-                j, i = output_indices[output_idx]
-                equations.append([j, i, output_idx, eq])
-            except Exception as e:
-                j, i = output_indices[output_idx]
-                equations.append([j, i, f"Bababue: {str(e)}"])
-        equations_df = pd.DataFrame(equations, columns=['j', 'i', 'equation'])
-        equations_df.to_csv('pno5_eqs.csv',columns=['j', 'i', 'equation'])
-        return model, equations_df
+        return model
 
-    model1, equations = multi_output_symbolic_regression(n_data, Dab_data)
-    #df = eqs 
-    #df.to_csv(f'pno5_equations_{mol_name}.csv', index=False) 
-    return model1, equations
+    model1 = multi_output_symbolic_regression(n_data, Dab_data)
+    
+    return model1
 
 # ========== RUN BOTH ==========
 if __name__ == "__main__":
     run_files_organized()
-    model, results = run_regression()
+    model = run_regression()
