@@ -144,152 +144,290 @@ def unflatten_to_2rdm(vec, norb):
     return vec.reshape(norb, norb, norb, norb)
 
 #######################################################################################################
-#Functions for reducing number of targets from N^4 to n choose 2 through the symmetries of the 2-RDM
-#(antisymmetry within pairs and symmetry under (pq)<->(rs) exchange)
+#Functions for reducing number of targets from N^4 to (n choose 2)^2 through the symmetries of the 2-RDM
+#(antisymmetry within pairs)
 def _pair_list(norb):
     """All unordered orbital pairs (p<q)."""
-    return [(p, q) for p in range(norb) for q in range(p+1, norb)]
+    return [(p, q) for p in range(norb) for q in range(p, norb)]
 
-def _tri_upper_indices(M):
-    """Upper-triangular (including diag) indices for an MxM matrix."""
-    return np.triu_indices(M)
-
-def compress_2rdm_rhf(Gamma):
+def compress_2rdm_antisym_only(Gamma, enforce=False):
     """
-    Compress full 2-RDM (n,n,n,n) -> vector of length L = M*(M+1)//2,
-    where M = nC2 (pairs with p<q).
+    Compress to an M×M grid over unordered pairs (pq)×(rs).
+    If enforce=False, we *trust* Gamma and just sample Γ[p,q,r,s].
+    If enforce=True, we project each block onto the antisymmetric subspace.
     """
     n = Gamma.shape[0]
     pairs = _pair_list(n)
     M = len(pairs)
-    G = np.zeros((M, M), dtype=Gamma.dtype)
+    G = np.empty((M, M), dtype=Gamma.dtype)
+    # This option is not neccessary for FCI wavefunctions, but useful for other methods that may not produce perfectly antisymmetric 2-RDMs.
+    if enforce:
+        for A, (p, q) in enumerate(pairs):
+            for B, (r, s) in enumerate(pairs):
+                G[A, B] = 0.25 * (
+                    Gamma[p, q, r, s]
+                  - Gamma[q, p, r, s]
+                  - Gamma[p, q, s, r]
+                  + Gamma[q, p, s, r]
+                )
+    else:
+        for A, (p, q) in enumerate(pairs):
+            for B, (r, s) in enumerate(pairs):
+                G[A, B] = Gamma[p, q, r, s]
 
-    # Fill only upper triangle, mirror to keep G symmetric.
-    for A, (p, q) in enumerate(pairs):
-        for B in range(A, M):
-            r, s = pairs[B]
-            # antisymmetrize just in case Gamma isn't perfectly antisymmetric
-            val = 0.25 * (
-                Gamma[p, q, r, s]
-              - Gamma[q, p, r, s]
-              - Gamma[p, q, s, r]
-              + Gamma[q, p, s, r]
-            )
-            G[A, B] = val
-            if B != A:
-                G[B, A] = val
+    return G.ravel(), pairs, M
 
-    iu = _tri_upper_indices(M)
-    vec = G[iu]
-    return vec, pairs, iu  # keep pairs/iu to expand later
-
-def expand_2rdm_rhf(vec, norb, pairs=None, iu=None):
+def expand_2rdm_antisym_only(vec, norb, pairs, M=None):
     """
-    Expand compressed vector back to full 2-RDM (n,n,n,n), enforcing
-    antisymmetry within pairs and symmetry under (pq)<->(rs).
+    Inverse of compress_2rdm_antisym_only (numeric).
+    vec: (M*M,) row-major over (A,B), where A,B index pairs with p<q and r<s.
+    Returns: Gamma (n,n,n,n) with antisymmetry enforced within each pair only.
     """
-    if pairs is None:
-        pairs = _pair_list(norb)
-    if iu is None:
-        iu = _tri_upper_indices(len(pairs))
-
-    M = len(pairs)
-    # Rebuild symmetric MxM matrix of pair-pair blocks
-    G = np.zeros((M, M), dtype=float)
-    G[iu] = vec
-    # mirror to lower tri (diag preserved)
-    G = G + G.T - np.diag(np.diag(G))
-
-    # Expand to full tensor
+    if M is None:
+        M = len(pairs)
+    G = vec.reshape(M, M)
     Gamma = np.zeros((norb, norb, norb, norb), dtype=float)
+
     for A, (p, q) in enumerate(pairs):
         for B, (r, s) in enumerate(pairs):
             v = G[A, B]
-            # (pq | rs) block with antisymmetry in each pair
+            # Fill the 4 elements related by antisymmetry in each pair:
             Gamma[p, q, r, s] += v
             Gamma[q, p, r, s] -= v
             Gamma[p, q, s, r] -= v
             Gamma[q, p, s, r] += v
     return Gamma
 
-def compress_batch_2rdm_rhf(Gammas):
+def antisymmetry_violation(Gamma):
+    """Max absolute violations of the three antisymmetry identities. Useful for checkups and other methods rather than FCI."""
+    a = np.max(np.abs(Gamma + np.swapaxes(Gamma, 0, 1)))             # Γ_{pq,rs} + Γ_{qp,rs}
+    b = np.max(np.abs(Gamma + np.swapaxes(Gamma, 2, 3)))             # Γ_{pq,rs} + Γ_{pq,sr}
+    c = np.max(np.abs(Gamma - np.transpose(Gamma, (1,0,3,2))))       # Γ_{pq,rs} - Γ_{qp,sr}
+    return a, b, c
+
+def compress_batch_2rdm_antisym_only(Gammas):
     """
-    Stack version: (N, n, n, n, n) -> (N, L)
+    Batch compress: (N, n, n, n, n) -> (N, M*M), plus pairs and M.
     """
     N, n = Gammas.shape[0], Gammas.shape[1]
     pairs = _pair_list(n)
     M = len(pairs)
-    iu = _tri_upper_indices(M)
-    L = len(iu[0])
-
-    Y = np.empty((N, L), dtype=float)
+    Y = np.empty((N, M*M), dtype=float)
     for k in range(N):
-        Y[k], _, _ = compress_2rdm_rhf(Gammas[k])
-    return Y, pairs, iu
+        Y[k], _, _ = compress_2rdm_antisym_only(Gammas[k])
+    return Y, pairs, M
 
-def expand_batch_2rdm_rhf(V, norb, pairs, iu):
+def expand_batch_2rdm_antisym_only(V, norb, pairs, M=None):
     """
-    Inverse of compress_batch_2rdm_rhf: (N, L) -> (N, n, n, n, n).
+    Batch expand: (N, M*M) -> (N, n, n, n, n).
     """
+    if M is None:
+        M = len(pairs)
     N = V.shape[0]
     T = np.empty((N, norb, norb, norb, norb), dtype=float)
     for k in range(N):
-        T[k] = expand_2rdm_rhf(V[k], norb, pairs=pairs, iu=iu)
+        T[k] = expand_2rdm_antisym_only(V[k], norb, pairs, M=M)
     return T
 
+#Check within a colab if the antisymmetry is satisfied for different methods with this function.
+def check_pair_antisymmetry(Gamma, atol=1e-8):
+    """Quick sanity check of antisymmetry-only constraints."""
+    n = Gamma.shape[0]
+    ok = True
+    for p in range(n):
+        for q in range(n):
+            for r in range(n):
+                for s in range(n):
+                    if not (abs(Gamma[p,q,r,s] + Gamma[q,p,r,s]) < atol and
+                            abs(Gamma[p,q,r,s] + Gamma[p,q,s,r]) < atol and
+                            abs(Gamma[p,q,r,s] - Gamma[q,p,s,r]) < atol):
+                        ok = False
+                        break
+    return ok
+
 def _best_eq_str(model, i):
-    """Robustly fetch the best equation (as a string) for output i from PySR."""
-    # Preferred API
+
     try:
         row = model.get_best(i)
-        # row may be a pandas Series or dict-like
         if hasattr(row, "to_dict"):
             row = row.to_dict()
         return str(row.get("sympy_format") or row.get("equation") or row)
     except Exception:
-        pass
-    # Fallback to .equations_
-    eqs = model.equations_
-    df_i = eqs[i] if isinstance(eqs, list) else eqs
-    row = df_i.sort_values("loss").iloc[0]
-    return str(row["sympy_format"] if "sympy_format" in row else row.get("equation", row))
+        eqs = model.equations_
+        df_i = eqs[i] if isinstance(eqs, list) else eqs
+        row = df_i.sort_values("loss").iloc[0]
+        return str(row["sympy_format"] if "sympy_format" in row else row.get("equation", row))
 
-def best_equations_pair_matrix(model, pairs, iu):
+def best_equations_pair_grid(model, M):
     """
-    Build an MxM symmetric matrix of best equations for the compressed targets.
-    pairs: list of (p,q) with p<q. iu: np.triu_indices(M) used in compression.
-    Returns: G_eq of shape (M, M), dtype=object (strings).
+    Return an MxM grid of best equations, row-major mapping to outputs 0..M*M-1.
     """
-    M = len(pairs)
-    L = len(iu[0])  # number of compressed targets (upper triangle incl. diag)
-    # Get best equation string for each compressed output
-    eq_list = [_best_eq_str(model, i) for i in range(L)]
-    # Fill symmetric matrix
+
     G_eq = np.empty((M, M), dtype=object)
-    G_eq[:] = ""
-    for k, (a, b) in enumerate(zip(iu[0], iu[1])):
-        expr = eq_list[k]
-        G_eq[a, b] = expr
-        G_eq[b, a] = expr  # symmetry under pair exchange
+    for i in range(M*M):
+        A, B = divmod(i, M)  # row-major mapping
+        G_eq[A, B] = _best_eq_str(model, i)
     return G_eq
 
-def expand_equations_to_2rdm(G_eq, norb, pairs):
+def expand_equations_to_2rdm_antisym_only(G_eq, norb, pairs):
     """
-    Expand the pair–pair equation matrix into a full 2-RDM equation tensor.
-    Returns: eq_tensor of shape (norb, norb, norb, norb), dtype=object (strings).
-    Antisymmetry in (p<->q) and (r<->s) is enforced with the correct signs.
+    Expand to a full (n,n,n,n) tensor of strings enforcing ONLY pair antisymmetry.
     """
     eq = np.empty((norb, norb, norb, norb), dtype=object)
     eq[:] = "0"
+    M = len(pairs)
+    assert G_eq.shape == (M, M)
     for A, (p, q) in enumerate(pairs):
         for B, (r, s) in enumerate(pairs):
             base = f"({G_eq[A, B]})"
-            # Fill the 4 permutations of each antisymmetric pair block:
             eq[p, q, r, s] = base
             eq[q, p, r, s] = f"-{base}"
             eq[p, q, s, r] = f"-{base}"
             eq[q, p, s, r] = base
     return eq
+# Failed attempt to include pair exchange symmetry as well. Review pyscf ordering of 2-RDM elements.
+#  https://pyscf.org/_modules/pyscf/fci/rdm.html
+# def _tri_upper_indices(M):
+#     """Upper-triangular (including diag) indices for an MxM matrix."""
+#     return np.triu_indices(M)
+
+# def compress_2rdm_rhf(Gamma):
+#     """
+#     Compress full 2-RDM (n,n,n,n) -> vector of length L = M*(M+1)//2,
+#     where M = nC2 (pairs with p<q).
+#     """
+#     n = Gamma.shape[0]
+#     pairs = _pair_list(n)
+#     M = len(pairs)
+#     G = np.zeros((M, M), dtype=Gamma.dtype)
+
+#     # Fill only upper triangle, mirror to keep G symmetric.
+#     for A, (p, q) in enumerate(pairs):
+#         for B in range(A, M):
+#             r, s = pairs[B]
+#             # antisymmetrize just in case Gamma isn't perfectly antisymmetric
+#             # Check later in case that we don't need this for the FCI wavefunction, but useful for other methods.
+#             val = 0.25 * (
+#                 Gamma[p, q, r, s]
+#               - Gamma[q, p, r, s]
+#               - Gamma[p, q, s, r]
+#               + Gamma[q, p, s, r]
+#             )
+#             G[A, B] = val
+#             if B != A:
+#                 G[B, A] = val
+
+#     iu = _tri_upper_indices(M)
+#     vec = G[iu]
+#     return vec, pairs, iu  # keep pairs/iu to expand later
+
+# def expand_2rdm_rhf(vec, norb, pairs=None, iu=None):
+#     """
+#     Expand compressed vector back to full 2-RDM (n,n,n,n), enforcing
+#     antisymmetry within pairs and symmetry under (pq)<->(rs).
+#     """
+#     if pairs is None:
+#         pairs = _pair_list(norb)
+#     if iu is None:
+#         iu = _tri_upper_indices(len(pairs))
+
+#     M = len(pairs)
+#     # Rebuild symmetric MxM matrix of pair-pair blocks
+#     G = np.zeros((M, M), dtype=float)
+#     G[iu] = vec
+#     # mirror to lower tri (diag preserved)
+#     G = G + G.T - np.diag(np.diag(G))
+
+#     # Expand to full tensor
+#     Gamma = np.zeros((norb, norb, norb, norb), dtype=float)
+#     for A, (p, q) in enumerate(pairs):
+#         for B, (r, s) in enumerate(pairs):
+#             v = G[A, B]
+#             # (pq | rs) block with antisymmetry in each pair
+#             Gamma[p, q, r, s] += v
+#             Gamma[q, p, r, s] -= v
+#             Gamma[p, q, s, r] -= v
+#             Gamma[q, p, s, r] += v
+#     return Gamma
+
+# def compress_batch_2rdm_rhf(Gammas):
+#     """
+#     Stack version: (N, n, n, n, n) -> (N, L)
+#     """
+#     N, n = Gammas.shape[0], Gammas.shape[1]
+#     pairs = _pair_list(n)
+#     M = len(pairs)
+#     iu = _tri_upper_indices(M)
+#     L = len(iu[0])
+
+#     Y = np.empty((N, L), dtype=float)
+#     for k in range(N):
+#         Y[k], _, _ = compress_2rdm_rhf(Gammas[k])
+#     return Y, pairs, iu
+
+# def expand_batch_2rdm_rhf(V, norb, pairs, iu):
+#     """
+#     Inverse of compress_batch_2rdm_rhf: (N, L) -> (N, n, n, n, n).
+#     """
+#     N = V.shape[0]
+#     T = np.empty((N, norb, norb, norb, norb), dtype=float)
+#     for k in range(N):
+#         T[k] = expand_2rdm_rhf(V[k], norb, pairs=pairs, iu=iu)
+#     return T
+
+# def _best_eq_str(model, i):
+#     """Robustly fetch the best equation (as a string) for output i from PySR."""
+#     # Preferred API
+#     try:
+#         row = model.get_best(i)
+#         # row may be a pandas Series or dict-like
+#         if hasattr(row, "to_dict"):
+#             row = row.to_dict()
+#         return str(row.get("sympy_format") or row.get("equation") or row)
+#     except Exception:
+#         pass
+#     # Fallback to .equations_
+#     eqs = model.equations_
+#     df_i = eqs[i] if isinstance(eqs, list) else eqs
+#     row = df_i.sort_values("loss").iloc[0]
+#     return str(row["sympy_format"] if "sympy_format" in row else row.get("equation", row))
+
+# def best_equations_pair_matrix(model, pairs, iu):
+#     """
+#     Build an MxM symmetric matrix of best equations for the compressed targets.
+#     pairs: list of (p,q) with p<q. iu: np.triu_indices(M) used in compression.
+#     Returns: G_eq of shape (M, M), dtype=object (strings).
+#     """
+#     M = len(pairs)
+#     L = len(iu[0])  # number of compressed targets (upper triangle incl. diag)
+#     # Get best equation string for each compressed output
+#     eq_list = [_best_eq_str(model, i) for i in range(L)]
+#     # Fill symmetric matrix
+#     G_eq = np.empty((M, M), dtype=object)
+#     G_eq[:] = ""
+#     for k, (a, b) in enumerate(zip(iu[0], iu[1])):
+#         expr = eq_list[k]
+#         G_eq[a, b] = expr
+#         G_eq[b, a] = expr  # symmetry under pair exchange
+#     return G_eq
+
+# def expand_equations_to_2rdm(G_eq, norb, pairs):
+#     """
+#     Expand the pair–pair equation matrix into a full 2-RDM equation tensor.
+#     Returns: eq_tensor of shape (norb, norb, norb, norb), dtype=object (strings).
+#     Antisymmetry in (p<->q) and (r<->s) is enforced with the correct signs.
+#     """
+#     eq = np.empty((norb, norb, norb, norb), dtype=object)
+#     eq[:] = "0"
+#     for A, (p, q) in enumerate(pairs):
+#         for B, (r, s) in enumerate(pairs):
+#             base = f"({G_eq[A, B]})"
+#             # Fill the 4 permutations of each antisymmetric pair block:
+#             eq[p, q, r, s] = base
+#             eq[q, p, r, s] = f"-{base}"
+#             eq[p, q, s, r] = f"-{base}"
+#             eq[q, p, s, r] = base
+#     return eq
 
 ###############################################################################
 def run_files_organized():
@@ -420,7 +558,7 @@ def run_regression():
     assert n_data.shape[1] == norb, "Occupations length must match norb"
 
     #y_reshaped = rdm2_no_data.reshape(n_samples, norb**4)
-    Y_symm, pairs, iu = compress_batch_2rdm_rhf(rdm2_no_data)
+    Y_symm, pairs, M = compress_batch_2rdm_antisym_only(rdm2_no_data) 
     # keep an index map just in case
     idx_map = list(np.ndindex(norb, norb, norb, norb))  # linear -> (p,q,r,s)
 
@@ -438,12 +576,12 @@ def run_regression():
 
     model = multi_output_symbolic_regression(n_data, Y_symm)
     # 1) Numeric predictions on training (or new) X: Very important to calculate errors with the final results!!
-    Yhat_comp = model.predict(n_data)                           # (N, L)
-    rdm2_pred = expand_batch_2rdm_rhf(Yhat_comp, n_data.shape[1], pairs, iu)
+    Yhat_comp = model.predict(n_data)  # (N, M*M)
+    rdm2_pred = expand_batch_2rdm_antisym_only(Yhat_comp, n_data.shape[1], pairs, M)
     
     #Symbolic best-fit formulas for each (p,q,r,s):
-    G_eq = best_equations_pair_matrix(model, pairs, iu)
-    eq_tensor = expand_equations_to_2rdm(G_eq, norb, pairs)
+    G_eq = best_equations_pair_grid(model, M)                 # (M, M)
+    eq_tensor = expand_equations_to_2rdm_antisym_only(G_eq, n_data.shape[1], pairs)
     #eq_tensor = best_equations_tensor(model, norb)           # shape: (norb, norb, norb, norb)
 
     return model, Yhat_comp, rdm2_pred, eq_tensor
