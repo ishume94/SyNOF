@@ -134,7 +134,7 @@ except ValueError:
 
 # Scan settings
 R_values = np.linspace(0.1, 5.0, points)  # Angstrom
-BASIS = "6-311g"
+BASIS = "6-31g"
 
 def get_molecule_name(template):
     return "H2"
