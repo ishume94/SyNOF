@@ -147,7 +147,7 @@ def run_files_organized():
     total_new_files = 0
 
     for R in R_values:
-        filename = f"{mol_name}_{R:.2f}".replace(".", "_")
+        filename = f"{mol_name}_{R:.4f}".replace(".", "_")
         molecule_folder = os.path.join(main_results_folder, filename)
         os.makedirs(molecule_folder, exist_ok=True)
 
