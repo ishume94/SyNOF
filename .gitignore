@@ -3,3 +3,5 @@ Tests/outputs
 Tests/datasets
 Tests/*.dat
 *.log
+H2*
+outputs*
