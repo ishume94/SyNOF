@@ -4,4 +4,7 @@ Tests/datasets
 Tests/*.dat
 *.log
 H2*
+He*
+*_calculations
 outputs*
+*.npy
