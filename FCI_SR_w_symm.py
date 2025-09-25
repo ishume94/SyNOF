@@ -69,7 +69,8 @@ rdm1_no = U.conj().T @ rdm1_mo @ U   # should be ~ diagonal with 'occ'
 # so Γ_NO[i j k l] = U*_[p i] U*_[q j] Γ_MO[p q r s] U_[r k] U_[s l].
 rdm2_no = np.einsum('pi,qj,pqrs,rk,sl->ijkl', U.conj(), U.conj(), rdm2_mo, U, U, optimize=True)
 #Need to double check this expression!!!
-
+tol = 1e-8
+rdm2_no[np.abs(rdm2_no) < tol] = 0.0
 # --- Natural orbital coefficients in AO basis ---
 # RHF MO coeffs are C_MO; NOs in AO basis are C_NO = C_MO @ U
 C_mo = mf.mo_coeff
