@@ -26,8 +26,8 @@ spin = multiplicity - 1          # number of unpaired electrons
 mol = gto.Mole()
 mol.build(
     atom = f"""
-He  0.000000  0.000000  0.000000
-He  0.000000  0.000000  {R}
+Be  0.000000  0.000000  0.000000
+Be  0.000000  0.000000  {R}
 """,
     unit = "Angstrom",
     charge = charge,
@@ -69,7 +69,7 @@ rdm1_no = U.conj().T @ rdm1_mo @ U   # should be ~ diagonal with 'occ'
 # so Γ_NO[i j k l] = U*_[p i] U*_[q j] Γ_MO[p q r s] U_[r k] U_[s l].
 rdm2_no = np.einsum('pi,qj,pqrs,rk,sl->ijkl', U.conj(), U.conj(), rdm2_mo, U, U, optimize=True)
 #Need to double check this expression!!!
-tol = 1e-8
+tol = 1e-10
 rdm2_no[np.abs(rdm2_no) < tol] = 0.0
 # --- Natural orbital coefficients in AO basis ---
 # RHF MO coeffs are C_MO; NOs in AO basis are C_NO = C_MO @ U
@@ -135,11 +135,11 @@ except ValueError:
     raise SystemExit(1)
 
 # Scan settings
-R_values = np.linspace(0.1, 5.0, points)  # Angstrom
-BASIS = "6-31g"
+R_values = np.linspace(0.4, 5.0, points)  # Angstrom
+BASIS = "sto-3g"
 
 def get_molecule_name(template):
-    return "He2symm"
+    return "Be2symm"
 
 def unflatten_to_2rdm(vec, norb):
     return vec.reshape(norb, norb, norb, norb)
