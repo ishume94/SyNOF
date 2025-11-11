@@ -27,8 +27,8 @@ spin = multiplicity - 1          # number of unpaired electrons
 mol = gto.Mole()
 mol.build(
     atom = f"""
-H  0.000000  0.000000  0.000000
-H  0.000000  0.000000  {R}
+Be  0.000000  0.000000  0.000000
+Be  0.000000  0.000000  {R}
 """,
     unit = "Angstrom",
     charge = charge,
@@ -138,10 +138,10 @@ except ValueError:
 
 # Scan settings
 R_values = np.linspace(0.5, 5.0, points)  # Angstrom
-BASIS = "6-31g"
+BASIS = "sto-3g" # Basis set "6-31g" "sto-3g"
 
 def get_molecule_name(template):
-    return "H2"
+    return "Be2"
 
 def unflatten_to_2rdm(vec, norb):
     return vec.reshape(norb, norb, norb, norb)
@@ -281,9 +281,9 @@ def run_regression():
         model = PySRRegressor(
             niterations=50,
             populations=30,
-            maxsize=7,
-            maxdepth=10,
-            binary_operators=["*"],
+            maxsize=14,
+            maxdepth=20,
+            binary_operators=["*","+", "-", "/"],
             unary_operators=["sqrt"],
         )
         model.fit(X, Y)  # X: (n_samples, norb), Y: (n_samples, norb**4)
