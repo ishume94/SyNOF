@@ -6,6 +6,7 @@ import signal
 from pyscf import gto, scf, fci
 from natsort import natsorted
 import pandas as pd
+import matplotlib.pyplot as plt
 from pysr import PySRRegressor
 
 # ========== FullCI-RDM generation RHF reference ==========
@@ -26,8 +27,8 @@ spin = multiplicity - 1          # number of unpaired electrons
 mol = gto.Mole()
 mol.build(
     atom = f"""
-He  0.000000  0.000000  0.000000
-He  0.000000  0.000000  {R}
+H  0.000000  0.000000  0.000000
+H  0.000000  0.000000  {R}
 """,
     unit = "Angstrom",
     charge = charge,
@@ -136,11 +137,11 @@ except ValueError:
     raise SystemExit(1)
 
 # Scan settings
-R_values = np.linspace(0.1, 5.0, points)  # Angstrom
+R_values = np.linspace(0.5, 5.0, points)  # Angstrom
 BASIS = "6-31g"
 
 def get_molecule_name(template):
-    return "He2"
+    return "H2"
 
 def unflatten_to_2rdm(vec, norb):
     return vec.reshape(norb, norb, norb, norb)
@@ -295,6 +296,288 @@ def run_regression():
     eq_tensor = best_equations_tensor(model, norb)           # shape: (norb, norb, norb, norb)
 
     return model, Yhat_tensor, eq_tensor
+############ For analysis:
+# ================== Post-processing helpers ==================
+
+def _parse_R_from_folder(folder, mol_name):
+    """
+    In run_files_organized we name folders as:
+        f"{mol_name}_{R:.4f}".replace('.', '_')
+    This reverses that.
+    """
+    prefix = mol_name + "_"
+    if not folder.startswith(prefix):
+        raise ValueError(f"Cannot parse R from folder name '{folder}'")
+    s = folder[len(prefix):]        # e.g. "0_8000"
+    parts = s.split("_")
+    if len(parts) >= 2:
+        R_str = parts[0] + "." + parts[1]
+    else:
+        R_str = s.replace("_", ".")
+    return float(R_str)
+
+
+def _build_mol(R, mol_name, basis):
+    """Assumes a homonuclear diatomic X2 along z."""
+    atom_sym = "".join([c for c in mol_name if c.isalpha()])
+    return gto.M(
+        atom=f"{atom_sym} 0.0 0.0 0.0; {atom_sym} 0.0 0.0 {R}",
+        basis=basis,
+        charge=0,
+        spin=0,
+        verbose=0,
+    )
+
+
+def _build_integrals_no(R, C_no, mol_name, basis):
+    """
+    Build one- and two-electron integrals in the natural orbital basis.
+    C_no: (nao, norb) AO->NO
+    Returns: E_nuc, h1_no[p,q], eri_no[p,q,r,s]
+    """
+    mol = _build_mol(R, mol_name, basis)
+
+    h_core_ao = mol.intor("int1e_kin") + mol.intor("int1e_nuc")  # (nao, nao)
+    eri_ao = mol.intor("int2e")                                  # (nao, nao, nao, nao)
+    E_nuc = mol.energy_nuc()
+
+    h1_no = C_no.T @ h_core_ao @ C_no
+    eri_no = np.einsum(
+        "pi,qj,rk,sl,pqrs->ijkl",
+        C_no, C_no, C_no, C_no, eri_ao,
+        optimize=True,
+    )
+
+    return E_nuc, h1_no, eri_no
+
+
+def _energy_from_rdm(E_nuc, h1_no, eri_no, rdm1_no, rdm2_no):
+    """
+    Energy from spin-summed 1-RDM and 2-RDM in spatial NO basis:
+    E = E_nuc + Σ_pq h_pq γ_pq + 1/2 Σ_pqrs (pq|rs) Γ_pqrs
+    """
+    one_e = np.einsum("pq,pq->", h1_no, rdm1_no)
+    two_e = 0.5 * np.einsum("pqrs,pqrs->", eri_no, rdm2_no)
+    return E_nuc + one_e + two_e
+
+
+def compute_energy_from_fci_2rdm(basis=BASIS):
+    """
+    For each geometry:
+      - load FCI 2-RDM (NO basis), 1-RDM (NO basis), C_no, and reference energies
+      - compute energy from (rdm1_no, rdm2_no)
+    Returns:
+      R           : (n,) geometry values
+      E_fci_ref   : (n,) FCI energies from PySCF (as saved)
+      E_from_2rdm : (n,) energies reconstructed from FCI RDMs
+    """
+    mol_name = get_molecule_name(TEMPLATE)
+    base = f"{mol_name}_calculations"
+
+    rdm2_files = []
+    rdm1_files = []
+    Cno_files = []
+    E_files = []
+
+    for root, _, files in os.walk(base):
+        for f in files:
+            path = os.path.join(root, f)
+            if f.endswith("_rdm2_no.npy"):
+                rdm2_files.append(path)
+            elif f.endswith("_rdm1_no.npy"):
+                rdm1_files.append(path)
+            elif f.endswith("_C_no.npy"):
+                Cno_files.append(path)
+            elif f.endswith("_energies.npy"):
+                E_files.append(path)
+
+    rdm2_files = natsorted(rdm2_files)
+    rdm1_files = natsorted(rdm1_files)
+    Cno_files  = natsorted(Cno_files)
+    E_files    = natsorted(E_files)
+
+    assert len(rdm2_files) == len(rdm1_files) == len(Cno_files) == len(E_files), \
+        "Mismatch in number of data files per geometry."
+
+    R_list = []
+    E_fci_ref = []
+    E_from_2rdm = []
+
+    for f_rdm2, f_rdm1, f_Cno, f_E in zip(rdm2_files, rdm1_files, Cno_files, E_files):
+        folder = os.path.basename(os.path.dirname(f_rdm2))
+        R = _parse_R_from_folder(folder, mol_name)
+
+        rdm2_no = np.load(f_rdm2)
+        rdm1_no = np.load(f_rdm1)
+        C_no = np.load(f_Cno)
+        E_arr = np.load(f_E)  # [E_rhf, E_fci]
+
+        E_nuc, h1_no, eri_no = _build_integrals_no(R, C_no, mol_name, basis)
+        E_rec = _energy_from_rdm(E_nuc, h1_no, eri_no, rdm1_no, rdm2_no)
+
+        R_list.append(R)
+        E_fci_ref.append(float(E_arr[1]))
+        E_from_2rdm.append(E_rec)
+
+    return (
+        np.array(R_list),
+        np.array(E_fci_ref),
+        np.array(E_from_2rdm),
+    )
+
+
+def compute_energy_from_predicted_2rdm(Yhat_tensor, basis=BASIS):
+    """
+    For each geometry i:
+      - use predicted 2-RDM: Yhat_tensor[i]
+      - use saved NO occupations (spin-summed) as diagonal 1-RDM in NO basis
+      - use corresponding C_no to build integrals
+    Returns:
+      R           : (n,)
+      E_pred      : (n,)
+    """
+    mol_name = get_molecule_name(TEMPLATE)
+    base = f"{mol_name}_calculations"
+
+    occ_files = []
+    Cno_files = []
+
+    for root, _, files in os.walk(base):
+        for f in files:
+            path = os.path.join(root, f)
+            if f.endswith("_occ_spin_summed.npy"):
+                occ_files.append(path)
+            elif f.endswith("_C_no.npy"):
+                Cno_files.append(path)
+
+    occ_files = natsorted(occ_files)
+    Cno_files = natsorted(Cno_files)
+
+    n_samples = Yhat_tensor.shape[0]
+    assert len(occ_files) == len(Cno_files) == n_samples, \
+        "Mismatch between prediction count and available occupation/C_no files."
+
+    R_list = []
+    E_pred = []
+
+    for i, (f_occ, f_Cno) in enumerate(zip(occ_files, Cno_files)):
+        folder = os.path.basename(os.path.dirname(f_occ))
+        R = _parse_R_from_folder(folder, mol_name)
+
+        occ = np.load(f_occ)        # spin-summed occupations [0..2]
+        C_no = np.load(f_Cno)
+        rdm1_no_pred = np.diag(occ) # natural orbital basis
+
+        rdm2_no_pred = Yhat_tensor[i]
+
+        E_nuc, h1_no, eri_no = _build_integrals_no(R, C_no, mol_name, basis)
+        E_val = _energy_from_rdm(E_nuc, h1_no, eri_no, rdm1_no_pred, rdm2_no_pred)
+
+        R_list.append(R)
+        E_pred.append(E_val)
+
+    return np.array(R_list), np.array(E_pred)
+
+
+def compute_frobenius_diff(Yhat_tensor):
+    """
+    Frobenius norm || Γ_FCI - Γ_pred ||_F at each geometry.
+    Assumes:
+      - FCI 2-RDMs in NO basis saved as *_rdm2_no.npy
+      - Yhat_tensor aligned with the same sorted geometry order.
+    Returns:
+      R        : (n,)
+      diff_F   : (n,)
+    """
+    mol_name = get_molecule_name(TEMPLATE)
+    base = f"{mol_name}_calculations"
+
+    rdm2_files = []
+    for root, _, files in os.walk(base):
+        for f in files:
+            if f.endswith("_rdm2_no.npy"):
+                rdm2_files.append(os.path.join(root, f))
+
+    rdm2_files = natsorted(rdm2_files)
+    rdm2_fci = np.array([np.load(f) for f in rdm2_files])
+
+    assert rdm2_fci.shape == Yhat_tensor.shape, \
+        "Shape mismatch between FCI and predicted 2-RDM tensors."
+
+    R_list = []
+    diff_list = []
+
+    for i, f_rdm2 in enumerate(rdm2_files):
+        folder = os.path.basename(os.path.dirname(f_rdm2))
+        R = _parse_R_from_folder(folder, mol_name)
+        R_list.append(R)
+
+        diff = rdm2_fci[i] - Yhat_tensor[i]
+        diff_list.append(np.linalg.norm(diff))
+
+    return np.array(R_list), np.array(diff_list)
+
+
+def plot_energies_and_frobenius(Yhat_tensor, basis=BASIS):
+    """
+    Produces:
+      (1) E_FCI(R), E_from_FCI_2RDM(R), E_from_pred_2RDM(R)
+      (2) Frobenius norm difference vs R
+    """
+    R_fci, E_fci_ref, E_from_2rdm = compute_energy_from_fci_2rdm(basis=basis)
+    R_pred, E_pred = compute_energy_from_predicted_2rdm(Yhat_tensor, basis=basis)
+    R_frob, frob = compute_frobenius_diff(Yhat_tensor)
+
+    # Basic consistency check (same grid)
+    assert np.allclose(R_fci, R_pred) and np.allclose(R_fci, R_frob), \
+        "Inconsistent R grids between datasets."
+
+    # Plot 1: energies
+    plt.figure()
+    plt.plot(R_fci, E_fci_ref, label="E(FCI) from PySCF")
+    #plt.plot(R_fci, E_from_2rdm, "--", label="E from FCI 2-RDM (NO)")
+    plt.plot(R_fci, E_pred, "--", label="E from predicted 2-RDM")
+    plt.xlabel("R (Å)")
+    plt.ylabel("Energy (Hartree)")
+    plt.legend()
+    plt.tight_layout()
+    plt.savefig("energies_comparison.png", dpi=300)
+
+    # Plot 2: Frobenius norm
+    plt.figure()
+    plt.plot(R_frob, frob)
+    plt.xlabel("R (Å)")
+    plt.ylabel(r"$\|\Gamma_{\mathrm{FCI}} - \Gamma_{\mathrm{pred}}\|_F$")
+    plt.tight_layout()
+    plt.savefig("frobenius_comparison.png", dpi=300)
+
+    # Plot 3: Sanity Check (2RDM from FCI in NO calculated energy vs FCI energy)
+    plt.figure()
+    plt.plot(R_fci, E_fci_ref, label="E(FCI) from PySCF")
+    plt.plot(R_fci, E_from_2rdm, "--", label="E from FCI 2-RDM (NO)")
+    plt.xlabel("R (Å)")
+    plt.ylabel("Energy (Hartree)")
+    plt.legend()
+    plt.tight_layout()
+    plt.savefig("Sanity_Check.png", dpi=300)
+
+    plt.figure()
+    plt.plot(R_fci, np.abs(E_fci_ref-E_pred), label="|E(FCI) - E(pred)|")
+    plt.xlabel("R (Å)")
+    plt.ylabel("Error (Hartree)")
+    plt.yscale("log")
+    plt.legend()
+    plt.tight_layout()
+    plt.savefig("Errors.png", dpi=300)
+
+    plt.figure()
+    plt.plot(R_fci, np.abs(E_fci_ref-E_from_2rdm), label="|E(FCI) - E(2RDM_{NO})|")
+    plt.xlabel("R (Å)")
+    plt.ylabel("Error (Hartree)")
+    plt.yscale("log")
+    plt.legend()
+    plt.tight_layout()
+    plt.savefig("Error-Sanity.png", dpi=300)
 
 if __name__ == "__main__":
     run_files_organized()
@@ -306,4 +589,5 @@ if __name__ == "__main__":
     with open("best_equations.log", "w") as f:
         for idx in np.ndindex(eq_tensor.shape):
             f.write(f"rdm2_no{idx} = {eq_tensor[idx]}\n")
-
+    # Optional: plot energies and Frobenius differences
+    plot_energies_and_frobenius(Yhat_tensor)
