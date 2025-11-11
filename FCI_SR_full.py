@@ -8,7 +8,7 @@ from natsort import natsorted
 import pandas as pd
 from pysr import PySRRegressor
 
-# ========== FIRST CODE (PyNOF Generation) ==========
+# ========== FullCI-RDM generation RHF reference ==========
 TEMPLATE = '''
 import os
 import numpy as np
