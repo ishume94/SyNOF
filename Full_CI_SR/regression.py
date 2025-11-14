@@ -138,10 +138,11 @@ def run_regression():
             populations = 200,
             population_size = 30,
             niterations=10000,
-            timeout_in_seconds=60 * (60 - warmup_time_in_minutes),
-            early_stop_condition="f(loss, complexity) = (loss < 10e-5)" ,
+            timeout_in_seconds=60 * (720 - warmup_time_in_minutes), #Timeout after 12 hours minus warmup
+            early_stop_condition="f(loss, complexity) = (loss < 10e-8)" ,
             # Warmup until 2% finished:
-            warmup_maxsize_by=0.2 * 0.01,
+            warmup_maxsize_by=0.2 * 0.001,
+            #procs=64, #Number of CPU cores to use by Julia
         )
         model.fit(X, Y)  # X: (n_samples, norb), Y: (n_samples, norb**4)
         print("PySR fitting complete!")
