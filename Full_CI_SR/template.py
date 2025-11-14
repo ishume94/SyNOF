@@ -22,7 +22,10 @@ def generate_atom_geometry(R):
 TEMPLATE = '''
 import os
 import numpy as np
+import pickle
 from pyscf import gto, scf, fci
+from pyscf.scf import addons as scf_addons
+from pyscf.tools import mo_mapping
 
 # --- User-configurable inputs for this job ---
 charge = 0
@@ -32,6 +35,15 @@ title = "{NAME}".split('_')[0]
 molecule_name = "{NAME}"
 
 R = {R}  # Distance parameter
+
+# --- Folders for saving data ---
+main_folder = title + "_calculations"
+molecule_folder = os.path.join(main_folder, molecule_name)
+os.makedirs(molecule_folder, exist_ok=True)
+
+prev_mol_file = os.path.join(main_folder, title + "_prev_mol.pkl")
+prev_Cmo_file = os.path.join(main_folder, title + "_C_mo_prev.npy")
+prev_Cno_file = os.path.join(main_folder, title + "_C_no_prev.npy")
 
 # --- Build molecule ---
 spin = multiplicity - 1
@@ -45,8 +57,30 @@ mol.build(
     verbose = 4
 )
 
-# --- RHF reference ---
-mf = scf.RHF(mol)
+# --- RHF reference with sequential MOM initialization ---
+has_prev_scf = os.path.exists(prev_mol_file) and os.path.exists(prev_Cmo_file)
+
+if has_prev_scf:
+    # Load previous geometry and its RHF MOs
+    with open(prev_mol_file, "rb") as f:
+        mol_prev_scf = pickle.load(f)
+    C_mo_prev = np.load(prev_Cmo_file)
+
+    # Project previous MOs onto current AO basis
+    mo_init = scf_addons.project_mo_nr2nr(mol_prev_scf, C_mo_prev, mol)
+
+    # Simple closed-shell occupation (ground-state-like; adapt if you want an excited state)
+    nmo = mo_init.shape[1]
+    nocc = mol.nelec[0]
+    occ_init = np.zeros(nmo)
+    occ_init[:nocc] = 1.0
+
+    # MOM with projected orbitals
+    mf = scf_addons.mom_occ(scf.RHF(mol), mo_init, occ_init)
+else:
+    # First geometry: normal RHF
+    mf = scf.RHF(mol)
+
 mf.conv_tol = 1e-10
 mf.kernel()
 
@@ -61,57 +95,121 @@ nelec = mol.nelec
 rdm1_mo = cisolver.make_rdm1(fcivec, norb, nelec)
 rdm2_mo = cisolver.make_rdm2(fcivec, norb, nelec)
 
-# --- Natural orbitals: diagonalize 1-RDM ---
-occ, U = np.linalg.eigh(rdm1_mo)
+# --- Natural orbitals: diagonalize 1-RDM (NO sorting disabled) ---
+# "diag" = raw eigen-decomposition basis
+occ_diag, U_diag = np.linalg.eigh(rdm1_mo)  # NO sorting here
 
-# Consistency checks
-rdm1_no = U.conj().T @ rdm1_mo @ U
+# 1-RDM in raw-diagonal NO basis
+rdm1_no_diag = U_diag.conj().T @ rdm1_mo @ U_diag
 
-# Rotate 2-RDM to NO basis:
-rdm2_no = np.einsum('pi,qj,pqrs,rk,sl->ijkl', U.conj(), U.conj(), rdm2_mo, U, U, optimize=True)
+# 2-RDM in raw-diagonal NO basis
+rdm2_no_diag = np.einsum(
+    'pi,qj,pqrs,rk,sl->ijkl',
+    U_diag.conj(), U_diag.conj(), rdm2_mo, U_diag, U_diag,
+    optimize=True
+)
 tol = 1e-10
-rdm2_no[np.abs(rdm2_no) < tol] = 0.0
+rdm2_no_diag[np.abs(rdm2_no_diag) < tol] = 0.0
 
-# --- Natural orbital coefficients in AO basis ---
+# Natural orbital coefficients in AO basis (raw-diagonal NO basis)
 C_mo = mf.mo_coeff
-C_no = C_mo @ U
+C_no_diag = C_mo @ U_diag
+
+# --- NO tracking by maximum overlap with previous geometry (without sorting) ---
+# If a previous tracked NO basis exists, align current NOs to it via maximum overlap.
+if os.path.exists(prev_Cno_file) and has_prev_scf:
+    # Previous NO basis in AO representation and its molecule
+    C_no_prev = np.load(prev_Cno_file)
+    mol_prev_no = mol_prev_scf  # same geometry as used for SCF init
+
+    # AO overlap between previous and current geometries
+    S_ao = gto.intor_cross("int1e_ovlp", mol_prev_no, mol)
+
+    # NO overlap S_ij = <phi_i(prev)|phi_j(curr_diag)>
+    S_no = C_no_prev.conj().T @ S_ao @ C_no_diag
+
+    # 1-to-1 mapping of prev NOs to current NOs (maximum overlap)
+    idx_map = mo_mapping.mo_1to1map(S_no)
+    perm = np.array(idx_map, dtype=int)
+
+    # Phase convention: make diagonal overlaps positive
+    diag_ov = np.real(S_no[np.arange(len(perm)), perm])
+    phase = np.sign(diag_ov)
+    phase[phase == 0] = 1.0
+
+    # Tracked NO AO coefficients
+    C_no_tr = C_no_diag[:, perm] * phase
+
+    # Tracked occupations (for information; no phase)
+    occ_tr = occ_diag[perm]
+
+    # Tracked 1-RDM in NO basis
+    rdm1_tmp = rdm1_no_diag[np.ix_(perm, perm)]
+    rdm1_no_tr = (phase[:, None] * rdm1_tmp) * phase[None, :]
+
+    # Tracked 2-RDM in NO basis
+    p = phase
+    rdm2_tmp = rdm2_no_diag[np.ix_(perm, perm, perm, perm)]
+    rdm2_no_tr = (p[:, None, None, None] *
+                  p[None, :, None, None] *
+                  p[None, None, :, None] *
+                  p[None, None, None, :]) * rdm2_tmp
+
+    # Tracked MO -> NO transformation
+    U_tr = U_diag[:, perm] * phase
+else:
+    # First geometry (or no previous NOs): tracked basis = raw-diagonal basis
+    C_no_tr = C_no_diag
+    occ_tr = occ_diag
+    rdm1_no_tr = rdm1_no_diag
+    rdm2_no_tr = rdm2_no_diag
+    U_tr = U_diag
 
 # --- Energies ---
 E_rhf = mf.e_tot
 E_fci = e_fci
 
 print("--- Results ---")
+print("Geometry R =", R)
 print("E(RHF) =", E_rhf)
-print("E(FCI) =", E_fci)
-print("1-RDM (MO basis):")
-print(rdm1_mo)
-print("1-RDM (NO basis):")
-print(rdm1_no)
-print("2-RDM (MO basis):")
-print(rdm2_mo)
-print(rdm2_mo.shape)
-print("2-RDM (NO basis):")
-print(rdm2_no)
-print(rdm2_no.shape)
-print("Natural orbital occupations (spin-summed):")
-print(occ)
-print("Natural orbital occupations (per spin):")
-print(occ / 2.0)
+print("E(FCI)  =", E_fci)
+print("Natural occupations (raw diag basis):")
+print(occ_diag)
+print("Natural occupations (tracked basis):")
+print(occ_tr)
 
-# --- Save results ---
-main_folder = title + "_calculations"
-molecule_folder = os.path.join(main_folder, molecule_name)
-os.makedirs(molecule_folder, exist_ok=True)
-
+# --- Save results (tracked basis as default) ---
+# MO coefficients
 np.save(os.path.join(molecule_folder, title + "_C_mo.npy"), C_mo)
-np.save(os.path.join(molecule_folder, title + "_C_no.npy"), C_no)
-np.save(os.path.join(molecule_folder, title + "_U_mo2no.npy"), U)
-np.save(os.path.join(molecule_folder, title + "_occ_spin_summed.npy"), occ)
-np.save(os.path.join(molecule_folder, title + "_occ_per_spin.npy"), occ / 2.0)
+
+# NOs: tracked basis (main outputs)
+np.save(os.path.join(molecule_folder, title + "_C_no.npy"), C_no_tr)
+np.save(os.path.join(molecule_folder, title + "_U_mo2no.npy"), U_tr)
+np.save(os.path.join(molecule_folder, title + "_occ_spin_summed.npy"), occ_tr)
+np.save(os.path.join(molecule_folder, title + "_occ_per_spin.npy"), occ_tr / 2.0)
+np.save(os.path.join(molecule_folder, title + "_rdm1_no.npy"), rdm1_no_tr)
+np.save(os.path.join(molecule_folder, title + "_rdm2_no.npy"), rdm2_no_tr)
+
+# NOs: raw diagonal basis (for debugging/analysis)
+np.save(os.path.join(molecule_folder, title + "_C_no_diag.npy"), C_no_diag)
+np.save(os.path.join(molecule_folder, title + "_U_mo2no_diag.npy"), U_diag)
+np.save(os.path.join(molecule_folder, title + "_occ_spin_summed_diag.npy"), occ_diag)
+np.save(os.path.join(molecule_folder, title + "_occ_per_spin_diag.npy"), occ_diag / 2.0)
+np.save(os.path.join(molecule_folder, title + "_rdm1_no_diag.npy"), rdm1_no_diag)
+np.save(os.path.join(molecule_folder, title + "_rdm2_no_diag.npy"), rdm2_no_diag)
+
+# MO-basis RDMs and energies
 np.save(os.path.join(molecule_folder, title + "_rdm1_mo.npy"), rdm1_mo)
-np.save(os.path.join(molecule_folder, title + "_rdm1_no.npy"), rdm1_no)
 np.save(os.path.join(molecule_folder, title + "_rdm2_mo.npy"), rdm2_mo)
-np.save(os.path.join(molecule_folder, title + "_rdm2_no.npy"), rdm2_no)
 np.save(os.path.join(molecule_folder, title + "_energies.npy"),
         np.array([E_rhf, E_fci], dtype=float))
+
+# --- Update "previous" files for the next geometry ---
+# For SCF projection
+with open(prev_mol_file, "wb") as f:
+    pickle.dump(mol, f)
+np.save(prev_Cmo_file, C_mo)
+
+# For NO tracking (use tracked basis as reference)
+np.save(prev_Cno_file, C_no_tr)
 '''

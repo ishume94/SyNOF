@@ -10,3 +10,5 @@ outputs*
 *.npy
 *.png
 Results
+*.pyc
+Full_CI_SR/__pycache__/*
