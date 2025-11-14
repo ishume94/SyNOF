@@ -139,7 +139,7 @@ def run_regression():
             population_size = 30,
             niterations=10000,
             timeout_in_seconds=60 * (60 - warmup_time_in_minutes),
-            early_stop_condition="f(loss, complexity) = (loss < 10e-16)" ,
+            early_stop_condition="f(loss, complexity) = (loss < 10e-5)" ,
             # Warmup until 2% finished:
             warmup_maxsize_by=0.2 * 0.01,
         )
