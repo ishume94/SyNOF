@@ -135,7 +135,9 @@ def run_regression():
             unary_operators=custom_operators,
             maxsize=30,
             maxdepth=20,
-            niterations=10,
+            populations = 200,
+            population_size = 30,
+            niterations=10000,
             timeout_in_seconds=60 * (60 - warmup_time_in_minutes),
             early_stop_condition="f(loss, complexity) = (loss < 10e-16)" ,
             # Warmup until 2% finished:

@@ -3,7 +3,11 @@ def generate_atom_geometry(R):
     Generate atom geometry string based on R value.
     Modify this function to change molecular geometry.
     """
-    # Example for H4 linear chain
+    # Example for H2 
+    # return f"""H  0.000000  0.000000  0.000000
+    # H  0.000000  0.000000  {R}"""
+
+    # Example for H4
     return f"""H  0.000000  0.000000  {-1.5*R}
     H  0.000000  0.000000  {-0.5*R}
     H  0.000000  0.000000  {0.5*R}

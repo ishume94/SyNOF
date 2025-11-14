@@ -2,7 +2,7 @@ from config import *
 from calculations import run_files_organized
 from regression import run_regression
 from analysis import *
-from plotting import plot_energies_and_frobenius,plot_interactive_equations
+from plotting import plot_energies_and_frobenius,plot_interactive_equations,plot_diagonal_rdm_elements_only,plot_individual_rdm_elements
 import numpy as np
 
 if __name__ == "__main__":
@@ -28,6 +28,8 @@ if __name__ == "__main__":
     
     plot_energies_and_frobenius(Yhat_tensor)
     plot_interactive_equations(Yhat_tensor, eq_tensor, basis=BASIS)
+    plot_diagonal_rdm_elements_only(Yhat_tensor,eq_tensor, basis=BASIS)
+    plot_individual_rdm_elements(Yhat_tensor,eq_tensor, basis=BASIS)
     
     print("\n" + "=" * 60)
     print("PIPELINE COMPLETED SUCCESSFULLY!")
