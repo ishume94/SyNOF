@@ -118,6 +118,140 @@ np.save(os.path.join(molecule_folder, title + "_energies.npy"),
         np.array([E_rhf, E_fci], dtype=float))
 '''
 
+TEMPLATE = '''
+import os
+import numpy as np
+import pickle
+from pyscf import gto, scf, fci
+from pyscf.scf import addons as scf_addons
+
+# --- User-configurable inputs for this job ---
+charge = 0
+multiplicity = 1
+basis = "{BASIS}"
+title = "{NAME}".split('_')[0]
+molecule_name = "{NAME}"
+
+R = {R}  # Distance parameter
+
+# --- Folders for saving data ---
+main_folder = title + "_calculations"
+molecule_folder = os.path.join(main_folder, molecule_name)
+os.makedirs(molecule_folder, exist_ok=True)
+
+prev_mol_file = os.path.join(main_folder, title + "_prev_mol.pkl")
+prev_Cmo_file = os.path.join(main_folder, title + "_prev_C_mo.npy")
+
+# --- Build molecule ---
+spin = multiplicity - 1
+mol = gto.Mole()
+# --- Build molecule ---
+spin = multiplicity - 1          # number of unpaired electrons
+mol = gto.Mole()
+mol.build(
+    atom = f"""
+H  0.000000  0.000000  0.000000
+H  0.000000  0.000000  {R}
+H  0.000000  0.000000  2*{R}
+H  0.000000  0.000000  3*{R}
+""",
+    unit = "Angstrom",
+    charge = charge,
+    spin = spin,
+    basis = basis,
+    verbose = 4
+)
+
+# --- RHF reference with sequential MOM initialization ---
+if os.path.exists(prev_mol_file) and os.path.exists(prev_Cmo_file):
+    # Load previous geometry and its RHF MOs
+    with open(prev_mol_file, "rb") as f:
+        mol_prev = pickle.load(f)
+    C_mo_prev = np.load(prev_Cmo_file)
+
+    # Project previous MOs onto current AO basis
+    mo_init = scf_addons.project_mo_nr2nr(mol_prev, C_mo_prev, mol)
+
+    # Simple closed-shell occupation (ground-state-like)
+    nmo = mo_init.shape[1]
+    nocc = mol.nelec[0]
+    occ_init = np.zeros(nmo)
+    occ_init[:nocc] = 1.0
+
+    # MOM with projected orbitals
+    mf = scf_addons.mom(scf.RHF(mol), mo_init, occ_init)
+else:
+    # First geometry: normal RHF
+    mf = scf.RHF(mol)
+
+mf.conv_tol = 1e-10
+mf.kernel()
+
+# Save current mol and MOs for the next geometry
+with open(prev_mol_file, "wb") as f:
+    pickle.dump(mol, f)
+np.save(prev_Cmo_file, mf.mo_coeff)
+
+# --- FCI on RHF MOs ---
+cisolver = fci.FCI(mol, mf.mo_coeff)
+e_fci, fcivec = cisolver.kernel()
+
+norb = mf.mo_coeff.shape[1]
+nelec = mol.nelec
+
+# --- RDMs in the MO basis ---
+rdm1_mo = cisolver.make_rdm1(fcivec, norb, nelec)
+rdm2_mo = cisolver.make_rdm2(fcivec, norb, nelec)
+
+# --- Natural orbitals: diagonalize 1-RDM (NO sorting disabled) ---
+occ, U = np.linalg.eigh(rdm1_mo)
+# >>> NO sorting removed ON PURPOSE <<<
+
+# NO-basis 1-RDM
+rdm1_no = U.conj().T @ rdm1_mo @ U
+
+# NO-basis 2-RDM
+rdm2_no = np.einsum(
+    'pi,qj,pqrs,rk,sl->ijkl',
+    U.conj(), U.conj(), rdm2_mo, U, U,
+    optimize=True
+)
+tol = 1e-10
+rdm2_no[np.abs(rdm2_no) < tol] = 0.0
+
+# Natural orbital coefficients in AO basis
+C_mo = mf.mo_coeff
+C_no = C_mo @ U
+
+# --- Energies ---
+E_rhf = mf.e_tot
+E_fci = e_fci
+
+print("--- Results ---")
+print("Geometry R =", R)
+print("E(RHF) =", E_rhf)
+print("E(FCI) =", E_fci)
+print("1-RDM (MO basis):")
+print(rdm1_mo)
+print("1-RDM (NO basis):")
+print(rdm1_no)
+print("2-RDM (NO basis):")
+print(rdm2_no)
+print("Natural occupations:")
+print(occ)
+
+# --- Save results ---
+np.save(os.path.join(molecule_folder, title + "_C_mo.npy"), C_mo)
+np.save(os.path.join(molecule_folder, title + "_C_no.npy"), C_no)
+np.save(os.path.join(molecule_folder, title + "_U_mo2no.npy"), U)
+np.save(os.path.join(molecule_folder, title + "_occ.npy"), occ)
+np.save(os.path.join(molecule_folder, title + "_rdm1_mo.npy"), rdm1_mo)
+np.save(os.path.join(molecule_folder, title + "_rdm1_no.npy"), rdm1_no)
+np.save(os.path.join(molecule_folder, title + "_rdm2_mo.npy"), rdm2_mo)
+np.save(os.path.join(molecule_folder, title + "_rdm2_no.npy"), rdm2_no)
+np.save(os.path.join(molecule_folder, title + "_energies.npy"),
+        np.array([E_rhf, E_fci], dtype=float))
+'''
 
 def timeout_handler(signum, frame):
     raise TimeoutError
@@ -141,7 +275,7 @@ R_values = np.linspace(0.5, 5.0, points)  # Angstrom
 BASIS = "sto-3g" # Basis set "6-31g" "sto-3g"
 
 def get_molecule_name(template):
-    return "Be2"
+    return "H4"
 
 def unflatten_to_2rdm(vec, norb):
     return vec.reshape(norb, norb, norb, norb)
