@@ -4,18 +4,18 @@ def generate_atom_geometry(R):
     Modify this function to change molecular geometry.
     """
     # Example for H2 
-    # return f"""H  0.000000  0.000000  0.000000
+    # return f"""Li  0.000000  0.000000  0.000000
     # H  0.000000  0.000000  {R}"""
 
     # Example for H4
-    return f"""H  0.000000  0.000000  {-1.5*R}
-    H  0.000000  0.000000  {-0.5*R}
-    H  0.000000  0.000000  {0.5*R}
-    H  0.000000  0.000000  {1.5*R}"""
+    # return f"""H  0.000000  0.000000  {-1.5*R}
+    # H  0.000000  0.000000  {-0.5*R}
+    # H  0.000000  0.000000  {0.5*R}
+    # H  0.000000  0.000000  {1.5*R}"""
     
     # For Be2, use this instead:
-    # return f"""Be  0.000000  0.000000  0.000000
-# Be  0.000000  0.000000  {R}"""
+    return f"""Be  0.000000  0.000000  0.000000
+    Be  0.000000  0.000000  {R}"""
 
 
 # ========== FullCI-RDM generation RHF reference ==========
