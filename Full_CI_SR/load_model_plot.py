@@ -1,6 +1,5 @@
 import os 
 import numpy as np 
-import pickle
 
 from utils import get_molecule_name
 from template import TEMPLATE
@@ -51,6 +50,14 @@ print(f"Data shape: {n_samples} samples, {norb} orbitals")
 # Now reuse your existing utilities:
 Yhat_tensor = predict_2rdm_tensor(model, n_data, norb)   # (n_samples, norb, norb, norb, norb)
 eq_tensor   = best_equations_tensor(model, norb)         # (norb, norb, norb, norb)
+
+# Save regression results
+print("\nSaving regression results...")
+np.save("Yhat_tensor.npy", Yhat_tensor)
+np.save("eq_tensor.npy", eq_tensor)
+with open("best_equations.log", "w") as f:
+    for idx in np.ndindex(eq_tensor.shape):
+        f.write(f"rdm2_no{idx} = {eq_tensor[idx]}\n")
 
 plot_energies_and_frobenius(Yhat_tensor)
 plot_interactive_equations(Yhat_tensor, eq_tensor, basis=BASIS)
