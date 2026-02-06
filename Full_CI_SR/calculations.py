@@ -5,7 +5,7 @@ from pyscf import gto
 
 from utils import get_molecule_name 
 from template import TEMPLATE,generate_atom_geometry 
-from config import POINTS, R_MIN, R_MAX, BASIS
+from config import POINTS, R_MIN, R_MAX, BASIS, MOLECULE
 
 R_values = np.linspace(R_MIN, R_MAX, POINTS)
 
@@ -30,7 +30,7 @@ def run_files_organized():
 
         if not os.path.exists(py_file):
             # Generate atom geometry for this R value
-            atom_spec = generate_atom_geometry(R)
+            atom_spec = generate_atom_geometry(R, molecule=MOLECULE)
             
             with open(py_file, "w") as f:
                 f.write(TEMPLATE.format(
@@ -67,23 +67,11 @@ def run_files_organized():
     print(f"{total_new_files} new Python files created")
     print(f"All files organized in '{main_results_folder}' with subfolders for each geometry")
 
-
-# def _build_mol(R, mol_name, basis):
-#     """Assumes a homonuclear diatomic X2 along z."""
-#     atom_sym = "".join([c for c in mol_name if c.isalpha()])
-#     return gto.M(
-#         atom=f"{atom_sym} 0.0 0.0 0.0; {atom_sym} 0.0 0.0 {R}",
-#         basis=basis,
-#         charge=0,
-#         spin=0,
-#         verbose=0,
-#     )
-
 def _build_mol(R, mol_name, basis):
     """
     Build molecule using the geometry generator function.
     """
-    atom_spec = generate_atom_geometry(R)
+    atom_spec = generate_atom_geometry(R, molecule=MOLECULE)
     
     return gto.M(
         atom=atom_spec,

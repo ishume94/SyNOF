@@ -1,21 +1,73 @@
-def generate_atom_geometry(R):
+def generate_atom_geometry(R, molecule=None):
     """
-    Generate atom geometry string based on R value.
-    Modify this function to change molecular geometry.
+    Generate atom geometry string based on R value and molecule selection.
+    R is used as the bond length/scale parameter.
     """
-    # Example for H2 
-    # return f"""Li  0.000000  0.000000  0.000000
-    # H  0.000000  0.000000  {R}"""
+    from math import cos, sin, radians, sqrt
+    from config import MOLECULE, H4_RECT_ASPECT, H2O_ANGLE_DEG, NH3_ANGLE_DEG
 
-    # Example for H4
-    # return f"""H  0.000000  0.000000  {-1.5*R}
-    # H  0.000000  0.000000  {-0.5*R}
-    # H  0.000000  0.000000  {0.5*R}
-    # H  0.000000  0.000000  {1.5*R}"""
-    
-    # For Be2, use this instead:
-    return f"""Be  0.000000  0.000000  0.000000
-    Be  0.000000  0.000000  {R}"""
+    mol = (molecule or MOLECULE).strip()
+
+    if mol == "H2":
+        return f"""H  0.000000  0.000000  0.000000
+H  0.000000  0.000000  {R}"""
+
+    if mol == "LiH":
+        return f"""Li  0.000000  0.000000  0.000000
+H   0.000000  0.000000  {R}"""
+
+    if mol == "He2":
+        return f"""He  0.000000  0.000000  0.000000
+He  0.000000  0.000000  {R}"""
+
+    if mol == "Be2":
+        return f"""Be  0.000000  0.000000  0.000000
+Be  0.000000  0.000000  {R}"""
+
+    if mol in {"H4_linear", "H4_linear_arrangement"}:
+        return f"""H  0.000000  0.000000  {-1.5*R}
+H  0.000000  0.000000  {-0.5*R}
+H  0.000000  0.000000  {0.5*R}
+H  0.000000  0.000000  {1.5*R}"""
+
+    if mol in {"H4_rect", "H4_rectangular", "H4_rectangle"}:
+        short = R
+        long = H4_RECT_ASPECT * R
+        x = 0.5 * short
+        z = 0.5 * long
+        return f"""H  {-x}  0.000000  {-z}
+H  {x}  0.000000  {-z}
+H  {-x}  0.000000  {z}
+H  {x}  0.000000  {z}"""
+
+    if mol == "H2O":
+        # Place in xz plane with H-O-H angle
+        theta = radians(H2O_ANGLE_DEG)
+        x = R * sin(theta / 2.0)
+        z = R * cos(theta / 2.0)
+        return f"""O  0.000000  0.000000  0.000000
+H  {x}  0.000000  {z}
+H  {-x}  0.000000  {z}"""
+
+    if mol == "NH3":
+        # Trigonal pyramidal: three Hs around N with H-N-H angle
+        theta = radians(NH3_ANGLE_DEG)
+        cos_theta = cos(theta)
+        cos2_alpha = (cos_theta + 0.5) / 1.5
+        cos2_alpha = max(0.0, min(1.0, cos2_alpha))
+        cos_alpha = sqrt(cos2_alpha)
+        sin_alpha = sqrt(max(0.0, 1.0 - cos2_alpha))
+        z = R * cos_alpha
+        r_xy = R * sin_alpha
+        return f"""N  0.000000  0.000000  0.000000
+H  {r_xy}  0.000000  {z}
+H  {-0.5*r_xy}  {0.866025403784}  {z}
+H  {-0.5*r_xy}  {-0.866025403784}  {z}"""
+
+    raise ValueError(
+        f"Unsupported molecule '{mol}'. "
+        "Choose from: H2, LiH, He2, Be2, H4_linear, H4_rect, H2O, NH3."
+    )
 
 
 # ========== FullCI-RDM generation RHF reference ==========

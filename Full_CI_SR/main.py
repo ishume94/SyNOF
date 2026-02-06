@@ -13,6 +13,7 @@ if __name__ == "__main__":
     print(f"  - Geometry points: {POINTS}")
     print(f"  - R range: {R_MIN} - {R_MAX} Angstrom")
     print(f"  - Basis set: {BASIS}")
+    print(f"  - Molecule: {MOLECULE}")
     print("=" * 60)
     
     run_files_organized()
