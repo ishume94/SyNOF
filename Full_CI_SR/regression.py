@@ -5,29 +5,129 @@ from utils import get_molecule_name
 from template import TEMPLATE
 from natsort import natsorted
 from pysr import PySRRegressor
+from config import RDM2_SYM_TOL
 
 def unflatten_to_2rdm(vec, norb):
     return vec.reshape(norb, norb, norb, norb)
 
-def predict_2rdm_tensor(model, X, norb):
+
+def _equivalent_indices(p, q, r, s):
+    # Symmetries for spin-summed spatial 2-RDM in chemist's notation:
+    # 1) swap within both pairs simultaneously: (p,q,r,s) -> (q,p,s,r)
+    # 2) swap the pairs: (p,q,r,s) -> (r,s,p,q)
+    return [
+        (p, q, r, s),
+        (q, p, s, r),
+        (r, s, p, q),
+        (s, r, q, p),
+    ]
+
+
+def _canonical_indices(p, q, r, s):
+    return min(_equivalent_indices(p, q, r, s))
+
+
+def rdm2_symmetry_groups(norb):
+    """
+    Build symmetry groups assuming:
+      - simultaneous swap within pairs: (p,q,r,s) == (q,p,s,r)
+      - pair exchange: (p,q,r,s) == (r,s,p,q)
+    Returns: (unique_indices, groups) where groups is a list of index tuples.
+    """
+    groups = {}
+    for p in range(norb):
+        for q in range(norb):
+            for r in range(norb):
+                for s in range(norb):
+                    canon = _canonical_indices(p, q, r, s)
+                    groups.setdefault(canon, []).append((p, q, r, s))
+    unique = sorted(groups.keys())
+    group_list = [groups[idx] for idx in unique]
+    return unique, group_list
+
+
+def check_rdm2_symmetry(rdm2, tol=RDM2_SYM_TOL):
+    """
+    Verify spin-summed spatial 2-RDM symmetry (chemist's notation):
+      D[p,q,r,s] == D[q,p,s,r]  (swap within both pairs)
+      D[p,q,r,s] == D[r,s,p,q]  (pair exchange / Hermitian)
+    Returns (ok, stats_dict).
+    """
+    diff_pair_swap = np.max(np.abs(rdm2 - rdm2.transpose(0, 2, 1, 4, 3)))
+    diff_pair_exchange = np.max(np.abs(rdm2 - rdm2.transpose(0, 3, 4, 1, 2)))
+    stats = {
+        "pair_swap": diff_pair_swap,
+        "pair_exchange": diff_pair_exchange,
+        "tol": tol,
+    }
+    ok = (diff_pair_swap <= tol) and (diff_pair_exchange <= tol)
+    return ok, stats
+
+
+def build_unique_targets(rdm2, groups):
+    """
+    Average over symmetry groups to create reduced targets.
+    rdm2: (n_samples, norb, norb, norb, norb)
+    Returns: (n_samples, n_unique)
+    """
+    n_samples = rdm2.shape[0]
+    y_unique = np.zeros((n_samples, len(groups)))
+    for i, group in enumerate(groups):
+        vals = np.stack([rdm2[:, p, q, r, s] for (p, q, r, s) in group], axis=1)
+        y_unique[:, i] = vals.mean(axis=1)
+    return y_unique
+
+
+def expand_unique_predictions(y_unique, norb, groups):
+    """
+    Expand reduced predictions back to full 2-RDM tensor.
+    y_unique: (n_samples, n_unique)
+    Returns: (n_samples, norb, norb, norb, norb)
+    """
+    n_samples = y_unique.shape[0]
+    full = np.zeros((n_samples, norb, norb, norb, norb))
+    for i, group in enumerate(groups):
+        for (p, q, r, s) in group:
+            full[:, p, q, r, s] = y_unique[:, i]
+    return full
+
+
+def expand_unique_equations(eq_unique, norb, groups):
+    """
+    Expand reduced equation list to full eq tensor.
+    eq_unique: list/array of strings, length n_unique
+    Returns: (norb, norb, norb, norb) object array
+    """
+    full = np.empty((norb, norb, norb, norb), dtype=object)
+    for i, group in enumerate(groups):
+        eq = eq_unique[i]
+        for (p, q, r, s) in group:
+            full[p, q, r, s] = eq
+    return full
+
+
+def predict_2rdm_tensor(model, X, norb, symmetry_groups=None):
     """
     Numeric predictions from a fitted PySRRegressor, reshaped to 2-RDM tensors.
     X: (n_samples, n_features) e.g., occupations
     Returns: (n_samples, norb, norb, norb, norb)
     """
-    y_pred = model.predict(X)   # (n_samples, norb**4)
-    return y_pred.reshape(len(X), norb, norb, norb, norb)
+    y_pred = model.predict(X)
+    n_out = y_pred.shape[1] if y_pred.ndim == 2 else 1
+    if n_out == norb**4:
+        return y_pred.reshape(len(X), norb, norb, norb, norb)
 
-def predict_2rdm_tensor(model, X, norb):
-    """
-    Numeric predictions from a fitted PySRRegressor, reshaped to 2-RDM tensors.
-    X: (n_samples, n_features) e.g., occupations
-    Returns: (n_samples, norb, norb, norb, norb)
-    """
-    y_pred = model.predict(X)   # (n_samples, norb**4)
-    return y_pred.reshape(len(X), norb, norb, norb, norb)
+    if symmetry_groups is None:
+        _, symmetry_groups = rdm2_symmetry_groups(norb)
 
-def best_equations_tensor(model, norb):
+    if n_out != len(symmetry_groups):
+        raise ValueError(
+            f"Model outputs {n_out} values, but expected {norb**4} "
+            f"or {len(symmetry_groups)} (symmetry-reduced)."
+        )
+    return expand_unique_predictions(y_pred, norb, symmetry_groups)
+
+def best_equations_tensor(model, norb, symmetry_groups=None):
     """
     Symbolic 'best' equations from PySR for each output, reshaped to a 4-D tensor.
     Returns: (norb, norb, norb, norb) array of strings (SymPy format).
@@ -68,13 +168,20 @@ def best_equations_tensor(model, norb):
             sym = row["sympy_format"] if "sympy_format" in row else row.get("equation", str(row))
         eq_strings.append(str(sym))
 
-    # Reshape to (norb, norb, norb, norb)
-    if len(eq_strings) != norb**4:
+    # Full output
+    if len(eq_strings) == norb**4:
+        return np.array(eq_strings, dtype=object).reshape(norb, norb, norb, norb)
+
+    if symmetry_groups is None:
+        _, symmetry_groups = rdm2_symmetry_groups(norb)
+
+    if len(eq_strings) != len(symmetry_groups):
         raise ValueError(
-            f"PySR produced {len(eq_strings)} outputs, but norb**4 = {norb**4}. "
-            "Ensure you trained with y reshaped to (n_samples, norb**4)."
+            f"PySR produced {len(eq_strings)} outputs, but expected {norb**4} "
+            f"or {len(symmetry_groups)} (symmetry-reduced)."
         )
-    return np.array(eq_strings, dtype=object).reshape(norb, norb, norb, norb)
+
+    return expand_unique_equations(eq_strings, norb, symmetry_groups)
 
 
 
@@ -111,9 +218,26 @@ def run_regression():
 
     print(f"Data shape: {n_samples} samples, {norb} orbitals")
 
-    y_reshaped = rdm2_no_data.reshape(n_samples, norb**4)
-    # keep an index map just in case
-    idx_map = list(np.ndindex(norb, norb, norb, norb))  # linear -> (p,q,r,s)
+    sym_ok, sym_stats = check_rdm2_symmetry(rdm2_no_data, tol=RDM2_SYM_TOL)
+    print(
+        "2-RDM symmetry check (max |Δ|): "
+        f"pair_swap={sym_stats['pair_swap']:.3e}, "
+        f"pair_exchange={sym_stats['pair_exchange']:.3e} "
+        f"(tol={sym_stats['tol']:.1e})"
+    )
+    print(f"2-RDM symmetry status: {'PASSED' if sym_ok else 'FAILED'}")
+
+    symmetry_groups = None
+    if sym_ok:
+        _, symmetry_groups = rdm2_symmetry_groups(norb)
+        y_reshaped = build_unique_targets(rdm2_no_data, symmetry_groups)
+        print(
+            f"Symmetry OK. Reducing outputs from {norb**4} to "
+            f"{y_reshaped.shape[1]} unique elements."
+        )
+    else:
+        y_reshaped = rdm2_no_data.reshape(n_samples, norb**4)
+        print("Symmetry check failed. Using full 2-RDM outputs.")
 
     def multi_output_symbolic_regression(X, Y):
         print("Fitting PySR model...")
@@ -150,8 +274,12 @@ def run_regression():
 
     model = multi_output_symbolic_regression(n_data, y_reshaped)
     # 1) Numeric predictions on training (or new) X: Very important to calculate errors with the final results!!
-    Yhat_tensor = predict_2rdm_tensor(model, n_data, norb)   # shape: (n_samples, norb, norb, norb, norb)
-    #Symbolic best-fit formulas for each (p,q,r,s):
-    eq_tensor = best_equations_tensor(model, norb)           # shape: (norb, norb, norb, norb)
+    Yhat_tensor = predict_2rdm_tensor(
+        model, n_data, norb, symmetry_groups=symmetry_groups
+    )   # shape: (n_samples, norb, norb, norb, norb)
+    # Symbolic best-fit formulas for each (p,q,r,s):
+    eq_tensor = best_equations_tensor(
+        model, norb, symmetry_groups=symmetry_groups
+    )           # shape: (norb, norb, norb, norb)
 
     return model, Yhat_tensor, eq_tensor

@@ -87,6 +87,31 @@ title = "{NAME}".split('_')[0]
 molecule_name = "{NAME}"
 
 R = {R}  # Distance parameter
+RDM2_SYM_TOL = {RDM2_SYM_TOL}
+
+def _rdm2_symmetry_stats(rdm2):
+    # Symmetry for spin-summed spatial 2-RDM (chemist's notation):
+    #   D[p,q,r,s] == D[q,p,s,r] and D[p,q,r,s] == D[r,s,p,q]
+    max_pair_swap = np.max(np.abs(rdm2 - rdm2.transpose(1, 0, 3, 2)))
+    max_pair_exchange = np.max(np.abs(rdm2 - rdm2.transpose(2, 3, 0, 1)))
+    return max_pair_swap, max_pair_exchange
+
+
+def _report_rdm2_symmetry(label, rdm2, tol):
+    max_pair_swap, max_pair_exchange = _rdm2_symmetry_stats(rdm2)
+    ok = (max_pair_swap <= tol) and (max_pair_exchange <= tol)
+    status = "PASSED" if ok else "FAILED"
+    print(
+        label
+        + " 2-RDM symmetry (max |diff|): pair_swap="
+        + ("%.3e" % max_pair_swap)
+        + ", pair_exchange="
+        + ("%.3e" % max_pair_exchange)
+        + " (tol="
+        + ("%.1e" % tol)
+        + ") -> "
+        + status
+    )
 
 # --- Folders for saving data ---
 main_folder = title + "_calculations"
@@ -146,6 +171,7 @@ nelec = mol.nelec
 # --- RDMs in the MO basis ---
 rdm1_mo = cisolver.make_rdm1(fcivec, norb, nelec)
 rdm2_mo = cisolver.make_rdm2(fcivec, norb, nelec)
+_report_rdm2_symmetry("MO-basis", rdm2_mo, RDM2_SYM_TOL)
 
 # --- Natural orbitals: diagonalize 1-RDM (NO sorting disabled) ---
 # "diag" = raw eigen-decomposition basis
@@ -162,6 +188,7 @@ rdm2_no_diag = np.einsum(
 )
 tol = 1e-10
 rdm2_no_diag[np.abs(rdm2_no_diag) < tol] = 0.0
+_report_rdm2_symmetry("NO (diag)", rdm2_no_diag, RDM2_SYM_TOL)
 
 # Natural orbital coefficients in AO basis (raw-diagonal NO basis)
 C_mo = mf.mo_coeff
@@ -216,6 +243,7 @@ else:
     rdm1_no_tr = rdm1_no_diag
     rdm2_no_tr = rdm2_no_diag
     U_tr = U_diag
+_report_rdm2_symmetry("NO (tracked)", rdm2_no_tr, RDM2_SYM_TOL)
 
 # --- Energies ---
 E_rhf = mf.e_tot
