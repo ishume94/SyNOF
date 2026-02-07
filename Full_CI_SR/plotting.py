@@ -1,16 +1,64 @@
 import plotly.graph_objects as go
 import numpy as np
-from config import BASIS
+from config import BASIS, RDM2_SDP_TOL
 import os
 
 import pandas as pd
 import matplotlib.pyplot as plt
-import numpy as np 
-
-from config import BASIS
 from analysis import compute_energy_from_fci_2rdm, compute_energy_from_predicted_2rdm, compute_frobenius_diff
 from template import TEMPLATE
 from utils import get_molecule_name
+
+
+def _rdm2_is_sdp(rdm2, tol):
+    """
+    Simple PSD check on the 2-RDM reshaped as a (pq, rs) matrix.
+    Uses symmetric part to mitigate numerical asymmetry.
+    Returns: (is_sdp, min_eig)
+    """
+    norb = rdm2.shape[0]
+    mat = rdm2.reshape(norb * norb, norb * norb)
+    mat = 0.5 * (mat + mat.T)
+    eigvals = np.linalg.eigvalsh(mat)
+    min_eig = float(eigvals[0])
+    return min_eig >= -tol, min_eig
+
+
+def plot_predicted_energy_sdp(Yhat_tensor, basis=BASIS, tol=RDM2_SDP_TOL):
+    """
+    Plot E(predicted 2-RDM) vs R, colored by SDP status.
+    Green points: SDP, Red points: not SDP.
+    """
+    print("\n" + "=" * 60)
+    print("Generating SDP check plot for predicted 2-RDM...")
+    print("=" * 60)
+
+    mol_name = get_molecule_name(TEMPLATE)
+    plots_dir = os.path.join(f"{mol_name}_calculations", "plots")
+    os.makedirs(plots_dir, exist_ok=True)
+
+    R_pred, E_pred = compute_energy_from_predicted_2rdm(Yhat_tensor, basis=basis)
+
+    sdp_flags = []
+    min_eigs = []
+    for i in range(Yhat_tensor.shape[0]):
+        ok, min_eig = _rdm2_is_sdp(Yhat_tensor[i], tol)
+        sdp_flags.append(ok)
+        min_eigs.append(min_eig)
+    sdp_flags = np.array(sdp_flags, dtype=bool)
+
+    plt.figure()
+    plt.scatter(R_pred[sdp_flags], E_pred[sdp_flags], c="green", label="SDP", s=40)
+    plt.scatter(R_pred[~sdp_flags], E_pred[~sdp_flags], c="red", label="Not SDP", s=40)
+    plt.xlabel("R (Å)")
+    plt.ylabel("Energy (Hartree)")
+    plt.title("Predicted 2-RDM Energy with SDP Status")
+    plt.legend()
+    plt.tight_layout()
+    plot_path = os.path.join(plots_dir, "predicted_energy_sdp.png")
+    plt.savefig(plot_path, dpi=300)
+    plt.close()
+    print(f"Saved: {plot_path}")
 
 def plot_individual_rdm_elements(Yhat_tensor, eq_tensor=None, basis=BASIS):
     """
@@ -396,6 +444,9 @@ def plot_energies_and_frobenius(Yhat_tensor, eq_tensor=None, basis=BASIS, plot_a
     plt.close()
     print(f"Saved: {plot_path}")
     
+    # Plot 6: SDP status for predicted 2-RDM
+    plot_predicted_energy_sdp(Yhat_tensor, basis=basis, tol=RDM2_SDP_TOL)
+
     print(f"All plots generated successfully in '{plots_dir}'!")
 
 

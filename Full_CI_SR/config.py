@@ -1,8 +1,8 @@
 # All configuration parameters
-POINTS = 50
+POINTS = 100
 R_MIN = 0.5
 R_MAX = 5.0
-BASIS = "6-311g"
+BASIS = "6-31g"
 
 # Geometry selection
 # Supported values for MOLECULE:
@@ -20,4 +20,7 @@ H2O_ANGLE_DEG = 104.5
 NH3_ANGLE_DEG = 107.0
 
 # 2-RDM symmetry validation tolerance (max absolute deviation)
-RDM2_SYM_TOL = 1e-5
+RDM2_SYM_TOL = 1e-8
+
+# 2-RDM positive semidefinite check tolerance (min eigenvalue >= -tol)
+RDM2_SDP_TOL = 1e-8
