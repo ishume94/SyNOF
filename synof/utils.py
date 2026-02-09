@@ -39,7 +39,7 @@ def get_molecule_name(template):
         # Check if it's a placeholder
         if '{ATOM_SPEC}' in atom_block:
             # Import here to avoid circular imports
-            from template import generate_atom_geometry
+            from .template import generate_atom_geometry
             # Use a dummy R value to get the geometry structure
             dummy_geometry = generate_atom_geometry(1.0)
             return get_molecule_name_from_geometry(dummy_geometry)

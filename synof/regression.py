@@ -1,11 +1,11 @@
 import os 
 import numpy as np 
 
-from utils import get_molecule_name
-from template import TEMPLATE
+from synof.utils import get_molecule_name
+from synof.template import TEMPLATE
 from natsort import natsorted
 from pysr import PySRRegressor
-from config import RDM2_SYM_TOL
+from synof.config import RDM2_SYM_TOL
 
 def unflatten_to_2rdm(vec, norb):
     return vec.reshape(norb, norb, norb, norb)

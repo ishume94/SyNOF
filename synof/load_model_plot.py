@@ -1,14 +1,14 @@
 import os 
 import numpy as np 
 
-from utils import get_molecule_name
-from template import TEMPLATE
+from .utils import get_molecule_name
+from .template import TEMPLATE
 from natsort import natsorted
 from pysr import PySRRegressor
-from config import *
-from regression import predict_2rdm_tensor, best_equations_tensor
-from analysis import *
-from plotting import plot_energies_and_frobenius,plot_interactive_equations,plot_diagonal_rdm_elements_only,plot_individual_rdm_elements
+from .config import *
+from .regression import predict_2rdm_tensor, best_equations_tensor
+from .analysis import *
+from .plotting import plot_energies_and_frobenius,plot_interactive_equations,plot_diagonal_rdm_elements_only,plot_individual_rdm_elements
 
 #The idea is to load the saved regression results and plot them for runs that didn't finish or that broke on compute canada.
 #Sometimes the loss is already very low and we just want to visualize the results befor the calculation is fully done or in case of a crash.

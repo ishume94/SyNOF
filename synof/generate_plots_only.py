@@ -1,7 +1,7 @@
 # generate_plots_only.py
 import numpy as np
-from plotting import plot_energies_and_frobenius,plot_interactive_equations,plot_diagonal_rdm_elements_only,plot_individual_rdm_elements 
-from config import BASIS
+from .plotting import plot_energies_and_frobenius,plot_interactive_equations,plot_diagonal_rdm_elements_only,plot_individual_rdm_elements
+from .config import BASIS
 
 if __name__ == "__main__":
     print("=" * 60)

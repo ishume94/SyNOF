@@ -1,0 +1,17 @@
+from setuptools import setup, find_packages
+
+setup(
+    name='synof',
+    version='0.1.0',
+    packages=find_packages(),
+    install_requires=[],  # list dependencies here, e.g., ['numpy']
+    author='Isaac Huidobro-Meezs, Alexandre De Camargo',
+    author_email='huidobri@mcmaster.ca',
+    description='Symbolic regression for natural orbital functionals (Sy-NOF) from Full CI 2-RDMs',
+    long_description=open('README.md').read(),
+    long_description_content_type='text/markdown',
+    classifiers=[
+        'Programming Language :: Python :: 3',
+        'License :: OSI Approved :: MIT License',
+    ],
+)

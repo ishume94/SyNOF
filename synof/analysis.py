@@ -1,11 +1,11 @@
 import numpy as np 
 import os 
 
-from config import BASIS
-from template import TEMPLATE 
-from utils import get_molecule_name 
+from synof.config import BASIS
+from synof.template import TEMPLATE 
+from synof.utils import get_molecule_name 
 from natsort import natsorted
-from calculations import _parse_R_from_folder,_build_integrals_no
+from synof.calculations import _parse_R_from_folder,_build_integrals_no
 
 def _energy_from_rdm(E_nuc, h1_no, eri_no, rdm1_no, rdm2_no):
     """

@@ -3,10 +3,10 @@ import pandas as pd
 import matplotlib.pyplot as plt
 import numpy as np 
 
-from config import BASIS
-from analysis import compute_energy_from_fci_2rdm, compute_energy_from_predicted_2rdm, compute_frobenius_diff
-from template import TEMPLATE
-from utils import get_molecule_name
+from .config import BASIS
+from .analysis import compute_energy_from_fci_2rdm, compute_energy_from_predicted_2rdm, compute_frobenius_diff
+from .template import TEMPLATE
+from .utils import get_molecule_name
 
 def plot_energies_and_frobenius(Yhat_tensor, basis=BASIS):
     """
@@ -97,5 +97,4 @@ def plot_energies_and_frobenius(Yhat_tensor, basis=BASIS):
     print(f"Saved: {plot_path}")
     
     print(f"All plots generated successfully in '{plots_dir}'!")
-
 

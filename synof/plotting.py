@@ -1,13 +1,13 @@
 import plotly.graph_objects as go
 import numpy as np
-from config import BASIS, RDM2_SDP_TOL
+from synof.config import BASIS, RDM2_SDP_TOL
 import os
 
 import pandas as pd
 import matplotlib.pyplot as plt
-from analysis import compute_energy_from_fci_2rdm, compute_energy_from_predicted_2rdm, compute_frobenius_diff
-from template import TEMPLATE
-from utils import get_molecule_name
+from synof.analysis import compute_energy_from_fci_2rdm, compute_energy_from_predicted_2rdm, compute_frobenius_diff
+from synof.template import TEMPLATE
+from synof.utils import get_molecule_name
 
 
 def _rdm2_is_sdp(rdm2, tol):
@@ -84,7 +84,7 @@ def plot_individual_rdm_elements(Yhat_tensor, eq_tensor=None, basis=BASIS):
     rdm2_fci = np.array([np.load(f) for f in rdm2_files])
     
     # Parse R values from folder names
-    from analysis import _parse_R_from_folder
+    from .analysis import _parse_R_from_folder
     R_values = []
     for f in rdm2_files:
         folder = os.path.basename(os.path.dirname(f))
@@ -194,7 +194,7 @@ def plot_diagonal_rdm_elements_only(Yhat_tensor, eq_tensor=None, basis=BASIS):
     rdm2_fci = np.array([np.load(f) for f in rdm2_files])
     
     # Parse R values
-    from analysis import _parse_R_from_folder
+    from .analysis import _parse_R_from_folder
     R_values = []
     for f in rdm2_files:
         folder = os.path.basename(os.path.dirname(f))
@@ -297,7 +297,7 @@ def plot_selected_rdm_elements(Yhat_tensor, element_indices=None, basis=BASIS):
     rdm2_fci = np.array([np.load(f) for f in rdm2_files])
     
     # Parse R values
-    from analysis import _parse_R_from_folder
+    from .analysis import _parse_R_from_folder
     R_values = []
     for f in rdm2_files:
         folder = os.path.basename(os.path.dirname(f))

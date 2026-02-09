@@ -1,6 +1,6 @@
 import plotly.graph_objects as go
 import numpy as np
-from config import BASIS
+from .config import BASIS
 import os
 
 import plotly.graph_objects as go
@@ -12,9 +12,9 @@ def plot_interactive_equations(Yhat_tensor, eq_tensor, basis=BASIS):
     Create an interactive plot showing equations on hover.
     Each point shows a summary of equations for that geometry.
     """
-    from template import TEMPLATE
-    from utils import get_molecule_name
-    from analysis import compute_energy_from_fci_2rdm, compute_energy_from_predicted_2rdm
+    from .template import TEMPLATE
+    from .utils import get_molecule_name
+    from .analysis import compute_energy_from_fci_2rdm, compute_energy_from_predicted_2rdm
     
     print("\n" + "=" * 60)
     print("Generating interactive plot with equations...")

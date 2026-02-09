@@ -3,9 +3,9 @@ import subprocess
 import numpy as np 
 from pyscf import gto
 
-from utils import get_molecule_name 
-from template import TEMPLATE,generate_atom_geometry 
-from config import POINTS, R_MIN, R_MAX, BASIS, MOLECULE, RDM2_SYM_TOL
+from .utils import get_molecule_name
+from .template import TEMPLATE, generate_atom_geometry
+from .config import POINTS, R_MIN, R_MAX, BASIS, MOLECULE, RDM2_SYM_TOL
 
 R_values = np.linspace(R_MIN, R_MAX, POINTS)
 

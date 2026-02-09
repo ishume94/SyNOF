@@ -4,7 +4,7 @@ def generate_atom_geometry(R, molecule=None):
     R is used as the bond length/scale parameter.
     """
     from math import cos, sin, radians, sqrt
-    from config import MOLECULE, H4_RECT_ASPECT, H2O_ANGLE_DEG, NH3_ANGLE_DEG
+    from synof.config import MOLECULE, H4_RECT_ASPECT, H2O_ANGLE_DEG, NH3_ANGLE_DEG
 
     mol = (molecule or MOLECULE).strip()
 
