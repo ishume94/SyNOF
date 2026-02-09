@@ -24,13 +24,13 @@ He  0.000000  0.000000  {R}"""
         return f"""Be  0.000000  0.000000  0.000000
 Be  0.000000  0.000000  {R}"""
 
-    if mol in {"H4_linear", "H4_linear_arrangement"}:
+    if mol in {"H4_linear", "H4_linear_arrangement","H4_l"}:
         return f"""H  0.000000  0.000000  {-1.5*R}
 H  0.000000  0.000000  {-0.5*R}
 H  0.000000  0.000000  {0.5*R}
 H  0.000000  0.000000  {1.5*R}"""
 
-    if mol in {"H4_rect", "H4_rectangular", "H4_rectangle"}:
+    if mol in {"H4_rect", "H4_rectangular", "H4_rectangle","H4_r"}:
         short = R
         long = H4_RECT_ASPECT * R
         x = 0.5 * short
