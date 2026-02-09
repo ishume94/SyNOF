@@ -266,7 +266,7 @@ def run_regression():
             early_stop_condition="f(loss, complexity) = (loss < 10e-6)" ,
             # Warmup until 2% finished:
             warmup_maxsize_by=0.2 * 0.001,
-            procs=64, #Number of CPU cores to use by Julia
+            procs=192, #Number of CPU cores to use by Julia
         )
         model.fit(X, Y)  # X: (n_samples, norb), Y: (n_samples, norb**4)
         print("PySR fitting complete!")
