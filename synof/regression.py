@@ -248,7 +248,7 @@ def run_regression():
             "square",
             "cube",
         ]
-        warmup_time_in_minutes = 10
+        warmup_time_in_minutes = 20
         model = PySRRegressor(
             model_selection="best",
             elementwise_loss="L1DistLoss()",
@@ -262,7 +262,7 @@ def run_regression():
             populations = 200,
             population_size = 30,
             niterations=10000,
-            timeout_in_seconds=60 * (720 - warmup_time_in_minutes), #Timeout after 12 hours minus warmup
+            timeout_in_seconds=60 * (1320 - warmup_time_in_minutes), #Timeout after 22 hours minus warmup
             early_stop_condition="f(loss, complexity) = (loss < 10e-6)" ,
             # Warmup until 2% finished:
             warmup_maxsize_by=0.2 * 0.001,
