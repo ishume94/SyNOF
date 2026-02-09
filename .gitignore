@@ -1,3 +1,5 @@
 *_calculations
 outputs*
 *.npy
+__pycache__/
+synof/__pycache__/
