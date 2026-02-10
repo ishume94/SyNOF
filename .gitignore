@@ -6,3 +6,4 @@ __pycache__/
 synof/__pycache__/
 synof.egg-info
 synof.egg-info/*
+.vscode/
