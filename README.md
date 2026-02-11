@@ -64,3 +64,11 @@ PySR settings are configured via `config.py`:
 - `CUSTOM_OPERATORS` -> `unary_operators`
 - `TIMEOUT_HOURS` -> `timeout_in_seconds`
 - `PROCS` -> Julia worker processes
+
+To install and run on compute canada clusters:
+- chmod -R u+rw /home/user/envs/SR/julia_env/
+- rm -f /home/user/envs/SR/julia_env/lock.pid
+- export JULIA_DEPOT_PATH="/scratch/user/.julia"
+- export PYTHON_JULIAPKG_PROJECT="/scratch/user/julia_env"
+- Run on terminal to compile Julia.
+- Submit your bash script.
