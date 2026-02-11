@@ -28,7 +28,6 @@ if __name__ == "__main__":
             f.write(f"rdm2_no{idx} = {eq_tensor[idx]}\n")
     
     plot_energies_and_frobenius(Yhat_tensor)
-    #plot_interactive_equations(Yhat_tensor, eq_tensor, basis=BASIS) #Interactive plots are not as useful for larger molecules. Maybe we need to get rid of them.
     plot_diagonal_rdm_elements_only(Yhat_tensor,eq_tensor, basis=BASIS)
     plot_individual_rdm_elements(Yhat_tensor,eq_tensor, basis=BASIS)
     
