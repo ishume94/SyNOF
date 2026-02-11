@@ -12,16 +12,17 @@ from synof.utils import get_molecule_name
 
 def _rdm2_is_sdp(rdm2, tol):
     """
-    Simple PSD check on the 2-RDM reshaped as a (pq, rs) matrix.
-    Uses symmetric part to mitigate numerical asymmetry.
-    Returns: (is_sdp, min_eig)
+    Direct PSD check on the 2-RDM reshaped as a (pq, rs) matrix.
+    No symmetry-mitigation is applied before diagonalization.
+    Returns: (is_sdp, min_eig, max_imag)
     """
     norb = rdm2.shape[0]
     mat = rdm2.reshape(norb * norb, norb * norb)
-    mat = 0.5 * (mat + mat.T)
-    eigvals = np.linalg.eigvalsh(mat)
-    min_eig = float(eigvals[0])
-    return min_eig >= -tol, min_eig
+    eigvals = np.linalg.eigvals(mat)
+    max_imag = float(np.max(np.abs(eigvals.imag)))
+    min_eig = float(np.min(eigvals.real))
+    is_sdp = (max_imag <= tol) and (min_eig >= -tol)
+    return is_sdp, min_eig, max_imag
 
 
 def plot_predicted_energy_sdp(Yhat_tensor, basis=BASIS, tol=RDM2_SDP_TOL):
@@ -41,15 +42,17 @@ def plot_predicted_energy_sdp(Yhat_tensor, basis=BASIS, tol=RDM2_SDP_TOL):
 
     sdp_flags = []
     min_eigs = []
+    max_imags = []
     for i in range(Yhat_tensor.shape[0]):
-        ok, min_eig = _rdm2_is_sdp(Yhat_tensor[i], tol)
+        ok, min_eig, max_imag = _rdm2_is_sdp(Yhat_tensor[i], tol)
         sdp_flags.append(ok)
         min_eigs.append(min_eig)
+        max_imags.append(max_imag)
     sdp_flags = np.array(sdp_flags, dtype=bool)
 
     plt.figure()
-    plt.scatter(R_pred[sdp_flags], E_pred[sdp_flags], c="green", label="SDP", s=40)
-    plt.scatter(R_pred[~sdp_flags], E_pred[~sdp_flags], c="red", label="Not SDP", s=40)
+    plt.scatter(R_pred[sdp_flags], E_pred[sdp_flags], c="green", label="SDP", s=20)
+    plt.scatter(R_pred[~sdp_flags], E_pred[~sdp_flags], c="red", label="Not SDP", s=20)
     plt.xlabel("R (Å)")
     plt.ylabel("Energy (Hartree)")
     plt.title("Predicted 2-RDM Energy with SDP Status")
@@ -59,6 +62,13 @@ def plot_predicted_energy_sdp(Yhat_tensor, basis=BASIS, tol=RDM2_SDP_TOL):
     plt.savefig(plot_path, dpi=300)
     plt.close()
     print(f"Saved: {plot_path}")
+
+    diag_path = os.path.join(plots_dir, "sdp_diagnostics.log")
+    with open(diag_path, "w") as f:
+        f.write("# geometry_index R_angstrom max_imag min_eig is_sdp\n")
+        for i, (R, max_imag, min_eig, is_sdp) in enumerate(zip(R_pred, max_imags, min_eigs, sdp_flags)):
+            f.write(f"{i:4d} {R: .10f} {max_imag: .10e} {min_eig: .10e} {int(is_sdp)}\n")
+    print(f"Saved: {diag_path}")
 
 def plot_individual_rdm_elements(Yhat_tensor, eq_tensor=None, basis=BASIS):
     """
@@ -132,8 +142,8 @@ def plot_individual_rdm_elements(Yhat_tensor, eq_tensor=None, basis=BASIS):
                     else:
                         fig, ax = plt.subplots(figsize=(8, 6))
                     
-                    ax.plot(R_values, fci_values, 'o-', label='FCI', linewidth=2, markersize=6)
-                    ax.plot(R_values, pred_values, 's--', label='Predicted', linewidth=2, markersize=6)
+                    ax.plot(R_values, fci_values, '-', label='FCI', linewidth=4)
+                    ax.plot(R_values, pred_values, '--', label='SyNOF', linewidth=4)
                     ax.set_xlabel('R (Å)', fontsize=12)
                     ax.set_ylabel(f'$\\Gamma_{{{p}{q}{r}{s}}}$', fontsize=14)
                     
@@ -234,8 +244,8 @@ def plot_diagonal_rdm_elements_only(Yhat_tensor, eq_tensor=None, basis=BASIS):
         else:
             fig, ax = plt.subplots(figsize=(8, 6))
         
-        ax.plot(R_values, fci_values, 'o-', label='FCI', linewidth=2, markersize=8)
-        ax.plot(R_values, pred_values, 's--', label='Predicted', linewidth=2, markersize=8)
+        ax.plot(R_values, fci_values, '-', label='FCI', linewidth=4)
+        ax.plot(R_values, pred_values, '--', label='SyNOF', linewidth=4)
         ax.set_xlabel('R (Å)', fontsize=12)
         ax.set_ylabel(f'$\\Gamma_{{{p}{p}{p}{p}}}$', fontsize=14)
         
@@ -333,8 +343,8 @@ def plot_selected_rdm_elements(Yhat_tensor, element_indices=None, basis=BASIS):
         pred_values = Yhat_tensor[:, p, q, r, s]
         
         plt.figure(figsize=(8, 6))
-        plt.plot(R_values, fci_values, 'o-', label='FCI', linewidth=2, markersize=8)
-        plt.plot(R_values, pred_values, 's--', label='Predicted', linewidth=2, markersize=8)
+        plt.plot(R_values, fci_values, '-', label='FCI', linewidth=4)
+        plt.plot(R_values, pred_values, '--', label='SyNOF', linewidth=4)
         plt.xlabel('R (Å)', fontsize=12)
         plt.ylabel(f'$\\Gamma_{{{p}{q}{r}{s}}}$', fontsize=14)
         plt.title(f'2-RDM Element $\\Gamma_{{{p}{q}{r}{s}}}$', fontsize=14)
@@ -382,9 +392,8 @@ def plot_energies_and_frobenius(Yhat_tensor, eq_tensor=None, basis=BASIS, plot_a
 
     # Plot 1: energies
     plt.figure()
-    plt.plot(R_fci, E_fci_ref, label="E(FCI) from PySCF")
-    #plt.plot(R_fci, E_from_2rdm, "--", label="E from FCI 2-RDM (NO)")
-    plt.plot(R_fci, E_pred, "*", label="E from predicted 2-RDM")
+    plt.plot(R_fci, E_fci_ref, label="E(FCI)", linewidth=3)
+    plt.plot(R_fci, E_pred, "--", label="E(SyNOF)", linewidth=3)
     plt.xlabel("R (Å)")
     plt.ylabel("Energy (Hartree)")
     plt.legend()
@@ -407,8 +416,8 @@ def plot_energies_and_frobenius(Yhat_tensor, eq_tensor=None, basis=BASIS, plot_a
 
     # Plot 3: Sanity Check (2RDM from FCI in NO calculated energy vs FCI energy)
     plt.figure()
-    plt.plot(R_fci, E_fci_ref, label="E(FCI) from PySCF")
-    plt.plot(R_fci, E_from_2rdm, "--", label="E from FCI 2-RDM (NO)")
+    plt.plot(R_fci, E_fci_ref, label="E(FCI) from PySCF", linewidth=3)
+    plt.plot(R_fci, E_from_2rdm, "--", label="E from FCI 2-RDM (NO)", linewidth=3)
     plt.xlabel("R (Å)")
     plt.ylabel("Energy (Hartree)")
     plt.legend()
@@ -420,7 +429,7 @@ def plot_energies_and_frobenius(Yhat_tensor, eq_tensor=None, basis=BASIS, plot_a
 
     # Plot 4: Prediction errors
     plt.figure()
-    plt.plot(R_fci, np.abs(E_fci_ref-E_pred), label="|E(FCI) - E(pred)|")
+    plt.plot(R_fci, np.abs(E_fci_ref-E_pred), label="|E(FCI) - E(SyNOF)|")
     plt.xlabel("R (Å)")
     plt.ylabel("Error (Hartree)")
     plt.yscale("log")

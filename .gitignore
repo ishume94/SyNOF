@@ -2,8 +2,9 @@
 outputs*
 *.npy
 *.pyc
-__pycache__/
-synof/__pycache__/
+__pycache__
+synof/__pycache__
 synof.egg-info
 synof.egg-info/*
 .vscode/
+synof/__pycache__/*
