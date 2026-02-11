@@ -8,6 +8,23 @@ def generate_atom_geometry(R, molecule=None):
 
     mol = (molecule or MOLECULE).strip()
 
+    def _linear_h_chain(n_atoms, spacing):
+        center = 0.5 * (n_atoms - 1)
+        points = [(0.0, 0.0, (i - center) * spacing) for i in range(n_atoms)]
+        return "\n".join(f"H  {x:.6f}  {y:.6f}  {z:.6f}" for x, y, z in points)
+
+    def _h_cube_vertices(edge_length):
+        half = 0.5 * edge_length
+        return [
+            (sx * half, sy * half, sz * half)
+            for sx in (-1.0, 1.0)
+            for sy in (-1.0, 1.0)
+            for sz in (-1.0, 1.0)
+        ]
+
+    def _format_h_points(points):
+        return "\n".join(f"H  {x:.6f}  {y:.6f}  {z:.6f}" for x, y, z in points)
+
     if mol == "H2":
         return f"""H  0.000000  0.000000  0.000000
 H  0.000000  0.000000  {R}"""
@@ -24,13 +41,16 @@ He  0.000000  0.000000  {R}"""
         return f"""Be  0.000000  0.000000  0.000000
 Be  0.000000  0.000000  {R}"""
 
-    if mol in {"H4_linear", "H4_linear_arrangement","H4_l"}:
-        return f"""H  0.000000  0.000000  {-1.5*R}
-H  0.000000  0.000000  {-0.5*R}
-H  0.000000  0.000000  {0.5*R}
-H  0.000000  0.000000  {1.5*R}"""
+    if mol in {"H4_linear", "H4_linear_arrangement", "H4l"}:
+        return _linear_h_chain(4, R)
 
-    if mol in {"H4_rect", "H4_rectangular", "H4_rectangle","H4_r"}:
+    if mol in {"H6_linear", "H6_linear_arrangement", "H6l"}:
+        return _linear_h_chain(6, R)
+
+    if mol in {"H8_linear", "H8_linear_arrangement", "H8l"}:
+        return _linear_h_chain(8, R)
+
+    if mol in {"H4_rect", "H4_rectangular", "H4_rectangle", "H4r"}:
         short = R
         long = H4_RECT_ASPECT * R
         x = 0.5 * short
@@ -39,6 +59,26 @@ H  0.000000  0.000000  {1.5*R}"""
 H  {x}  0.000000  {-z}
 H  {-x}  0.000000  {z}
 H  {x}  0.000000  {z}"""
+
+    if mol in {"H8_cube", "H8c"}:
+        # R sets the full edge length of the cube.
+        return _format_h_points(_h_cube_vertices(R))
+
+    if mol in {"H20_cube", "H20c"}:
+        # R sets the full edge length of the cube.
+        # 8 corner atoms + 12 edge-center atoms.
+        half = 0.5 * R
+        corners = _h_cube_vertices(R)
+        edge_centers = []
+        for zero_axis in (0, 1, 2):
+            for s1 in (-1.0, 1.0):
+                for s2 in (-1.0, 1.0):
+                    point = [0.0, 0.0, 0.0]
+                    nonzero_axes = [axis for axis in (0, 1, 2) if axis != zero_axis]
+                    point[nonzero_axes[0]] = s1 * half
+                    point[nonzero_axes[1]] = s2 * half
+                    edge_centers.append(tuple(point))
+        return _format_h_points(corners + edge_centers)
 
     if mol == "H2O":
         # Place in xz plane with H-O-H angle
@@ -66,7 +106,8 @@ H  {-0.5*r_xy}  {-0.866025403784}  {z}"""
 
     raise ValueError(
         f"Unsupported molecule '{mol}'. "
-        "Choose from: H2, LiH, He2, Be2, H4_linear, H4_rect, H2O, NH3."
+        "Choose from: H2, LiH, He2, Be2, H4_linear, H6_linear, H8_linear, "
+        "H4_rect, H8_cube, H20_cube, H2O, NH3."
     )
 
 

@@ -22,9 +22,10 @@ Main parameters:
 - `MOLECULE`
 - `H4_RECT_ASPECT`, `H2O_ANGLE_DEG`, `NH3_ANGLE_DEG`
 - `RDM2_SYM_TOL`, `RDM2_SDP_TOL`
+- `CUSTOM_OPERATORS`, `TIMEOUT_HOURS`, `PROCS`
 
 Supported molecules in `synof/template.py`:
-- `H2`, `LiH`, `He2`, `Be2`, `H4_linear`, `H4_rect`, `H2O`, `NH3`
+- `H2`, `LiH`, `He2`, `Be2`, `H4_linear`, `H6_linear`, `H8_linear`, `H4_rect`, `H8_cube`, `H20_cube`, `H2O`, `NH3`
 
 ## Generate results
 
@@ -59,4 +60,7 @@ Global outputs include:
 
 ## Note
 
-`run_regression()` currently sets `procs=192` for PySR in `synof/regression.py`. Adjust this to match your machine.
+PySR settings are configured via `config.py`:
+- `CUSTOM_OPERATORS` -> `unary_operators`
+- `TIMEOUT_HOURS` -> `timeout_in_seconds`
+- `PROCS` -> Julia worker processes

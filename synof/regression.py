@@ -5,7 +5,9 @@ from synof.utils import get_molecule_name
 from synof.template import TEMPLATE
 from natsort import natsorted
 from pysr import PySRRegressor
-from synof.config import RDM2_SYM_TOL
+from synof import config as cfg
+
+RDM2_SYM_TOL = cfg.RDM2_SYM_TOL
 
 def unflatten_to_2rdm(vec, norb):
     return vec.reshape(norb, norb, norb, norb)
@@ -241,14 +243,30 @@ def run_regression():
 
     def multi_output_symbolic_regression(X, Y):
         print("Fitting PySR model...")
-        custom_operators = [
-            "sqrt",
-        ]
-        standard_operators = [
-            "square",
-            "cube",
-        ]
-        warmup_time_in_minutes = 20
+
+        custom_operators = getattr(
+            cfg, "CUSTOM_OPERATORS", getattr(cfg, "PYSR_CUSTOM_OPERATORS", ["sqrt"])
+        )
+        timeout_hours = float(
+            getattr(cfg, "TIMEOUT_HOURS", getattr(cfg, "PYSR_TIMEOUT_HOURS", 22.0))
+        )
+        procs = int(getattr(cfg, "PROCS", getattr(cfg, "PYSR_PROCS", 192)))
+
+        if not isinstance(custom_operators, (list, tuple)):
+            raise TypeError(
+                "CUSTOM_OPERATORS must be a list/tuple of PySR unary operator names."
+            )
+        if timeout_hours <= 0:
+            raise ValueError("TIMEOUT_HOURS must be > 0.")
+        if procs <= 0:
+            raise ValueError("PROCS must be > 0.")
+
+        timeout_seconds = int(round(timeout_hours * 3600.0))
+
+        print(f"  PySR unary operators: {list(custom_operators)}")
+        print(f"  PySR timeout: {timeout_hours:.2f} h ({timeout_seconds} s)")
+        print(f"  PySR procs: {procs}")
+
         model = PySRRegressor(
             model_selection="best",
             elementwise_loss="L1DistLoss()",
@@ -256,17 +274,17 @@ def run_regression():
             update=False,
             precision=64,
             binary_operators=["+", "-", "*", "/"],
-            unary_operators=custom_operators,
+            unary_operators=list(custom_operators),
             maxsize=30,
             maxdepth=20,
             populations = 200,
             population_size = 30,
             niterations=10000,
-            timeout_in_seconds=60 * (1320 - warmup_time_in_minutes), #Timeout after 22 hours minus warmup
+            timeout_in_seconds=timeout_seconds,
             early_stop_condition="f(loss, complexity) = (loss < 10e-6)" ,
             # Warmup until 2% finished:
             warmup_maxsize_by=0.2 * 0.001,
-            procs=192, #Number of CPU cores to use by Julia
+            procs=procs, #Number of CPU cores to use by Julia
         )
         model.fit(X, Y)  # X: (n_samples, norb), Y: (n_samples, norb**4)
         print("PySR fitting complete!")

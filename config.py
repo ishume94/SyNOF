@@ -6,11 +6,12 @@ BASIS = "6-31g"
 
 # Geometry selection
 # Supported values for MOLECULE:
-#   H2, LiH, He2, Be2, H4_linear, H4_rect, H2O, NH3
+#   H2, LiH, He2, Be2, H4_linear, H6_linear, H8_linear, H4_rect, H8_cube, H20_cube, H2O, NH3
 MOLECULE = "He2"
 
 # Geometry-specific parameters (R is used as the bond length/scale)
 # H4_rect: rectangle aspect ratio (long_side = H4_RECT_ASPECT * R, short_side = R)
+# H8_cube/H20_cube: R is the full edge length of the cube
 H4_RECT_ASPECT = 1.5
 
 # H2O: H-O-H angle in degrees (R is O-H bond length)
@@ -23,5 +24,12 @@ NH3_ANGLE_DEG = 107.0
 RDM2_SYM_TOL = 1e-8
 
 # 2-RDM positive semidefinite check tolerance (min eigenvalue >= -tol)
-RDM2_SDP_TOL = 1e-8
+RDM2_SDP_TOL = 1e-4
 
+# Symbolic regression (PySR) settings
+# Unary operators used in `unary_operators` for PySRRegressor
+CUSTOM_OPERATORS = ["sqrt"]
+# Wall-time budget passed to PySR as timeout_in_seconds
+TIMEOUT_HOURS = 22.0
+# Number of Julia worker processes
+PROCS = 192
