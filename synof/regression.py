@@ -244,47 +244,106 @@ def run_regression():
     def multi_output_symbolic_regression(X, Y):
         print("Fitting PySR model...")
 
+        model_selection = getattr(
+            cfg, "MODEL_SELECTION", getattr(cfg, "PYSR_MODEL_SELECTION", "best")
+        )
+        elementwise_loss = getattr(
+            cfg, "ELEMENTWISE_LOSS", getattr(cfg, "PYSR_ELEMENTWISE_LOSS", "L1DistLoss()")
+        )
+        progress = bool(getattr(cfg, "PROGRESS", getattr(cfg, "PYSR_PROGRESS", False)))
+        update = bool(getattr(cfg, "UPDATE", getattr(cfg, "PYSR_UPDATE", False)))
+        precision = int(getattr(cfg, "PRECISION", getattr(cfg, "PYSR_PRECISION", 64)))
+        binary_operators = getattr(
+            cfg, "BINARY_OPERATORS", getattr(cfg, "PYSR_BINARY_OPERATORS", ["+", "-", "*", "/"])
+        )
         custom_operators = getattr(
             cfg, "CUSTOM_OPERATORS", getattr(cfg, "PYSR_CUSTOM_OPERATORS", ["sqrt"])
         )
+        maxsize = int(getattr(cfg, "MAXSIZE", getattr(cfg, "PYSR_MAXSIZE", 30)))
+        maxdepth = int(getattr(cfg, "MAXDEPTH", getattr(cfg, "PYSR_MAXDEPTH", 20)))
+        populations = int(getattr(cfg, "POPULATIONS", getattr(cfg, "PYSR_POPULATIONS", 200)))
+        population_size = int(
+            getattr(cfg, "POPULATION_SIZE", getattr(cfg, "PYSR_POPULATION_SIZE", 30))
+        )
+        niterations = int(getattr(cfg, "NITERATIONS", getattr(cfg, "PYSR_NITERATIONS", 10000)))
         timeout_hours = float(
             getattr(cfg, "TIMEOUT_HOURS", getattr(cfg, "PYSR_TIMEOUT_HOURS", 22.0))
         )
+        early_stop_condition = getattr(
+            cfg,
+            "EARLY_STOP_CONDITION",
+            getattr(cfg, "PYSR_EARLY_STOP_CONDITION", "f(loss, complexity) = (loss < 10e-6)"),
+        )
+        warmup_maxsize_by = float(
+            getattr(cfg, "WARMUP_MAXSIZE_BY", getattr(cfg, "PYSR_WARMUP_MAXSIZE_BY", 0.2 * 0.001))
+        )
         procs = int(getattr(cfg, "PROCS", getattr(cfg, "PYSR_PROCS", 192)))
 
+        if not isinstance(model_selection, str) or not model_selection:
+            raise TypeError("MODEL_SELECTION must be a non-empty string.")
+        if not isinstance(elementwise_loss, str) or not elementwise_loss:
+            raise TypeError("ELEMENTWISE_LOSS must be a non-empty string.")
+        if not isinstance(binary_operators, (list, tuple)):
+            raise TypeError("BINARY_OPERATORS must be a list/tuple of operator strings.")
         if not isinstance(custom_operators, (list, tuple)):
             raise TypeError(
                 "CUSTOM_OPERATORS must be a list/tuple of PySR unary operator names."
             )
+        if precision <= 0:
+            raise ValueError("PRECISION must be > 0.")
+        if maxsize <= 0:
+            raise ValueError("MAXSIZE must be > 0.")
+        if maxdepth <= 0:
+            raise ValueError("MAXDEPTH must be > 0.")
+        if populations <= 0:
+            raise ValueError("POPULATIONS must be > 0.")
+        if population_size <= 0:
+            raise ValueError("POPULATION_SIZE must be > 0.")
+        if niterations <= 0:
+            raise ValueError("NITERATIONS must be > 0.")
         if timeout_hours <= 0:
             raise ValueError("TIMEOUT_HOURS must be > 0.")
+        if not isinstance(early_stop_condition, str) or not early_stop_condition:
+            raise TypeError("EARLY_STOP_CONDITION must be a non-empty string.")
+        if warmup_maxsize_by < 0:
+            raise ValueError("WARMUP_MAXSIZE_BY must be >= 0.")
         if procs <= 0:
             raise ValueError("PROCS must be > 0.")
 
         timeout_seconds = int(round(timeout_hours * 3600.0))
 
+        print(f"  PySR model_selection: {model_selection}")
+        print(f"  PySR elementwise_loss: {elementwise_loss}")
+        print(f"  PySR progress/update: {progress}/{update}")
+        print(f"  PySR precision: {precision}")
+        print(f"  PySR binary operators: {list(binary_operators)}")
         print(f"  PySR unary operators: {list(custom_operators)}")
+        print(f"  PySR maxsize/maxdepth: {maxsize}/{maxdepth}")
+        print(f"  PySR populations/population_size: {populations}/{population_size}")
+        print(f"  PySR niterations: {niterations}")
         print(f"  PySR timeout: {timeout_hours:.2f} h ({timeout_seconds} s)")
+        print(f"  PySR early_stop_condition: {early_stop_condition}")
+        print(f"  PySR warmup_maxsize_by: {warmup_maxsize_by}")
         print(f"  PySR procs: {procs}")
 
         model = PySRRegressor(
-            model_selection="best",
-            elementwise_loss="L1DistLoss()",
-            progress=False,
-            update=False,
-            precision=64,
-            binary_operators=["+", "-", "*", "/"],
+            model_selection=model_selection,
+            elementwise_loss=elementwise_loss,
+            progress=progress,
+            update=update,
+            precision=precision,
+            binary_operators=list(binary_operators),
             unary_operators=list(custom_operators),
-            maxsize=30,
-            maxdepth=20,
-            populations = 200,
-            population_size = 30,
-            niterations=10000,
+            maxsize=maxsize,
+            maxdepth=maxdepth,
+            populations=populations,
+            population_size=population_size,
+            niterations=niterations,
             timeout_in_seconds=timeout_seconds,
-            early_stop_condition="f(loss, complexity) = (loss < 10e-6)" ,
+            early_stop_condition=early_stop_condition,
             # Warmup until 2% finished:
-            warmup_maxsize_by=0.2 * 0.001,
-            procs=procs, #Number of CPU cores to use by Julia
+            warmup_maxsize_by=warmup_maxsize_by,
+            procs=procs,  # Number of CPU cores to use by Julia
         )
         model.fit(X, Y)  # X: (n_samples, norb), Y: (n_samples, norb**4)
         print("PySR fitting complete!")

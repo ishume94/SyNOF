@@ -33,3 +33,19 @@ CUSTOM_OPERATORS = ["sqrt"]
 TIMEOUT_HOURS = 22.0
 # Number of Julia worker processes
 PROCS = 192
+
+# Additional PySRRegressor options
+MODEL_SELECTION = "best"
+ELEMENTWISE_LOSS = "L1DistLoss()"
+PROGRESS = False
+UPDATE = False
+PRECISION = 64
+BINARY_OPERATORS = ["+", "-", "*", "/"]
+MAXSIZE = 30
+MAXDEPTH = 20
+POPULATIONS = 200
+POPULATION_SIZE = 30
+NITERATIONS = 10000
+EARLY_STOP_CONDITION = "f(loss, complexity) = (loss < 10e-6)"
+# Warmup until 2% finished
+WARMUP_MAXSIZE_BY = 0.2 * 0.001
