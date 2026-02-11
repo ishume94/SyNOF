@@ -47,7 +47,7 @@ assert n_data.shape[0] == n_samples, "X and y sample counts differ"
 assert n_data.shape[1] == norb, "Occupations length must match norb"
 
 print(f"Data shape: {n_samples} samples, {norb} orbitals")
-# Now reuse your existing utilities:
+# Now reuse our existing utilities to get the predicted 2-RDM tensor and best equations:
 Yhat_tensor = predict_2rdm_tensor(model, n_data, norb)   # (n_samples, norb, norb, norb, norb)
 eq_tensor   = best_equations_tensor(model, norb)         # (norb, norb, norb, norb)
 
