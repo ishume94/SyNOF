@@ -90,6 +90,67 @@ def _compute_sdp_diagnostics(rdm2_tensor, tol):
     )
 
 
+def _rdm2_trace(rdm2):
+    """
+    Trace of the 2-RDM in SDP-matrix ordering M[(p,r),(q,s)] = D[p,q,r,s]:
+      Tr(M) = sum_{p,r} D[p,p,r,r]
+    """
+    return float(np.real(np.einsum("pprr->", rdm2)))
+
+
+def _collect_trace_targets_from_occ_files(mol_name):
+    """
+    Build trace targets N(N-1) from spin-summed occupations for each geometry.
+    Returns arrays sorted by geometry R:
+      R_occ, trace_targets, n_electrons
+    """
+    from natsort import natsorted
+    from .analysis import _parse_R_from_folder
+
+    base = f"{mol_name}_calculations"
+    occ_files = []
+
+    for root, _, files in os.walk(base):
+        for filename in files:
+            if filename.endswith("_occ_spin_summed.npy"):
+                occ_files.append(os.path.join(root, filename))
+
+    if not occ_files:
+        raise FileNotFoundError(f"No '*_occ_spin_summed.npy' files found in '{base}'.")
+
+    rows = []
+    for occ_file in natsorted(occ_files):
+        folder = os.path.basename(os.path.dirname(occ_file))
+        R = _parse_R_from_folder(folder, mol_name)
+        occ = np.load(occ_file)
+        n_electrons = float(np.sum(occ))
+        trace_target = n_electrons * (n_electrons - 1.0)
+        rows.append((R, trace_target, n_electrons))
+
+    rows.sort(key=lambda t: t[0])
+    R_occ = np.array([row[0] for row in rows], dtype=float)
+    trace_targets = np.array([row[1] for row in rows], dtype=float)
+    n_electrons = np.array([row[2] for row in rows], dtype=float)
+    return R_occ, trace_targets, n_electrons
+
+
+def _compute_trace_diagnostics(rdm2_tensor, trace_targets, tol):
+    """
+    Compute trace diagnostics for each 2-RDM in a tensor batch.
+    Returns:
+      trace_flags (bool array), traces (float array), abs_errors (float array)
+    """
+    traces = np.array([_rdm2_trace(rdm2_tensor[i]) for i in range(rdm2_tensor.shape[0])], dtype=float)
+    trace_targets = np.asarray(trace_targets, dtype=float)
+    if trace_targets.shape != traces.shape:
+        raise ValueError(
+            f"Trace target shape {trace_targets.shape} does not match trace values {traces.shape}."
+        )
+    abs_errors = np.abs(traces - trace_targets)
+    trace_flags = abs_errors <= tol
+    return trace_flags, traces, abs_errors
+
+
 def plot_predicted_energy_sdp(Yhat_tensor, basis=BASIS, tol=RDM2_SDP_TOL):
     """
     Plot E(predicted 2-RDM) vs R, colored by SDP status.
@@ -154,6 +215,45 @@ def plot_predicted_energy_sdp(Yhat_tensor, basis=BASIS, tol=RDM2_SDP_TOL):
         ):
             f.write(f"{i:4d} {R: .10f} {max_antiherm: .10e} {min_eig: .10e} {int(is_sdp)}\n")
     print(f"Saved: {fci_diag_path}")
+
+    # Trace condition diagnostics for predicted 2-RDM + FullCI reference trace
+    if not np.allclose(R_pred, R_fci):
+        raise ValueError("Inconsistent R grids between predicted and FullCI datasets.")
+
+    R_occ, trace_targets, n_electrons = _collect_trace_targets_from_occ_files(mol_name)
+    if not np.allclose(R_pred, R_occ):
+        raise ValueError("Inconsistent R grids between predicted tensors and occupation files.")
+
+    pred_trace_flags, pred_traces, pred_trace_abs_errors = _compute_trace_diagnostics(
+        Yhat_tensor, trace_targets, tol
+    )
+    _, fci_traces, fci_trace_abs_errors = _compute_trace_diagnostics(
+        rdm2_fci, trace_targets, tol
+    )
+
+    trace_diag_path = os.path.join(plots_dir, "trace_diagnostics.log")
+    with open(trace_diag_path, "w") as f:
+        f.write(
+            "# geometry_index R_angstrom N_electrons trace_target pred_trace pred_abs_error "
+            "is_trace_ok fci_trace fci_abs_error\n"
+        )
+        for i, (R, n_e, target, pred_trace, pred_abs_err, is_ok, fci_trace, fci_abs_err) in enumerate(
+            zip(
+                R_pred,
+                n_electrons,
+                trace_targets,
+                pred_traces,
+                pred_trace_abs_errors,
+                pred_trace_flags,
+                fci_traces,
+                fci_trace_abs_errors,
+            )
+        ):
+            f.write(
+                f"{i:4d} {R: .10f} {n_e: .10f} {target: .10e} {pred_trace: .10e} "
+                f"{pred_abs_err: .10e} {int(is_ok)} {fci_trace: .10e} {fci_abs_err: .10e}\n"
+            )
+    print(f"Saved: {trace_diag_path}")
 
 def plot_individual_rdm_elements(Yhat_tensor, eq_tensor=None, basis=BASIS):
     """
