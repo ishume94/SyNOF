@@ -12,17 +12,82 @@ from synof.utils import get_molecule_name
 
 def _rdm2_is_sdp(rdm2, tol):
     """
-    Direct PSD check on the 2-RDM reshaped as a (pq, rs) matrix.
-    No symmetry-mitigation is applied before diagonalization.
-    Returns: (is_sdp, min_eig, max_imag)
+    SDP check for a PySCF-style 2-RDM.
+    PySCF ordering is D[p,q,r,s] = <a_p^+ a_r^+ a_s a_q>.
+    The SDP matrix is M[(p,r),(q,s)] = D[p,q,r,s].
+    Returns: (is_sdp, min_eig, max_antiherm)
     """
     norb = rdm2.shape[0]
-    mat = rdm2.reshape(norb * norb, norb * norb)
-    eigvals = np.linalg.eigvals(mat)
-    max_imag = float(np.max(np.abs(eigvals.imag)))
-    min_eig = float(np.min(eigvals.real))
-    is_sdp = (max_imag <= tol) and (min_eig >= -tol)
-    return is_sdp, min_eig, max_imag
+    mat = rdm2.transpose(0, 2, 1, 3).reshape(norb * norb, norb * norb)
+    max_antiherm = float(np.max(np.abs(mat - mat.conj().T)))
+    mat_herm = 0.5 * (mat + mat.conj().T)
+    eigvals = np.linalg.eigvalsh(mat_herm)
+    min_eig = float(np.min(eigvals))
+    is_sdp = (max_antiherm <= tol) and (min_eig >= -tol)
+    return is_sdp, min_eig, max_antiherm
+
+
+def _collect_fci_energy_and_rdm2_from_files(mol_name):
+    """
+    Load FCI energies and FCI 2-RDM tensors directly from pipeline output files.
+    Returns arrays sorted by geometry R:
+      R_fci, E_fci_ref, rdm2_fci
+    """
+    from .analysis import _parse_R_from_folder
+
+    base = f"{mol_name}_calculations"
+    rows = []
+
+    for root, _, files in os.walk(base):
+        rdm2_file = None
+        energies_file = None
+        for filename in files:
+            full_path = os.path.join(root, filename)
+            if filename.endswith("_rdm2_no.npy"):
+                rdm2_file = full_path
+            elif filename.endswith("_energies.npy"):
+                energies_file = full_path
+
+        if rdm2_file is None or energies_file is None:
+            continue
+
+        folder = os.path.basename(root)
+        R = _parse_R_from_folder(folder, mol_name)
+        E_fci = float(np.load(energies_file)[1])  # [E_rhf, E_fci]
+        rdm2_fci = np.load(rdm2_file)
+        rows.append((R, E_fci, rdm2_fci))
+
+    if not rows:
+        raise FileNotFoundError(
+            f"No geometry folders with both '*_energies.npy' and '*_rdm2_no.npy' found in '{base}'."
+        )
+
+    rows.sort(key=lambda t: t[0])
+    R_fci = np.array([row[0] for row in rows], dtype=float)
+    E_fci_ref = np.array([row[1] for row in rows], dtype=float)
+    rdm2_fci = np.array([row[2] for row in rows])
+    return R_fci, E_fci_ref, rdm2_fci
+
+
+def _compute_sdp_diagnostics(rdm2_tensor, tol):
+    """
+    Compute SDP status and eig diagnostics for each 2-RDM in a tensor batch.
+    Returns:
+      sdp_flags (bool array), min_eigs (float array), max_antiherms (float array)
+    """
+    sdp_flags = []
+    min_eigs = []
+    max_antiherms = []
+    for i in range(rdm2_tensor.shape[0]):
+        ok, min_eig, max_antiherm = _rdm2_is_sdp(rdm2_tensor[i], tol)
+        sdp_flags.append(ok)
+        min_eigs.append(min_eig)
+        max_antiherms.append(max_antiherm)
+    return (
+        np.array(sdp_flags, dtype=bool),
+        np.array(min_eigs, dtype=float),
+        np.array(max_antiherms, dtype=float),
+    )
 
 
 def plot_predicted_energy_sdp(Yhat_tensor, basis=BASIS, tol=RDM2_SDP_TOL):
@@ -40,19 +105,11 @@ def plot_predicted_energy_sdp(Yhat_tensor, basis=BASIS, tol=RDM2_SDP_TOL):
 
     R_pred, E_pred = compute_energy_from_predicted_2rdm(Yhat_tensor, basis=basis)
 
-    sdp_flags = []
-    min_eigs = []
-    max_imags = []
-    for i in range(Yhat_tensor.shape[0]):
-        ok, min_eig, max_imag = _rdm2_is_sdp(Yhat_tensor[i], tol)
-        sdp_flags.append(ok)
-        min_eigs.append(min_eig)
-        max_imags.append(max_imag)
-    sdp_flags = np.array(sdp_flags, dtype=bool)
+    pred_sdp_flags, pred_min_eigs, pred_max_antiherms = _compute_sdp_diagnostics(Yhat_tensor, tol)
 
     plt.figure()
-    plt.scatter(R_pred[sdp_flags], E_pred[sdp_flags], c="green", label="SDP", s=20)
-    plt.scatter(R_pred[~sdp_flags], E_pred[~sdp_flags], c="red", label="Not SDP", s=20)
+    plt.scatter(R_pred[pred_sdp_flags], E_pred[pred_sdp_flags], c="green", label="SDP", s=20)
+    plt.scatter(R_pred[~pred_sdp_flags], E_pred[~pred_sdp_flags], c="red", label="Not SDP", s=20)
     plt.xlabel("R (Å)")
     plt.ylabel("Energy (Hartree)")
     plt.title("Predicted 2-RDM Energy with SDP Status")
@@ -65,10 +122,38 @@ def plot_predicted_energy_sdp(Yhat_tensor, basis=BASIS, tol=RDM2_SDP_TOL):
 
     diag_path = os.path.join(plots_dir, "sdp_diagnostics.log")
     with open(diag_path, "w") as f:
-        f.write("# geometry_index R_angstrom max_imag min_eig is_sdp\n")
-        for i, (R, max_imag, min_eig, is_sdp) in enumerate(zip(R_pred, max_imags, min_eigs, sdp_flags)):
-            f.write(f"{i:4d} {R: .10f} {max_imag: .10e} {min_eig: .10e} {int(is_sdp)}\n")
+        f.write("# geometry_index R_angstrom max_antiherm min_eig is_sdp\n")
+        for i, (R, max_antiherm, min_eig, is_sdp) in enumerate(
+            zip(R_pred, pred_max_antiherms, pred_min_eigs, pred_sdp_flags)
+        ):
+            f.write(f"{i:4d} {R: .10f} {max_antiherm: .10e} {min_eig: .10e} {int(is_sdp)}\n")
     print(f"Saved: {diag_path}")
+
+    # FullCI reference data (loaded directly from pipeline files)
+    R_fci, E_fci_ref, rdm2_fci = _collect_fci_energy_and_rdm2_from_files(mol_name)
+    fci_sdp_flags, fci_min_eigs, fci_max_antiherms = _compute_sdp_diagnostics(rdm2_fci, tol)
+
+    plt.figure()
+    plt.scatter(R_fci[fci_sdp_flags], E_fci_ref[fci_sdp_flags], c="green", label="SDP", s=20)
+    plt.scatter(R_fci[~fci_sdp_flags], E_fci_ref[~fci_sdp_flags], c="red", label="Not SDP", s=20)
+    plt.xlabel("R (Å)")
+    plt.ylabel("Energy (Hartree)")
+    plt.title("FullCI 2-RDM Energy with SDP Status")
+    plt.legend()
+    plt.tight_layout()
+    fci_plot_path = os.path.join(plots_dir, "fci_energy_sdp.png")
+    plt.savefig(fci_plot_path, dpi=300)
+    plt.close()
+    print(f"Saved: {fci_plot_path}")
+
+    fci_diag_path = os.path.join(plots_dir, "fci_sdp_diagnostics.log")
+    with open(fci_diag_path, "w") as f:
+        f.write("# geometry_index R_angstrom max_antiherm min_eig is_sdp\n")
+        for i, (R, max_antiherm, min_eig, is_sdp) in enumerate(
+            zip(R_fci, fci_max_antiherms, fci_min_eigs, fci_sdp_flags)
+        ):
+            f.write(f"{i:4d} {R: .10f} {max_antiherm: .10e} {min_eig: .10e} {int(is_sdp)}\n")
+    print(f"Saved: {fci_diag_path}")
 
 def plot_individual_rdm_elements(Yhat_tensor, eq_tensor=None, basis=BASIS):
     """

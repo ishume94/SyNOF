@@ -90,7 +90,9 @@ R = {R}  # Distance parameter
 RDM2_SYM_TOL = {RDM2_SYM_TOL}
 
 def _rdm2_symmetry_stats(rdm2):
-    # Symmetry for spin-summed spatial 2-RDM (chemist's notation):
+    # Symmetry for spin-summed spatial 2-RDM in PySCF ordering:
+    #   D[p,q,r,s] = <a_p^+ a_r^+ a_s a_q>
+    # For real closed-shell cases, this implies:
     #   D[p,q,r,s] == D[q,p,s,r] and D[p,q,r,s] == D[r,s,p,q]
     max_pair_swap = np.max(np.abs(rdm2 - rdm2.transpose(1, 0, 3, 2)))
     max_pair_exchange = np.max(np.abs(rdm2 - rdm2.transpose(2, 3, 0, 1)))
@@ -182,8 +184,11 @@ rdm1_no_diag = U_diag.conj().T @ rdm1_mo @ U_diag
 
 # 2-RDM in raw-diagonal NO basis
 rdm2_no_diag = np.einsum(
-    'pi,qj,pqrs,rk,sl->ijkl',
-    U_diag.conj(), U_diag.conj(), rdm2_mo, U_diag, U_diag,
+    # PySCF order: D[p,q,r,s] = <a_p^+ a_r^+ a_s a_q>
+    # Creation indices are 1st and 3rd -> transform with U^*
+    # Annihilation indices are 2nd and 4th -> transform with U
+    'pi,qj,rk,sl,pqrs->ijkl',
+    U_diag.conj(), U_diag, U_diag.conj(), U_diag, rdm2_mo,
     optimize=True
 )
 tol = 1e-10
