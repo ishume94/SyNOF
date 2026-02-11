@@ -112,7 +112,7 @@ def plot_predicted_energy_sdp(Yhat_tensor, basis=BASIS, tol=RDM2_SDP_TOL):
     plt.scatter(R_pred[~pred_sdp_flags], E_pred[~pred_sdp_flags], c="red", label="Not SDP", s=20)
     plt.xlabel("R (Å)")
     plt.ylabel("Energy (Hartree)")
-    plt.title("Predicted 2-RDM Energy with SDP Status")
+    plt.title("SyNOF 2-RDM Energy with SDP Status")
     plt.legend()
     plt.tight_layout()
     plot_path = os.path.join(plots_dir, "predicted_energy_sdp.png")
