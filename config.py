@@ -39,6 +39,10 @@ MODEL_SELECTION = "best"
 ELEMENTWISE_LOSS = "L1DistLoss()"
 PROGRESS = False
 UPDATE = False
+VERBOSITY = 0 #0: Minimal output. 1: Default output. 
+DENOISE = False #Use a Gaussian process to denoise the data before regression.
+# None disables feature selection; an int keeps that many input features.
+SELECT_K_FEATURES = None
 PRECISION = 64
 BINARY_OPERATORS = ["+", "-", "*", "/"]
 MAXSIZE = 30

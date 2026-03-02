@@ -9,6 +9,20 @@ from .config import POINTS, R_MIN, R_MAX, BASIS, MOLECULE, RDM2_SYM_TOL
 
 R_values = np.linspace(R_MIN, R_MAX, POINTS)
 
+
+def _geometry_data_present(molecule_folder):
+    required_suffixes = (
+        "_occ_spin_summed.npy",
+        "_rdm2_no.npy",
+        "_energies.npy",
+    )
+    files = os.listdir(molecule_folder) if os.path.isdir(molecule_folder) else []
+    return all(
+        any(filename.endswith(suffix) for filename in files)
+        for suffix in required_suffixes
+    )
+
+
 def run_files_organized():
     mol_name = get_molecule_name(TEMPLATE)
     main_results_folder = f"{mol_name}_calculations"
@@ -41,6 +55,10 @@ def run_files_organized():
                     RDM2_SYM_TOL=RDM2_SYM_TOL
                 ))
             total_new_files += 1
+
+        if _geometry_data_present(molecule_folder):
+            print(f"[{i}/{POINTS}] Skipping {py_file} (data already present)")
+            continue
 
         print(f"[{i}/{POINTS}] Running {py_file}...")
         output = subprocess.run(
