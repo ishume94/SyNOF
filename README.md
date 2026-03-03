@@ -72,20 +72,11 @@ Per-geometry folders contain saved arrays such as:
 - `*_rdm2_no.npy`, `*_rdm1_no.npy`, `*_C_no.npy`, `*_occ_spin_summed.npy`
 - `*_energies.npy` (`[E_rhf, E_fci]`)
 
-Global outputs include:
+Main outputs include:
 - `Yhat_tensor.npy`
 - `eq_tensor.npy`
 - `best_equations.log`
 - plots under `X_calculations/plots/`
-
-## Module map
-
-- `synof/calculations.py`: geometry sweep + PySCF job execution.
-- `synof/regression.py`: symmetry-aware target construction + PySR fitting.
-- `synof/analysis.py`: energy reconstruction and Frobenius error metrics.
-- `synof/plotting.py`: static/interactive plots and SDP checks.
-- `synof/template.py`: geometry builder + generated PySCF script template.
-- `synof/utils.py`: molecule naming helpers.
 
 ## Note
 
@@ -101,3 +92,5 @@ To install and run on compute canada clusters:
 - export PYTHON_JULIAPKG_PROJECT="/scratch/user/julia_env"
 - Run on terminal to compile Julia.
 - Submit your bash script.
+
+To check if a run on compute canada is close toconverging, you can verify the top 10 elements with the maximum minimum loss across all files using the check_loss_and_equations.sh script. The number of elements to check needs to be modified independently.
