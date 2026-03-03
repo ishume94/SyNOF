@@ -5,9 +5,17 @@ import os
 
 import pandas as pd
 import matplotlib.pyplot as plt
-from synof.analysis import compute_energy_from_fci_2rdm, compute_energy_from_predicted_2rdm, compute_frobenius_diff
+from synof.analysis import (
+    compute_energy_from_fci_2rdm,
+    compute_energy_from_predicted_2rdm,
+    compute_frobenius_diff,
+)
 from synof.template import TEMPLATE
 from synof.utils import get_molecule_name
+
+
+def _threshold_tag(threshold):
+    return f"{threshold:.1e}".replace("+", "")
 
 
 def _rdm2_is_sdp(rdm2, tol):
@@ -254,6 +262,92 @@ def plot_predicted_energy_sdp(Yhat_tensor, basis=BASIS, tol=RDM2_SDP_TOL):
                 f"{pred_abs_err: .10e} {int(is_ok)} {fci_trace: .10e} {fci_abs_err: .10e}\n"
             )
     print(f"Saved: {trace_diag_path}")
+
+
+def plot_thresholded_fci_energy_and_error(
+    R_values, E_fci_ref, E_thresholded, threshold, plots_dir=None, output_tag=""
+):
+    """
+    Plot the FullCI PES and the threshold-pruned FullCI PES, and also save
+    a separate absolute energy error plot.
+    """
+    R_values = np.asarray(R_values, dtype=float)
+    E_fci_ref = np.asarray(E_fci_ref, dtype=float)
+    E_thresholded = np.asarray(E_thresholded, dtype=float)
+    abs_error = np.abs(E_fci_ref - E_thresholded)
+    abs_error_plot = np.maximum(abs_error, np.finfo(float).tiny)
+
+    if plots_dir is None:
+        mol_name = get_molecule_name(TEMPLATE)
+        plots_dir = os.path.join(f"{mol_name}_calculations", "plots")
+    os.makedirs(plots_dir, exist_ok=True)
+
+    plt.figure()
+    plt.plot(R_values, E_fci_ref, label="E(FCI)", linewidth=3)
+    plt.plot(
+        R_values,
+        E_thresholded,
+        "--",
+        label=f"E(FCI, |Γ| >= {threshold:.1e})",
+        linewidth=3,
+    )
+    plt.xlabel("R (Å)")
+    plt.ylabel("Energy (Hartree)")
+    plt.legend()
+    plt.tight_layout()
+    energy_plot_path = os.path.join(
+        plots_dir,
+        f"threshold_cleanup_{_threshold_tag(threshold)}{output_tag}_energies.png",
+    )
+    plt.savefig(energy_plot_path, dpi=300)
+    plt.close()
+
+    plt.figure()
+    plt.plot(
+        R_values,
+        abs_error_plot,
+        label=f"|E(FCI) - E(FCI, |Γ| >= {threshold:.1e})|",
+    )
+    plt.xlabel("R (Å)")
+    plt.ylabel("Error (Hartree)")
+    plt.yscale("log")
+    plt.legend()
+    plt.tight_layout()
+    error_plot_path = os.path.join(
+        plots_dir,
+        f"threshold_cleanup_{_threshold_tag(threshold)}{output_tag}_errors.png",
+    )
+    plt.savefig(error_plot_path, dpi=300)
+    plt.close()
+    return energy_plot_path, error_plot_path
+
+
+def plot_thresholded_fci_pruning_fraction(
+    R_values, zeroed_fraction, threshold, plots_dir=None, output_tag=""
+):
+    """
+    Plot the fraction of zeroed FullCI 2-RDM elements along the PES.
+    """
+    R_values = np.asarray(R_values, dtype=float)
+    zeroed_fraction = np.asarray(zeroed_fraction, dtype=float)
+
+    if plots_dir is None:
+        mol_name = get_molecule_name(TEMPLATE)
+        plots_dir = os.path.join(f"{mol_name}_calculations", "plots")
+    os.makedirs(plots_dir, exist_ok=True)
+
+    plt.figure()
+    plt.plot(R_values, zeroed_fraction)
+    plt.xlabel("R (Å)")
+    plt.ylabel("Zeroed fraction")
+    plt.tight_layout()
+    plot_path = os.path.join(
+        plots_dir,
+        f"threshold_cleanup_{_threshold_tag(threshold)}{output_tag}_fraction.png",
+    )
+    plt.savefig(plot_path, dpi=300)
+    plt.close()
+    return plot_path
 
 def plot_individual_rdm_elements(Yhat_tensor, eq_tensor=None, basis=BASIS):
     """

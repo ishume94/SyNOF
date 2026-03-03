@@ -82,6 +82,98 @@ def compute_energy_from_fci_2rdm(basis=BASIS):
     )
 
 
+def compute_energy_from_thresholded_fci_2rdm(threshold, basis=BASIS, all_r=False):
+    """
+    For each geometry:
+      - load the saved FullCI 1-RDM, 2-RDM, C_no, and reference energies
+      - set 2-RDM elements with abs(value) < threshold to zero
+        If all_r is True, an element is zeroed only when it is below the
+        threshold for every geometry in the R grid.
+      - compute the energy from the threshold-pruned 2-RDM
+    Returns:
+      R              : (n,) geometry values
+      E_fci_ref      : (n,) reference FCI energies from PySCF
+      E_thresholded  : (n,) energies from threshold-pruned FullCI 2-RDMs
+      zeroed_counts  : (n,) number of zeroed 2-RDM elements per geometry
+      total_counts   : (n,) total number of 2-RDM elements per geometry
+    """
+    if threshold < 0:
+        raise ValueError("threshold must be >= 0.")
+
+    mol_name = get_molecule_name(TEMPLATE)
+    base = f"{mol_name}_calculations"
+
+    rdm2_files = []
+    rdm1_files = []
+    Cno_files = []
+    E_files = []
+
+    for root, _, files in os.walk(base):
+        for f in files:
+            path = os.path.join(root, f)
+            if f.endswith("_rdm2_no.npy"):
+                rdm2_files.append(path)
+            elif f.endswith("_rdm1_no.npy"):
+                rdm1_files.append(path)
+            elif f.endswith("_C_no.npy"):
+                Cno_files.append(path)
+            elif f.endswith("_energies.npy"):
+                E_files.append(path)
+
+    rdm2_files = natsorted(rdm2_files)
+    rdm1_files = natsorted(rdm1_files)
+    Cno_files = natsorted(Cno_files)
+    E_files = natsorted(E_files)
+
+    assert len(rdm2_files) == len(rdm1_files) == len(Cno_files) == len(E_files), \
+        "Mismatch in number of data files per geometry."
+
+    rdm2_tensor = np.array([np.load(f_rdm2) for f_rdm2 in rdm2_files])
+    if all_r:
+        zero_masks = np.broadcast_to(
+            np.all(np.abs(rdm2_tensor) < threshold, axis=0),
+            rdm2_tensor.shape,
+        )
+    else:
+        zero_masks = np.abs(rdm2_tensor) < threshold
+
+    R_list = []
+    E_fci_ref = []
+    E_thresholded = []
+    zeroed_counts = []
+    total_counts = []
+
+    for i, (f_rdm1, f_Cno, f_E) in enumerate(zip(rdm1_files, Cno_files, E_files)):
+        folder = os.path.basename(os.path.dirname(f_rdm1))
+        R = _parse_R_from_folder(folder, mol_name)
+
+        rdm2_no = rdm2_tensor[i]
+        rdm1_no = np.load(f_rdm1)
+        C_no = np.load(f_Cno)
+        E_arr = np.load(f_E)
+
+        zero_mask = zero_masks[i]
+        rdm2_thresholded = rdm2_no.copy()
+        rdm2_thresholded[zero_mask] = 0.0
+
+        E_nuc, h1_no, eri_no = _build_integrals_no(R, C_no, mol_name, basis)
+        E_rec = _energy_from_rdm(E_nuc, h1_no, eri_no, rdm1_no, rdm2_thresholded)
+
+        R_list.append(R)
+        E_fci_ref.append(float(E_arr[1]))
+        E_thresholded.append(E_rec)
+        zeroed_counts.append(int(np.count_nonzero(zero_mask)))
+        total_counts.append(int(rdm2_no.size))
+
+    return (
+        np.array(R_list, dtype=float),
+        np.array(E_fci_ref, dtype=float),
+        np.array(E_thresholded, dtype=float),
+        np.array(zeroed_counts, dtype=int),
+        np.array(total_counts, dtype=int),
+    )
+
+
 def compute_energy_from_predicted_2rdm(Yhat_tensor, basis=BASIS):
     """
     For each geometry i:
