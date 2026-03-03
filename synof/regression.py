@@ -108,6 +108,45 @@ def expand_unique_equations(eq_unique, norb, groups):
     return full
 
 
+def output_predictions_to_tensor(y_pred, norb, symmetry_groups=None):
+    """
+    Convert a full output matrix back to the 2-RDM tensor shape.
+    y_pred: (n_samples, n_outputs)
+    """
+    y_pred = np.asarray(y_pred)
+    n_out = y_pred.shape[1] if y_pred.ndim == 2 else 1
+    if n_out == norb**4:
+        return y_pred.reshape(len(y_pred), norb, norb, norb, norb)
+
+    if symmetry_groups is None:
+        _, symmetry_groups = rdm2_symmetry_groups(norb)
+
+    if n_out != len(symmetry_groups):
+        raise ValueError(
+            f"Predictions contain {n_out} outputs, but expected {norb**4} "
+            f"or {len(symmetry_groups)} (symmetry-reduced)."
+        )
+    return expand_unique_predictions(y_pred, norb, symmetry_groups)
+
+
+def output_equations_to_tensor(eq_strings, norb, symmetry_groups=None):
+    """
+    Convert a full list of output equations back to the 2-RDM tensor shape.
+    """
+    if len(eq_strings) == norb**4:
+        return np.array(eq_strings, dtype=object).reshape(norb, norb, norb, norb)
+
+    if symmetry_groups is None:
+        _, symmetry_groups = rdm2_symmetry_groups(norb)
+
+    if len(eq_strings) != len(symmetry_groups):
+        raise ValueError(
+            f"Equation list contains {len(eq_strings)} outputs, but expected {norb**4} "
+            f"or {len(symmetry_groups)} (symmetry-reduced)."
+        )
+    return expand_unique_equations(eq_strings, norb, symmetry_groups)
+
+
 def predict_2rdm_tensor(model, X, norb, symmetry_groups=None):
     """
     Numeric predictions from a fitted PySRRegressor, reshaped to 2-RDM tensors.
@@ -133,6 +172,14 @@ def best_equations_tensor(model, norb, symmetry_groups=None):
     """
     Symbolic 'best' equations from PySR for each output, reshaped to a 4-D tensor.
     Returns: (norb, norb, norb, norb) array of strings (SymPy format).
+    """
+    eq_strings = best_equation_strings(model)
+    return output_equations_to_tensor(eq_strings, norb, symmetry_groups)
+
+
+def best_equation_strings(model):
+    """
+    Symbolic 'best' equations from PySR for each output as a flat string list.
     """
     # Helper to get best row (as Series-like) for output i
     def _best_row(i=None):
@@ -170,20 +217,7 @@ def best_equations_tensor(model, norb, symmetry_groups=None):
             sym = row["sympy_format"] if "sympy_format" in row else row.get("equation", str(row))
         eq_strings.append(str(sym))
 
-    # Full output
-    if len(eq_strings) == norb**4:
-        return np.array(eq_strings, dtype=object).reshape(norb, norb, norb, norb)
-
-    if symmetry_groups is None:
-        _, symmetry_groups = rdm2_symmetry_groups(norb)
-
-    if len(eq_strings) != len(symmetry_groups):
-        raise ValueError(
-            f"PySR produced {len(eq_strings)} outputs, but expected {norb**4} "
-            f"or {len(symmetry_groups)} (symmetry-reduced)."
-        )
-
-    return expand_unique_equations(eq_strings, norb, symmetry_groups)
+    return eq_strings
 
 
 def load_regression_data():
@@ -248,6 +282,49 @@ def prepare_regression_targets(rdm2_no_data, norb, tol=RDM2_SYM_TOL):
     return y_reshaped, symmetry_groups
 
 
+def preprocess_regression_targets(y_reshaped):
+    clean_small = bool(getattr(cfg, "CLEAN_SMALL", False))
+    small_threshold = float(getattr(cfg, "SMALL_THRESHOLD", 1e-4))
+    prune_all_r = bool(getattr(cfg, "PRUNE_ALL_R", False))
+    all_r_threshold = float(getattr(cfg, "ALL_R_THRESHOLD", 1e-3))
+
+    if small_threshold < 0:
+        raise ValueError("SMALL_THRESHOLD must be >= 0.")
+    if all_r_threshold < 0:
+        raise ValueError("ALL_R_THRESHOLD must be >= 0.")
+
+    y_processed = np.array(y_reshaped, copy=True)
+    n_samples, n_outputs = y_processed.shape
+    print("Applying regression target preprocessing...")
+    print(f"  CLEAN_SMALL/SMALL_THRESHOLD: {clean_small}/{small_threshold:.3e}")
+    print(f"  PRUNE_ALL_R/ALL_R_THRESHOLD: {prune_all_r}/{all_r_threshold:.3e}")
+
+    if clean_small:
+        small_mask = np.abs(y_processed) < small_threshold
+        small_count = int(np.count_nonzero(small_mask))
+        y_processed[small_mask] = 0.0
+        print(
+            f"  Zeroed {small_count} of {y_processed.size} target values "
+            f"({100.0 * small_count / y_processed.size:.2f}%)."
+        )
+
+    inactive_mask = np.zeros(n_outputs, dtype=bool)
+    if prune_all_r:
+        inactive_mask = np.all(np.abs(y_processed) < all_r_threshold, axis=0)
+        y_processed[:, inactive_mask] = 0.0
+        inactive_count = int(np.count_nonzero(inactive_mask))
+        print(
+            f"  Pruned {inactive_count} of {n_outputs} outputs from SR "
+            f"({100.0 * inactive_count / n_outputs:.2f}%)."
+        )
+
+    active_mask = ~inactive_mask
+    print(
+        f"  Active outputs for SR: {int(np.count_nonzero(active_mask))}/{n_outputs}"
+    )
+    return y_processed, active_mask
+
+
 def _get_pysr_settings():
     model_selection = getattr(
         cfg, "MODEL_SELECTION", getattr(cfg, "PYSR_MODEL_SELECTION", "best")
@@ -257,7 +334,7 @@ def _get_pysr_settings():
     )
     progress = bool(getattr(cfg, "PROGRESS", getattr(cfg, "PYSR_PROGRESS", False)))
     update = bool(getattr(cfg, "UPDATE", getattr(cfg, "PYSR_UPDATE", False)))
-    verbosity = int(getattr(cfg, "VERBOSITY", getattr(cfg, "PYSR_VERBOSITY", 0)))
+    verbosity = int(getattr(cfg, "VERBOSITY", getattr(cfg, "PYSR_VERBOSITY", 1)))
     denoise = getattr(cfg, "DENOISE", getattr(cfg, "PYSR_DENOISE", False))
     select_k_features = getattr(
         cfg, "SELECT_K_FEATURES", getattr(cfg, "PYSR_SELECT_K_FEATURES", None)
@@ -421,15 +498,30 @@ def run_regression():
     
     n_data, rdm2_no_data, norb = load_regression_data()
     y_reshaped, symmetry_groups = prepare_regression_targets(rdm2_no_data, norb)
+    y_processed, active_mask = preprocess_regression_targets(y_reshaped)
 
-    model = _fit_symbolic_regression(n_data, y_reshaped)
+    n_samples, n_outputs = y_processed.shape
+    yhat_outputs = np.zeros((n_samples, n_outputs), dtype=float)
+    eq_outputs = np.full(n_outputs, "0", dtype=object)
+
+    if np.any(active_mask):
+        model = _fit_symbolic_regression(n_data, y_processed[:, active_mask])
+        yhat_active = model.predict(n_data)
+        if np.ndim(yhat_active) == 1:
+            yhat_active = yhat_active[:, None]
+        yhat_outputs[:, active_mask] = yhat_active
+        eq_outputs[np.where(active_mask)[0]] = np.array(best_equation_strings(model), dtype=object)
+    else:
+        model = None
+        print("All outputs were pruned by PRUNE_ALL_R. Skipping symbolic regression.")
+
     # 1) Numeric predictions on training (or new) X: Very important to calculate errors with the final results!!
-    Yhat_tensor = predict_2rdm_tensor(
-        model, n_data, norb, symmetry_groups=symmetry_groups
+    Yhat_tensor = output_predictions_to_tensor(
+        yhat_outputs, norb, symmetry_groups=symmetry_groups
     )   # shape: (n_samples, norb, norb, norb, norb)
     # Symbolic best-fit formulas for each (p,q,r,s):
-    eq_tensor = best_equations_tensor(
-        model, norb, symmetry_groups=symmetry_groups
+    eq_tensor = output_equations_to_tensor(
+        eq_outputs.tolist(), norb, symmetry_groups=symmetry_groups
     )           # shape: (norb, norb, norb, norb)
 
     return model, Yhat_tensor, eq_tensor

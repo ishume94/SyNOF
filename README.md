@@ -24,6 +24,15 @@ Main parameters:
 - `RDM2_SYM_TOL`, `RDM2_SDP_TOL`
 - `CUSTOM_OPERATORS`, `TIMEOUT_HOURS`, `PROCS`
 
+Symbolic-regression preprocessing options:
+- `CLEAN_SMALL`, `SMALL_THRESHOLD`
+  When `CLEAN_SMALL=True`, any 2-RDM element with `abs(value) < SMALL_THRESHOLD`
+  is set to `0` before symbolic regression.
+- `PRUNE_ALL_R`, `ALL_R_THRESHOLD`
+  When `PRUNE_ALL_R=True`, any symmetry-reduced output whose absolute value is
+  below `ALL_R_THRESHOLD` for every geometry in the grid is removed from the
+  symbolic regression fit and set directly to prediction `0` with equation `0`.
+
 Supported molecules in `synof/template.py`:
 - `H2`, `LiH`, `He2`, `Be2`, `H4_linear`, `H6_linear`, `H8_linear`, `H4_rect`, `H8_cube`, `H20_cube`, `H2O`, `NH3`
 
@@ -34,6 +43,26 @@ python main.py
 ```
 
 This generrates the data for the requested molecule, performs the symbolic regression analysis and generates plots relevants for the analysis.
+
+## Threshold check
+
+`element_threshold_check.py` analyzes the saved FullCI 2-RDMs by zeroing small
+elements and recomputing the PES from the pruned tensors.
+
+It assumes the FullCI calculations are already present under
+`<molecule>_calculations/` and does not generate new FCI data by itself.
+
+Examples:
+
+```bash
+python element_threshold_check.py 1e-6
+python element_threshold_check.py 1e-6 --all-r
+```
+
+Arguments:
+- positional `threshold`: zero any 2-RDM element with `abs(value) < threshold`
+- `--all-r`: only zero an element if it stays below the threshold for all
+  geometries in the `R` grid
 
 ## Outputs
 

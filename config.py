@@ -39,10 +39,16 @@ MODEL_SELECTION = "best"
 ELEMENTWISE_LOSS = "L1DistLoss()"
 PROGRESS = False
 UPDATE = False
-VERBOSITY = 0 #0: Minimal output. 1: Default output. 
+VERBOSITY = 0 #0: Minimal output. 1: Default PySR output. 
 DENOISE = False #Use a Gaussian process to denoise the data before regression.
 # None disables feature selection; an int keeps that many input features.
 SELECT_K_FEATURES = None
+# Zero individual target values with abs(value) < SMALL_THRESHOLD before SR.
+CLEAN_SMALL = False
+SMALL_THRESHOLD = 1e-4
+# Skip SR entirely for outputs with abs(value) < ALL_R_THRESHOLD for every geometry.
+PRUNE_ALL_R = False
+ALL_R_THRESHOLD = 1e-3
 PRECISION = 64
 BINARY_OPERATORS = ["+", "-", "*", "/"]
 MAXSIZE = 30
