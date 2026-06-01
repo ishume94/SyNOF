@@ -110,4 +110,4 @@ To install and run on compute canada clusters:
 - Run on terminal to compile Julia.
 - Submit your bash script.
 
-To check if a run on compute canada is close toconverging, you can verify the top 10 elements with the maximum minimum loss across all files using the check_loss_and_equations.sh script. The number of elements to check needs to be modified independently.
+To check if a run on compute canada is close to converging, you can verify the top 10 elements with the maximum minimum loss across all files using the check_loss_and_equations.sh script. The number of elements to check needs to be modified independently.
