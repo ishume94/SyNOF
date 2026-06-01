@@ -12,9 +12,10 @@ from synof.regression import (
     _select_integral_features,
     predict_2rdm_tensor,
     best_equations_tensor,
+    refresh_loaded_pysr_model,
 )
 from synof.analysis import *
-from synof.plotting import plot_energies_and_frobenius,plot_interactive_equations,plot_diagonal_rdm_elements_only,plot_individual_rdm_elements
+from synof.plotting import plot_energies_and_frobenius,plot_diagonal_rdm_elements_only,plot_individual_rdm_elements
 
 #The idea is to load the saved regression results and plot them for runs that didn't finish or that broke on compute canada.
 #Sometimes the loss is already very low and we just want to visualize the results befor the calculation is fully done or in case of a crash.
@@ -22,6 +23,7 @@ from synof.plotting import plot_energies_and_frobenius,plot_interactive_equation
 model = PySRRegressor.from_file(
     run_directory="outputs/20251115_180411_fvM2v5"
 )
+model = refresh_loaded_pysr_model(model)
 
 print("\n" + "=" * 60)
 print("Starting symbolic regression...")
@@ -113,6 +115,5 @@ with open("best_equations.log", "w") as f:
         f.write(f"rdm2_no{idx} = {eq_tensor[idx]}\n")
 
 plot_energies_and_frobenius(Yhat_tensor)
-plot_interactive_equations(Yhat_tensor, eq_tensor, basis=BASIS)
 plot_diagonal_rdm_elements_only(Yhat_tensor,eq_tensor, basis=BASIS)
 plot_individual_rdm_elements(Yhat_tensor,eq_tensor, basis=BASIS)

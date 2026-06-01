@@ -657,6 +657,26 @@ def _print_pysr_settings(settings):
     print(f"  PySR procs: {settings['procs']}")
 
 
+def refresh_loaded_pysr_model(model):
+    settings = _get_pysr_settings()
+    extra_sympy_mappings = settings["extra_sympy_mappings"]
+
+    if not extra_sympy_mappings:
+        return model
+    if not hasattr(model, "set_params"):
+        raise TypeError("Loaded PySR model does not expose set_params().")
+    if not hasattr(model, "refresh"):
+        raise TypeError("Loaded PySR model does not expose refresh().")
+
+    model.set_params(extra_sympy_mappings=extra_sympy_mappings)
+    model.refresh()
+    print(
+        "Refreshed loaded PySR model with custom SymPy mappings: "
+        f"{sorted(extra_sympy_mappings)}"
+    )
+    return model
+
+
 def _fit_symbolic_regression(X, Y, feature_names=None):
     print("Fitting PySR model...")
     settings = _get_pysr_settings()
