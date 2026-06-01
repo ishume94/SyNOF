@@ -1,5 +1,5 @@
 # All configuration parameters
-POINTS = 100
+POINTS = 10
 R_MIN = 0.5
 R_MAX = 5.0
 BASIS = "6-31g"
@@ -7,7 +7,7 @@ BASIS = "6-31g"
 # Geometry selection
 # Supported values for MOLECULE:
 #   H2, LiH, He2, Be2, H4_linear, H6_linear, H8_linear, H4_rect, H8_cube, H20_cube, H2O, NH3
-MOLECULE = "He2"
+MOLECULE = "H2"
 
 # Geometry-specific parameters (R is used as the bond length/scale)
 # H4_rect: rectangle aspect ratio (long_side = H4_RECT_ASPECT * R, short_side = R)
@@ -55,7 +55,11 @@ MAXSIZE = 30
 MAXDEPTH = 20
 POPULATIONS = 200
 POPULATION_SIZE = 30
-NITERATIONS = 10000
+NITERATIONS = 10
 EARLY_STOP_CONDITION = "f(loss, complexity) = (loss < 10e-6)"
 # Warmup until 2% finished
 WARMUP_MAXSIZE_BY = 0.2 * 0.001
+
+SAVE_TRAJECTORY = False
+# 2-RDM elements (p,q,r,s) to log trajectories for.
+TRAJECTORY_ELEMENTS = [(2, 1, 2, 1), (1, 3, 1, 3), (3, 1, 3, 1), (1, 2, 1, 2)]

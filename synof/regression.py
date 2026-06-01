@@ -1,5 +1,7 @@
-import os 
-import numpy as np 
+import os
+import json
+import shutil
+import numpy as np
 
 from synof.utils import get_molecule_name
 from synof.template import TEMPLATE
@@ -458,14 +460,13 @@ def _print_pysr_settings(settings):
     print(f"  PySR procs: {settings['procs']}")
 
 
-def _fit_symbolic_regression(X, Y):
+def _fit_symbolic_regression(X, Y, loss_function=None):
     print("Fitting PySR model...")
     settings = _get_pysr_settings()
     _print_pysr_settings(settings)
 
-    model = PySRRegressor(
+    kwargs = dict(
         model_selection=settings["model_selection"],
-        elementwise_loss=settings["elementwise_loss"],
         progress=settings["progress"],
         update=settings["update"],
         verbosity=settings["verbosity"],
@@ -483,12 +484,161 @@ def _fit_symbolic_regression(X, Y):
         early_stop_condition=settings["early_stop_condition"],
         # Warmup until 2% finished:
         warmup_maxsize_by=settings["warmup_maxsize_by"],
-        procs=settings["procs"],
         random_state=settings["random_state"],
     )
+
+    if loss_function is None:
+        # Normal production path: built-in elementwise loss + parallel workers.
+        kwargs["elementwise_loss"] = settings["elementwise_loss"]
+        kwargs["procs"] = settings["procs"]
+    else:
+        run_root = os.path.join(_trajectory_outdir(), "pysr_runs")
+        shutil.rmtree(run_root, ignore_errors=True)
+        kwargs["loss_function"] = loss_function
+        kwargs["parallelism"] = "serial"
+        kwargs["deterministic"] = True
+        if kwargs["random_state"] is None:
+            kwargs["random_state"] = 0
+        kwargs["output_directory"] = run_root
+        kwargs["run_id"] = "trajectory"
+        print("  [trajectory] logged L1 loss_function + deterministic serial")
+
+    model = PySRRegressor(**kwargs)
     model.fit(X, Y)
     print("PySR fitting complete!")
     return model
+
+
+def _trajectory_outdir():
+    """Folder holding the trajectory artifacts that make_trajectory_plot.py reads."""
+    mol_name = get_molecule_name(TEMPLATE)
+    return os.path.join(f"{mol_name}_calculations", "plots", "search_trajectory")
+
+
+def _trajectory_logging_loss(targets, tol=1e-6):
+    """Build a Julia L1 loss that appends each candidate's loss to the matching
+    element's log file.
+
+    `targets` is a list of (log_path, y_vector). In a multi-output fit each
+    output is searched with its own single-output `dataset`, so we identify which
+    element is being evaluated by value-matching `dataset.y` against that
+    element's (symmetry-averaged) target column.
+    """
+    blocks = []
+    for log_path, yvec in targets:
+        vec_lit = "[" + ", ".join(repr(float(v)) for v in yvec) + "]"
+        blocks.append(
+            f"        if length(dataset.y) == {len(yvec)} && "
+            f"maximum(abs.(dataset.y .- {vec_lit})) < {tol!r}\n"
+            f"            open(raw\"{log_path}\", \"a\") do io\n"
+            "                println(io, loss)\n"
+            "            end\n"
+            "        end\n"
+        )
+    body = "".join(blocks)
+    return (
+        "function synof_traj_loss(tree, dataset::Dataset{T,L}, options)::L where {T,L}\n"
+        "    prediction, complete = eval_tree_array(tree, dataset.X, options)\n"
+        "    if !complete\n"
+        "        return L(Inf)\n"
+        "    end\n"
+        "    loss = sum(abs.(prediction .- dataset.y)) / dataset.n\n"
+        "    if isfinite(loss)\n"
+        f"{body}"
+        "    end\n"
+        "    return loss\n"
+        "end"
+    )
+
+
+def _setup_trajectory_logging(y_processed, active_mask, norb):
+    """Prepare per-element log files + the logging loss for cfg.TRAJECTORY_ELEMENTS.
+
+    Returns (targets, loss_function_str), or (None, None) if nothing is loggable.
+    """
+    elements = list(getattr(
+        cfg, "TRAJECTORY_ELEMENTS",
+        [(2, 1, 2, 1), (1, 3, 1, 3), (3, 1, 3, 1), (1, 2, 1, 2)],
+    ))
+    if bool(getattr(cfg, "DENOISE", False)):
+        print("  [trajectory] WARNING: DENOISE=True changes y; trajectory "
+              "value-matching may fail. Disable DENOISE for trajectory logging.")
+
+    outdir = _trajectory_outdir()
+    os.makedirs(outdir, exist_ok=True)
+
+    # Column order of y_processed matches rdm2_symmetry_groups(norb)'s `unique`.
+    unique, _ = rdm2_symmetry_groups(norb)
+    col_of_canon = {canon: i for i, canon in enumerate(unique)}
+
+    targets = []
+    for (p, q, r, s) in elements:
+        idx_u = col_of_canon.get(_canonical_indices(p, q, r, s))
+        if idx_u is None or not active_mask[idx_u]:
+            print(f"  [trajectory] skip Γ[{p},{q},{r},{s}] (pruned or not a target)")
+            continue
+        tag = f"{p}_{q}_{r}_{s}"
+        log_path = os.path.abspath(os.path.join(outdir, f"traj_{tag}.log"))
+        open(log_path, "w").close()  # truncate stale data
+        targets.append({
+            "pqrs": [p, q, r, s],
+            "tag": tag,
+            "log": log_path,
+            "npy": f"traj_{tag}.npy",
+            "yvec": [float(v) for v in y_processed[:, idx_u]],
+        })
+
+    if not targets:
+        print("  [trajectory] no loggable elements; trajectory logging disabled.")
+        return None, None
+
+    loss = _trajectory_logging_loss([(t["log"], t["yvec"]) for t in targets])
+    print(f"  [trajectory] logging {len(targets)} element(s): "
+          f"{', '.join(t['tag'] for t in targets)}")
+    return targets, loss
+
+
+def _finalize_trajectory_logging(targets, eq_tensor):
+    """Convert each element's log -> traj_<tag>.npy and write trajectory_manifest.json."""
+    outdir = _trajectory_outdir()
+    manifest = {
+        "molecule": get_molecule_name(TEMPLATE),
+        "niter": int(getattr(cfg, "NITERATIONS", 0)),
+        "elements": [],
+    }
+    for t in targets:
+        vals = []
+        with open(t["log"]) as fh:
+            for line in fh:
+                try:
+                    v = float(line)
+                except ValueError:
+                    continue
+                if np.isfinite(v):
+                    vals.append(v)
+        losses = np.array(vals, dtype=float)
+        np.save(os.path.join(outdir, t["npy"]), losses)
+        try:
+            os.remove(t["log"])  # superseded by the .npy
+        except OSError:
+            pass
+        p, q, r, s = t["pqrs"]
+        eq = str(eq_tensor[p, q, r, s])
+        best_loss = float(losses.min()) if losses.size else float("nan")
+        manifest["elements"].append({
+            "pqrs": [p, q, r, s],
+            "tag": t["tag"],
+            "npy": t["npy"],
+            "equation": eq,
+            "best_loss": best_loss,
+            "n_candidates": int(losses.size),
+        })
+        print(f"  [trajectory] {t['tag']}: {losses.size} candidates, "
+              f"best {best_loss:.3e}, eq = {eq}")
+    manifest_path = os.path.join(outdir, "trajectory_manifest.json")
+    with open(manifest_path, "w") as f:
+        json.dump(manifest, f, indent=2)
+    print(f"  [trajectory] wrote {manifest_path}")
 
 
 def run_regression():
@@ -500,12 +650,22 @@ def run_regression():
     y_reshaped, symmetry_groups = prepare_regression_targets(rdm2_no_data, norb)
     y_processed, active_mask = preprocess_regression_targets(y_reshaped)
 
+    # Optional SyFES-style search-trajectory logging (see cfg.SAVE_TRAJECTORY).
+    save_traj = bool(getattr(cfg, "SAVE_TRAJECTORY", False))
+    traj_targets, traj_loss = (None, None)
+    if save_traj and np.any(active_mask):
+        traj_targets, traj_loss = _setup_trajectory_logging(
+            y_processed, active_mask, norb
+        )
+
     n_samples, n_outputs = y_processed.shape
     yhat_outputs = np.zeros((n_samples, n_outputs), dtype=float)
     eq_outputs = np.full(n_outputs, "0", dtype=object)
 
     if np.any(active_mask):
-        model = _fit_symbolic_regression(n_data, y_processed[:, active_mask])
+        model = _fit_symbolic_regression(
+            n_data, y_processed[:, active_mask], loss_function=traj_loss
+        )
         yhat_active = model.predict(n_data)
         if np.ndim(yhat_active) == 1:
             yhat_active = yhat_active[:, None]
@@ -523,5 +683,8 @@ def run_regression():
     eq_tensor = output_equations_to_tensor(
         eq_outputs.tolist(), norb, symmetry_groups=symmetry_groups
     )           # shape: (norb, norb, norb, norb)
+
+    if traj_targets:
+        _finalize_trajectory_logging(traj_targets, eq_tensor)
 
     return model, Yhat_tensor, eq_tensor
