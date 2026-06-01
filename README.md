@@ -34,10 +34,12 @@ Symbolic-regression preprocessing options:
   `g_i_j_k_l` is stored internally in chemist ordering `(ij|kl)`.
 - `PREFER_OCCUPATIONS`
   When `PREFER_OCCUPATIONS=True`, PySR receives variable complexities that make
-  occupation variables cheap and integral variables expensive. This biases the
+  occupation variables cheap, constants intermediate through
+  `COMPLEXITY_OF_CONSTANTS`, and integral variables expensive. This biases the
   search toward terms such as `sqrt(n_i*n_j)` and
-  `sqrt(hole(n_i)*hole(n_j))` over bare integral variables. If no extra complexity is added,
-  the algorithm finds expressions depending only `h_i_j` and `g_p_q_r_s`.
+  `sqrt(hole(n_i)*hole(n_j))` over constants or bare integral variables. If no
+  extra complexity is added, the algorithm finds expressions depending mostly
+  on `h_i_j` and `g_p_q_r_s`.
   The `hole` operator is configured independently through `CUSTOM_OPERATORS`, for example
   `hole(x)=1-x`.
 - `CLEAN_SMALL`, `SMALL_THRESHOLD`

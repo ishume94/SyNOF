@@ -34,6 +34,7 @@ PASS_INTEGRALS = True
 # complex than occupation combinations.
 PREFER_OCCUPATIONS = True
 OCCUPATION_VARIABLE_COMPLEXITY = 1
+COMPLEXITY_OF_CONSTANTS = 3
 INTEGRAL_VARIABLE_COMPLEXITY = 8
 # Unary operators used in `unary_operators` for PySRRegressor
 CUSTOM_OPERATORS = ["sqrt", "hole(x)=1-x"]

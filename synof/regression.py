@@ -514,6 +514,11 @@ def _get_pysr_settings():
         "COMPLEXITY_OF_OPERATORS",
         getattr(cfg, "PYSR_COMPLEXITY_OF_OPERATORS", None),
     )
+    complexity_of_constants = getattr(
+        cfg,
+        "COMPLEXITY_OF_CONSTANTS",
+        getattr(cfg, "PYSR_COMPLEXITY_OF_CONSTANTS", None),
+    )
     extra_sympy_mappings = getattr(
         cfg,
         "EXTRA_SYMPY_MAPPINGS",
@@ -559,6 +564,15 @@ def _get_pysr_settings():
     unary_operators = list(custom_operators)
     if complexity_of_operators is not None:
         complexity_of_operators = dict(complexity_of_operators)
+    if complexity_of_constants is not None:
+        if not isinstance(
+            complexity_of_constants,
+            (int, float, np.integer, np.floating),
+        ):
+            raise TypeError("COMPLEXITY_OF_CONSTANTS must be numeric when set.")
+        complexity_of_constants = float(complexity_of_constants)
+        if complexity_of_constants < 0:
+            raise ValueError("COMPLEXITY_OF_CONSTANTS must be >= 0 when set.")
     if extra_sympy_mappings is not None:
         extra_sympy_mappings = dict(extra_sympy_mappings)
     if select_k_features is not None and select_k_features <= 0:
@@ -599,6 +613,7 @@ def _get_pysr_settings():
         "unary_operators": unary_operators,
         "prefer_occupations": prefer_occupations,
         "complexity_of_operators": complexity_of_operators,
+        "complexity_of_constants": complexity_of_constants,
         "extra_sympy_mappings": extra_sympy_mappings,
         "maxsize": maxsize,
         "maxdepth": maxdepth,
@@ -626,6 +641,7 @@ def _print_pysr_settings(settings):
     print(f"  PySR unary operators: {settings['unary_operators']}")
     print(f"  PySR prefer occupations: {settings['prefer_occupations']}")
     print(f"  PySR complexity_of_operators: {settings['complexity_of_operators']}")
+    print(f"  PySR complexity_of_constants: {settings['complexity_of_constants']}")
     print(f"  PySR maxsize/maxdepth: {settings['maxsize']}/{settings['maxdepth']}")
     print(
         f"  PySR populations/population_size: "
@@ -686,6 +702,7 @@ def _fit_symbolic_regression(X, Y, feature_names=None):
         procs=settings["procs"],
         random_state=settings["random_state"],
         complexity_of_operators=settings["complexity_of_operators"],
+        complexity_of_constants=settings["complexity_of_constants"],
         extra_sympy_mappings=settings["extra_sympy_mappings"],
     )
     model.fit(X, Y, **fit_kwargs)
