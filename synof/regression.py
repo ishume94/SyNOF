@@ -572,10 +572,21 @@ def _setup_trajectory_logging(y_processed, active_mask, norb):
     col_of_canon = {canon: i for i, canon in enumerate(unique)}
 
     targets = []
-    for (p, q, r, s) in elements:
+    for el in elements:
+        if len(el) != 4:
+            raise ValueError(
+                f"TRAJECTORY_ELEMENTS entry {el!r} must have exactly 4 indices (p,q,r,s)."
+            )
+        p, q, r, s = el
         idx_u = col_of_canon.get(_canonical_indices(p, q, r, s))
-        if idx_u is None or not active_mask[idx_u]:
-            print(f"  [trajectory] skip Γ[{p},{q},{r},{s}] (pruned or not a target)")
+        if idx_u is None:
+            raise ValueError(
+                f"TRAJECTORY_ELEMENTS contains Γ[{p},{q},{r},{s}], which is not a valid "
+                f"2-RDM element for {get_molecule_name(TEMPLATE)} (norb={norb}); valid "
+                f"orbital indices are 0..{norb - 1}."
+            )
+        if not active_mask[idx_u]:
+            print(f"  [trajectory] skip Γ[{p},{q},{r},{s}] (column pruned from regression)")
             continue
         tag = f"{p}_{q}_{r}_{s}"
         log_path = os.path.abspath(os.path.join(outdir, f"traj_{tag}.log"))

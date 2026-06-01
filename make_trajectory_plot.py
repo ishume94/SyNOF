@@ -2,7 +2,7 @@
 
 This script performs NO symbolic regression. Training is done by the main
 pipeline (a serial, logged PySR pass), which must write the following into
-H2_calculations/plots/search_trajectory/ :
+<molecule>_calculations/plots/search_trajectory/ :
 
   trajectory_manifest.json   index -> per element: pqrs, tag, npy, equation,
                              best_loss, n_candidates  (plus molecule, niter)
@@ -25,7 +25,10 @@ import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 
-BASE = "H2_calculations"
+from synof.template import TEMPLATE
+from synof.utils import get_molecule_name
+
+BASE = f"{get_molecule_name(TEMPLATE)}_calculations"
 OUTDIR = os.path.join(BASE, "plots", "search_trajectory")
 MANIFEST = os.path.join(OUTDIR, "trajectory_manifest.json")
 
