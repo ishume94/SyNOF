@@ -460,7 +460,7 @@ def _print_pysr_settings(settings):
     print(f"  PySR procs: {settings['procs']}")
 
 
-def _fit_symbolic_regression(X, Y, loss_function=None):
+def _fit_symbolic_regression(X, Y, loss_function=None, variable_names=None):
     print("Fitting PySR model...")
     settings = _get_pysr_settings()
     _print_pysr_settings(settings)
@@ -504,7 +504,10 @@ def _fit_symbolic_regression(X, Y, loss_function=None):
         print("  [trajectory] logged L1 loss_function + deterministic serial")
 
     model = PySRRegressor(**kwargs)
-    model.fit(X, Y)
+    if variable_names is not None:
+        model.fit(X, Y, variable_names=variable_names)
+    else:
+        model.fit(X, Y)
     print("PySR fitting complete!")
     return model
 
@@ -699,3 +702,99 @@ def run_regression():
         _finalize_trajectory_logging(traj_targets, eq_tensor)
 
     return model, Yhat_tensor, eq_tensor
+
+
+def _infer_pairing(rdm2_no_data, n_data, tol=1e-6):
+    """Infer PNOF5-style geminal pairing from the FCI 2-RDM in the NO basis.
+
+    The pair-transfer block D[p,q,p,q] (p!=q) is nonzero only between orbitals
+    of the same geminal subspace, so its magnitude reveals same-pair membership
+    and its sign is the relative geminal-coefficient sign s_p*s_q.
+    Returns (same_pair, sgn, occ_mean) where same_pair/sgn are (norb, norb).
+    """
+    norb = rdm2_no_data.shape[1]
+    idx = np.arange(norb)
+    transfer = rdm2_no_data[:, idx[:, None], idx[None, :],
+                            idx[:, None], idx[None, :]].mean(0)
+    same_pair = (np.abs(transfer) > tol).astype(float)
+    np.fill_diagonal(same_pair, 1.0)
+    sgn = np.sign(transfer)
+    np.fill_diagonal(sgn, 1.0)
+    return same_pair, sgn, n_data.mean(0)
+
+
+def _block_dataset(n_data, rdm2_no_data, same_pair, sgn, pattern):
+    """Pool every (geometry, orbital-pair p<q) row for one 2-RDM block.
+
+    pattern in {"pqpq" (transfer), "ppqq" (direct), "pqqp" (exchange)}.
+    Returns (X, y, feature_names). The "pqpq" block also gets the sign feature.
+    """
+    n_samples, norb = n_data.shape
+    Xs, ys = [], []
+    for p in range(norb):
+        for q in range(p + 1, norb):
+            if pattern == "pqpq":
+                y = rdm2_no_data[:, p, q, p, q]
+            elif pattern == "ppqq":
+                y = rdm2_no_data[:, p, p, q, q]
+            elif pattern == "pqqp":
+                y = rdm2_no_data[:, p, q, q, p]
+            else:
+                raise ValueError(f"unknown block pattern '{pattern}'")
+            cols = [n_data[:, p], n_data[:, q],
+                    np.full(n_samples, same_pair[p, q])]
+            names = ["n_p", "n_q", "same_pair"]
+            if pattern == "pqpq":
+                cols.append(np.full(n_samples, sgn[p, q]))
+                names.append("sgn")
+            Xs.append(np.column_stack(cols))
+            ys.append(y)
+    return np.vstack(Xs), np.concatenate(ys), names
+
+
+def run_block_regression():
+    """Recover one pooled symbolic expression per PNOF5 2-RDM block.
+
+    Instead of fitting each Gamma_pqrs separately, pool all orbital pairs and
+    geometries within a block and fit a single law in (n_p, n_q, same_pair, sgn).
+    """
+    print("\n" + "=" * 60)
+    print("PNOF5 block regression (one pooled expression per block)")
+    print("=" * 60)
+
+    n_data, rdm2_no_data, norb = load_regression_data()
+    same_pair, sgn, occ_mean = _infer_pairing(rdm2_no_data, n_data)
+
+    print("Mean natural occupations (spin-summed, 0..2):")
+    print("  " + ", ".join(f"n{p}={occ_mean[p]:.4f}" for p in range(norb)))
+    print("Inferred same-pair partners (from transfer block D[p,q,p,q]):")
+    for p in range(norb):
+        partners = [
+            f"{q}(sgn{int(sgn[p, q]):+d})"
+            for q in range(norb) if q != p and same_pair[p, q] > 0.5
+        ]
+        print(f"  orbital {p}: {', '.join(partners) if partners else '(none)'}")
+
+    blocks = [
+        ("pqpq", "transfer, expected ~ sgn*sqrt(n_p*n_q)"),
+        ("ppqq", "direct,   expected ~ n_p*n_q"),
+        ("pqqp", "exchange"),
+    ]
+    results = {}
+    for pattern, note in blocks:
+        X, y, names = _block_dataset(n_data, rdm2_no_data, same_pair, sgn, pattern)
+        print(f"\n--- block D[{pattern}] ({note}) ---")
+        print(f"    rows={X.shape[0]}, features={names}")
+        model = _fit_symbolic_regression(X, y, variable_names=names)
+        eq = best_equation_strings(model)[0]
+        results[pattern] = eq
+        print(f"  [{pattern}] best: {eq}")
+
+    outdir = f"{get_molecule_name(TEMPLATE)}_calculations"
+    os.makedirs(outdir, exist_ok=True)
+    log_path = os.path.join(outdir, "block_equations.log")
+    with open(log_path, "w") as f:
+        for pattern, _ in blocks:
+            f.write(f"D[{pattern}] = {results[pattern]}\n")
+    print(f"\nWrote {log_path}")
+    return results
