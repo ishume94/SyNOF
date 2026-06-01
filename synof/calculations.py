@@ -4,18 +4,29 @@ import numpy as np
 from pyscf import gto
 
 from .utils import get_molecule_name
-from .template import TEMPLATE, generate_atom_geometry
-from .config import POINTS, R_MIN, R_MAX, BASIS, MOLECULE, RDM2_SYM_TOL
+from .template import TEMPLATE, TEMPLATE_INT, generate_atom_geometry
+from .config import POINTS, R_MIN, R_MAX, BASIS, MOLECULE, RDM2_SYM_TOL, PASS_INTEGRALS
 
 R_values = np.linspace(R_MIN, R_MAX, POINTS)
 
 
+def _pass_integrals_enabled():
+    return bool(PASS_INTEGRALS)
+
+
+def _active_template():
+    return TEMPLATE_INT if _pass_integrals_enabled() else TEMPLATE
+
+
 def _geometry_data_present(molecule_folder):
-    required_suffixes = (
+    required_suffixes = [
         "_occ_spin_summed.npy",
         "_rdm2_no.npy",
         "_energies.npy",
-    )
+    ]
+    if _pass_integrals_enabled():
+        required_suffixes.extend(("_h_no.npy", "_g_no.npy"))
+
     files = os.listdir(molecule_folder) if os.path.isdir(molecule_folder) else []
     return all(
         any(filename.endswith(suffix) for filename in files)
@@ -27,6 +38,7 @@ def run_files_organized():
     mol_name = get_molecule_name(TEMPLATE)
     main_results_folder = f"{mol_name}_calculations"
     os.makedirs(main_results_folder, exist_ok=True)
+    template = _active_template()
 
     total_new_files = 0
 
@@ -41,13 +53,14 @@ def run_files_organized():
         os.makedirs(molecule_folder, exist_ok=True)
 
         py_file = os.path.join(molecule_folder, filename + ".py")
+        data_present = _geometry_data_present(molecule_folder)
 
-        if not os.path.exists(py_file):
+        if not os.path.exists(py_file) or (_pass_integrals_enabled() and not data_present):
             # Generate atom geometry for this R value
             atom_spec = generate_atom_geometry(R, molecule=MOLECULE)
             
             with open(py_file, "w") as f:
-                f.write(TEMPLATE.format(
+                f.write(template.format(
                     R=R,
                     ATOM_SPEC=atom_spec,
                     NAME=filename, 
@@ -56,7 +69,7 @@ def run_files_organized():
                 ))
             total_new_files += 1
 
-        if _geometry_data_present(molecule_folder):
+        if data_present:
             print(f"[{i}/{POINTS}] Skipping {py_file} (data already present)")
             continue
 

@@ -220,12 +220,96 @@ def best_equation_strings(model):
     return eq_strings
 
 
-def load_regression_data():
+def _pass_integrals_enabled():
+    return bool(getattr(cfg, "PASS_INTEGRALS", False))
+
+
+def _occupation_feature_names(norb):
+    return [f"n_{i}" for i in range(norb)]
+
+
+def _one_body_integral_indices(norb):
+    return [(i, j) for i in range(norb) for j in range(i, norb)]
+
+
+def _two_body_integral_indices(norb):
+    pair_indices = _one_body_integral_indices(norb)
+    return [
+        (p, q, r, s)
+        for pair_pos, (p, q) in enumerate(pair_indices)
+        for r, s in pair_indices[pair_pos:]
+    ]
+
+
+def _integral_feature_names(norb):
+    h_names = [f"h_{i}_{j}" for i, j in _one_body_integral_indices(norb)]
+    g_names = [
+        f"g_{p}_{q}_{r}_{s}"
+        for p, q, r, s in _two_body_integral_indices(norb)
+    ]
+    return h_names + g_names
+
+
+def _select_integral_features(h_no_data, g_no_data, norb):
+    h_features = np.stack(
+        [h_no_data[:, i, j] for i, j in _one_body_integral_indices(norb)],
+        axis=1,
+    )
+    g_features = np.stack(
+        [g_no_data[:, p, q, r, s] for p, q, r, s in _two_body_integral_indices(norb)],
+        axis=1,
+    )
+    return h_features, g_features
+
+
+def _print_integral_input_reduction(norb):
+    h_full = norb**2
+    h_unique = len(_one_body_integral_indices(norb))
+    g_full = norb**4
+    g_unique = len(_two_body_integral_indices(norb))
+    print(
+        f"One-body integral symmetry. Reducing inputs from {h_full} to "
+        f"{h_unique} unique terms."
+    )
+    print(
+        f"Two-body integral symmetry. Reducing inputs from {g_full} to "
+        f"{g_unique} unique terms."
+    )
+
+
+def _print_regression_input_summary(n_inputs, norb, feature_names):
+    print(f"  Unique input variables for SR: {n_inputs}")
+    if feature_names is None:
+        print(f"    occupations: {norb}")
+        return
+
+    n_occ = norb
+    n_h = len(_one_body_integral_indices(norb))
+    n_g = len(_two_body_integral_indices(norb))
+    print(f"    occupations: {n_occ}")
+    print(f"    one-body integrals: {n_h}")
+    print(f"    two-body integrals: {n_g}")
+
+
+def _check_file_alignment(reference_files, candidate_files, label):
+    ref_dirs = [os.path.dirname(path) for path in reference_files]
+    candidate_dirs = [os.path.dirname(path) for path in candidate_files]
+    if ref_dirs != candidate_dirs:
+        raise ValueError(
+            f"{label} files do not align with occupation files. "
+            "Check for missing or extra per-geometry outputs."
+        )
+
+
+def load_regression_data(return_feature_names=False):
     mol_name = get_molecule_name(TEMPLATE)
     calc_base_dir = f"{mol_name}_calculations"
+    pass_integrals = _pass_integrals_enabled()
 
     file_n_list = []
     file_rdm2_no_list = []
+    file_h_no_list = []
+    file_g_no_list = []
 
     for root, dirs, files in os.walk(calc_base_dir):
         for file in files:
@@ -233,17 +317,31 @@ def load_regression_data():
                 file_n_list.append(os.path.join(root, file))
             elif file.endswith("_rdm2_no.npy"):
                 file_rdm2_no_list.append(os.path.join(root, file))
+            elif file.endswith("_h_no.npy"):
+                file_h_no_list.append(os.path.join(root, file))
+            elif file.endswith("_g_no.npy"):
+                file_g_no_list.append(os.path.join(root, file))
 
     file_n_list = natsorted(file_n_list)
     file_rdm2_no_list = natsorted(file_rdm2_no_list)
+    file_h_no_list = natsorted(file_h_no_list)
+    file_g_no_list = natsorted(file_g_no_list)
 
     print(f"Found {len(file_n_list)} occupation files")
     print(f"Found {len(file_rdm2_no_list)} 2-RDM files")
+    if pass_integrals:
+        print(f"Found {len(file_h_no_list)} one-body integral files")
+        print(f"Found {len(file_g_no_list)} two-body integral files")
 
     if not file_n_list or not file_rdm2_no_list:
         raise FileNotFoundError(
             f"Missing regression inputs under '{calc_base_dir}'. "
             "Run the calculation pipeline first."
+        )
+    if pass_integrals and (not file_h_no_list or not file_g_no_list):
+        raise FileNotFoundError(
+            f"PASS_INTEGRALS=True but missing integral inputs under '{calc_base_dir}'. "
+            "Regenerate the calculation data with PASS_INTEGRALS=True."
         )
 
     n_data = np.array([np.load(fname) for fname in file_n_list])
@@ -253,8 +351,48 @@ def load_regression_data():
     assert n_data.shape[0] == n_samples, "X and y sample counts differ"
     assert n_data.shape[1] == norb, "Occupations length must match norb"
 
-    print(f"Data shape: {n_samples} samples, {norb} orbitals")
-    return n_data, rdm2_no_data, norb
+    X_data = n_data
+    feature_names = None
+
+    if pass_integrals:
+        _check_file_alignment(file_n_list, file_h_no_list, "One-body integral")
+        _check_file_alignment(file_n_list, file_g_no_list, "Two-body integral")
+
+        h_no_data = np.array([np.load(fname) for fname in file_h_no_list])
+        g_no_data = np.array([np.load(fname) for fname in file_g_no_list])
+        h_no_data = np.real_if_close(h_no_data, tol=1000)
+        g_no_data = np.real_if_close(g_no_data, tol=1000)
+        if np.iscomplexobj(h_no_data) or np.iscomplexobj(g_no_data):
+            raise ValueError(
+                "Integral data contains non-negligible imaginary components; "
+                "PySR regression inputs must be real."
+            )
+
+        expected_h_shape = (n_samples, norb, norb)
+        expected_g_shape = (n_samples, norb, norb, norb, norb)
+        if h_no_data.shape != expected_h_shape:
+            raise ValueError(
+                f"One-body integral data shape {h_no_data.shape} does not match "
+                f"expected {expected_h_shape}."
+            )
+        if g_no_data.shape != expected_g_shape:
+            raise ValueError(
+                f"Two-body integral data shape {g_no_data.shape} does not match "
+                f"expected {expected_g_shape}."
+            )
+
+        h_features, g_features = _select_integral_features(h_no_data, g_no_data, norb)
+        _print_integral_input_reduction(norb)
+        X_data = np.concatenate([n_data, h_features, g_features], axis=1)
+        feature_names = _occupation_feature_names(norb) + _integral_feature_names(norb)
+
+    print(
+        f"Data shape: {n_samples} samples, {norb} orbitals, "
+        f"{X_data.shape[1]} regression inputs"
+    )
+    if return_feature_names:
+        return X_data, rdm2_no_data, norb, feature_names
+    return X_data, rdm2_no_data, norb
 
 
 def prepare_regression_targets(rdm2_no_data, norb, tol=RDM2_SYM_TOL):
@@ -458,10 +596,19 @@ def _print_pysr_settings(settings):
     print(f"  PySR procs: {settings['procs']}")
 
 
-def _fit_symbolic_regression(X, Y):
+def _fit_symbolic_regression(X, Y, feature_names=None):
     print("Fitting PySR model...")
     settings = _get_pysr_settings()
     _print_pysr_settings(settings)
+    fit_kwargs = {}
+    if feature_names is not None:
+        if len(feature_names) != X.shape[1]:
+            raise ValueError(
+                f"Received {len(feature_names)} feature names for "
+                f"{X.shape[1]} regression inputs."
+            )
+        fit_kwargs["variable_names"] = feature_names
+        print(f"  PySR variable names: {len(feature_names)} named inputs")
 
     model = PySRRegressor(
         model_selection=settings["model_selection"],
@@ -486,7 +633,7 @@ def _fit_symbolic_regression(X, Y):
         procs=settings["procs"],
         random_state=settings["random_state"],
     )
-    model.fit(X, Y)
+    model.fit(X, Y, **fit_kwargs)
     print("PySR fitting complete!")
     return model
 
@@ -496,16 +643,23 @@ def run_regression():
     print("Starting symbolic regression...")
     print("=" * 60)
     
-    n_data, rdm2_no_data, norb = load_regression_data()
+    n_data, rdm2_no_data, norb, feature_names = load_regression_data(
+        return_feature_names=True
+    )
     y_reshaped, symmetry_groups = prepare_regression_targets(rdm2_no_data, norb)
     y_processed, active_mask = preprocess_regression_targets(y_reshaped)
+    _print_regression_input_summary(n_data.shape[1], norb, feature_names)
 
     n_samples, n_outputs = y_processed.shape
     yhat_outputs = np.zeros((n_samples, n_outputs), dtype=float)
     eq_outputs = np.full(n_outputs, "0", dtype=object)
 
     if np.any(active_mask):
-        model = _fit_symbolic_regression(n_data, y_processed[:, active_mask])
+        model = _fit_symbolic_regression(
+            n_data,
+            y_processed[:, active_mask],
+            feature_names=feature_names,
+        )
         yhat_active = model.predict(n_data)
         if np.ndim(yhat_active) == 1:
             yhat_active = yhat_active[:, None]

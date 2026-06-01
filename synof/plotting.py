@@ -1,7 +1,8 @@
 import plotly.graph_objects as go
 import numpy as np
-from synof.config import BASIS, RDM2_SDP_TOL
+from synof.config import BASIS, RDM2_SDP_TOL, PASS_INTEGRALS
 import os
+import re
 
 import pandas as pd
 import matplotlib.pyplot as plt
@@ -12,6 +13,47 @@ from synof.analysis import (
 )
 from synof.template import TEMPLATE
 from synof.utils import get_molecule_name
+
+
+def _one_body_integral_indices(norb):
+    return [(i, j) for i in range(norb) for j in range(i, norb)]
+
+
+def _two_body_integral_indices(norb):
+    pair_indices = _one_body_integral_indices(norb)
+    return [
+        (p, q, r, s)
+        for pair_pos, (p, q) in enumerate(pair_indices)
+        for r, s in pair_indices[pair_pos:]
+    ]
+
+
+def _integral_display_name_map(norb):
+    display_names = {
+        f"h_{i}_{j}": f"⟨{i}|h|{j}⟩"
+        for i, j in _one_body_integral_indices(norb)
+    }
+    display_names.update(
+        {
+            f"g_{p}_{q}_{r}_{s}": f"⟨{p}{r}|{q}{s}⟩"
+            for p, q, r, s in _two_body_integral_indices(norb)
+        }
+    )
+    return display_names
+
+
+def _format_equation_for_plot(equation, norb):
+    if not PASS_INTEGRALS:
+        return equation
+
+    display_names = _integral_display_name_map(norb)
+    names = sorted(display_names, key=len, reverse=True)
+    pattern = re.compile(
+        r"(?<![A-Za-z0-9_])("
+        + "|".join(re.escape(name) for name in names)
+        + r")(?![A-Za-z0-9_])"
+    )
+    return pattern.sub(lambda match: display_names[match.group(0)], equation)
 
 
 def _threshold_tag(threshold):
@@ -407,7 +449,10 @@ def plot_individual_rdm_elements(Yhat_tensor, eq_tensor=None, basis=BASIS):
                     
                     # Get equation if available
                     if eq_tensor is not None:
-                        equation = str(eq_tensor[p, q, r, s])
+                        equation = _format_equation_for_plot(
+                            str(eq_tensor[p, q, r, s]),
+                            norb,
+                        )
                         if len(equation) > 80:
                             equation_short = equation[:77] + "..."
                         else:
@@ -508,7 +553,10 @@ def plot_diagonal_rdm_elements_only(Yhat_tensor, eq_tensor=None, basis=BASIS):
         
         # Get equation if available
         if eq_tensor is not None:
-            equation = str(eq_tensor[p, p, p, p])
+            equation = _format_equation_for_plot(
+                str(eq_tensor[p, p, p, p]),
+                norb,
+            )
             # Truncate if too long for title
             if len(equation) > 80:
                 equation_short = equation[:77] + "..."

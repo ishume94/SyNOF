@@ -339,3 +339,36 @@ np.save(prev_Cmo_file, C_mo)
 # For NO tracking (use tracked basis as reference)
 np.save(prev_Cno_file, C_no_tr)
 '''
+
+_INTEGRAL_COMPUTE_BLOCK = '''
+# --- One- and two-electron integrals in tracked NO basis ---
+# C_no_tr is the same tracked/phase-aligned NO ordering used for occ_tr and
+# rdm2_no_tr. PySCF ao2mo returns chemist-order integrals (p,q,r,s) in the
+# column order of C_no_tr.
+h_core_ao = mol.intor("int1e_kin") + mol.intor("int1e_nuc")
+h_no_tr = C_no_tr.conj().T @ h_core_ao @ C_no_tr
+g_no_tr = ao2mo.kernel(
+    mol,
+    C_no_tr,
+    aosym="s1",
+    compact=False,
+).reshape(norb, norb, norb, norb)
+h_no_tr = np.real_if_close(h_no_tr, tol=1000)
+g_no_tr = np.real_if_close(g_no_tr, tol=1000)
+'''
+
+_INTEGRAL_SAVE_BLOCK = '''np.save(os.path.join(molecule_folder, title + "_rdm2_no.npy"), rdm2_no_tr)
+np.save(os.path.join(molecule_folder, title + "_h_no.npy"), h_no_tr)
+np.save(os.path.join(molecule_folder, title + "_g_no.npy"), g_no_tr)
+'''
+
+TEMPLATE_INT = TEMPLATE.replace(
+    "from pyscf import gto, scf, fci\n",
+    "from pyscf import gto, scf, fci, ao2mo\n",
+).replace(
+    "# --- Energies ---\n",
+    _INTEGRAL_COMPUTE_BLOCK + "\n# --- Energies ---\n",
+).replace(
+    'np.save(os.path.join(molecule_folder, title + "_rdm2_no.npy"), rdm2_no_tr)\n',
+    _INTEGRAL_SAVE_BLOCK,
+)

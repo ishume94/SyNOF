@@ -25,6 +25,13 @@ Main parameters:
 - `CUSTOM_OPERATORS`, `TIMEOUT_HOURS`, `PROCS`
 
 Symbolic-regression preprocessing options:
+- `PASS_INTEGRALS`
+  When `PASS_INTEGRALS=True`, the calculation template also saves one- and
+  two-electron integrals in the same tracked natural-orbital basis as the
+  occupations and 2-RDM. Regression then adds symmetry-unique inputs named
+  `h_i_j` and `g_p_q_r_s`; plot titles and plot-side equation files display
+  them in physicist notation as `⟨i|h|j⟩` and `⟨ik|jl⟩`, where
+  `g_i_j_k_l` is stored internally in chemist ordering `(ij|kl)`.
 - `CLEAN_SMALL`, `SMALL_THRESHOLD`
   When `CLEAN_SMALL=True`, any 2-RDM element with `abs(value) < SMALL_THRESHOLD`
   is set to `0` before symbolic regression.

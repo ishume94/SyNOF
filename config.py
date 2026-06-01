@@ -27,6 +27,9 @@ RDM2_SYM_TOL = 1e-8
 RDM2_SDP_TOL = 1e-4
 
 # Symbolic regression (PySR) settings
+# Include one- and two-electron integrals in the tracked natural-orbital basis
+# as additional symbolic-regression inputs.
+PASS_INTEGRALS = True
 # Unary operators used in `unary_operators` for PySRRegressor
 CUSTOM_OPERATORS = ["sqrt"]
 # Wall-time budget passed to PySR as timeout_in_seconds
