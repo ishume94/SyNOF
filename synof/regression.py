@@ -704,32 +704,54 @@ def run_regression():
     return model, Yhat_tensor, eq_tensor
 
 
-def _infer_pairing(rdm2_no_data, n_data, tol=1e-6):
-    """Infer PNOF5-style geminal pairing from the FCI 2-RDM in the NO basis.
+def _orbital_pairing(occ_mean):
+    """Target-independent pairing and sign descriptors (never use the 2-RDM).
 
-    The pair-transfer block D[p,q,p,q] (p!=q) is nonzero only between orbitals
-    of the same geminal subspace, so its magnitude reveals same-pair membership
-    and its sign is the relative geminal-coefficient sign s_p*s_q.
-    Returns (same_pair, sgn, occ_mean) where same_pair/sgn are (norb, norb).
+    sign: s_p = +1 if occ_mean[p] >= 1 else -1 (strong/weak from occupations
+    only); sgn[p,q] = s_p*s_q reproduces the geminal-coefficient sign.
+    same_pair: cfg.PNOF_PAIRS (the ansatz subspaces) when given. Otherwise, for a
+    single geminal (one strongly occupied orbital) every orbital shares that one
+    subspace; with >1 geminal the pairing is not a function of occupations, so
+    PNOF_PAIRS is required rather than guessed or read off the target.
+    Returns (same_pair, sgn) as (norb, norb) float matrices.
     """
-    norb = rdm2_no_data.shape[1]
-    idx = np.arange(norb)
-    transfer = rdm2_no_data[:, idx[:, None], idx[None, :],
-                            idx[:, None], idx[None, :]].mean(0)
-    same_pair = (np.abs(transfer) > tol).astype(float)
-    np.fill_diagonal(same_pair, 1.0)
-    sgn = np.sign(transfer)
+    norb = occ_mean.shape[0]
+    s = np.where(occ_mean >= 1.0, 1.0, -1.0)
+    sgn = np.outer(s, s)
     np.fill_diagonal(sgn, 1.0)
-    return same_pair, sgn, n_data.mean(0)
+
+    same_pair = np.zeros((norb, norb))
+    np.fill_diagonal(same_pair, 1.0)
+    pairs_cfg = getattr(cfg, "PNOF_PAIRS", None)
+    if pairs_cfg is not None:
+        for group in pairs_cfg:
+            for a in group:
+                for b in group:
+                    same_pair[a, b] = 1.0
+    else:
+        nstrong = int(np.count_nonzero(occ_mean >= 1.0))
+        if nstrong <= 1:
+            same_pair[:] = 1.0
+        else:
+            raise ValueError(
+                f"{nstrong} strongly occupied orbitals (>1 geminal); the pairing "
+                "is not a function of occupations and is not read from the 2-RDM. "
+                "Set cfg.PNOF_PAIRS to the ansatz subspaces, e.g. [[0,1],[2,3]]."
+            )
+    return same_pair, sgn
 
 
-def _block_dataset(n_data, rdm2_no_data, same_pair, sgn, pattern):
+def _block_dataset(n_data, rdm2_no_data, same_pair, sgn, pattern, extra=False):
     """Pool every (geometry, orbital-pair p<q) row for one 2-RDM block.
 
     pattern in {"pqpq" (transfer), "ppqq" (direct), "pqqp" (exchange)}.
+    With extra=True, append red-herring features (R, orbital indices, a third
+    orbital's occupation) that the law should NOT need; whether SR discards them
+    tests that geometry-/index-independence and locality were earned, not imposed.
     Returns (X, y, feature_names). The "pqpq" block also gets the sign feature.
     """
     n_samples, norb = n_data.shape
+    R_vals = np.linspace(cfg.R_MIN, cfg.R_MAX, n_samples)
     Xs, ys = [], []
     for p in range(norb):
         for q in range(p + 1, norb):
@@ -747,27 +769,40 @@ def _block_dataset(n_data, rdm2_no_data, same_pair, sgn, pattern):
             if pattern == "pqpq":
                 cols.append(np.full(n_samples, sgn[p, q]))
                 names.append("sgn")
+            if extra:
+                others = [k for k in range(norb) if k not in (p, q)]
+                n_other = n_data[:, others].max(axis=1) if others \
+                    else np.zeros(n_samples)
+                cols += [R_vals, np.full(n_samples, float(p)),
+                         np.full(n_samples, float(q)), n_other]
+                names += ["R", "p_idx", "q_idx", "n_other"]
             Xs.append(np.column_stack(cols))
             ys.append(y)
     return np.vstack(Xs), np.concatenate(ys), names
 
 
-def run_block_regression():
+def run_block_regression(overprovide=False):
     """Recover one pooled symbolic expression per PNOF5 2-RDM block.
 
     Instead of fitting each Gamma_pqrs separately, pool all orbital pairs and
-    geometries within a block and fit a single law in (n_p, n_q, same_pair, sgn).
+    geometries within a block and fit a single law. The same_pair/sgn descriptors
+    come from occupations + the PNOF ansatz (cfg.PNOF_PAIRS), never from the 2-RDM.
+    With overprovide=True, extra red-herring features are added so you can see
+    whether SR discards them (a check that the law is genuinely general).
     """
     print("\n" + "=" * 60)
     print("PNOF5 block regression (one pooled expression per block)")
+    print(f"  descriptors: occupations + PNOF_PAIRS ansatz (target-independent)")
+    print(f"  overprovide red-herring features: {overprovide}")
     print("=" * 60)
 
     n_data, rdm2_no_data, norb = load_regression_data()
-    same_pair, sgn, occ_mean = _infer_pairing(rdm2_no_data, n_data)
+    occ_mean = n_data.mean(0)
+    same_pair, sgn = _orbital_pairing(occ_mean)
 
     print("Mean natural occupations (spin-summed, 0..2):")
     print("  " + ", ".join(f"n{p}={occ_mean[p]:.4f}" for p in range(norb)))
-    print("Inferred same-pair partners (from transfer block D[p,q,p,q]):")
+    print("Same-pair partners (from occupations + ansatz, not the 2-RDM):")
     for p in range(norb):
         partners = [
             f"{q}(sgn{int(sgn[p, q]):+d})"
@@ -776,13 +811,15 @@ def run_block_regression():
         print(f"  orbital {p}: {', '.join(partners) if partners else '(none)'}")
 
     blocks = [
-        ("pqpq", "transfer, expected ~ sgn*sqrt(n_p*n_q)"),
-        ("ppqq", "direct,   expected ~ n_p*n_q"),
-        ("pqqp", "exchange"),
+        ("pqpq", "transfer ~ sgn*sqrt(same_pair*n_p*n_q)"),
+        ("ppqq", "direct ~ (1-same_pair)*n_p*n_q; vanishes for a single geminal"),
+        ("pqqp", "exchange ~ inter-pair only; vanishes for a single geminal"),
     ]
     results = {}
     for pattern, note in blocks:
-        X, y, names = _block_dataset(n_data, rdm2_no_data, same_pair, sgn, pattern)
+        X, y, names = _block_dataset(
+            n_data, rdm2_no_data, same_pair, sgn, pattern, extra=overprovide
+        )
         print(f"\n--- block D[{pattern}] ({note}) ---")
         print(f"    rows={X.shape[0]}, features={names}")
         model = _fit_symbolic_regression(X, y, variable_names=names)
@@ -792,7 +829,8 @@ def run_block_regression():
 
     outdir = f"{get_molecule_name(TEMPLATE)}_calculations"
     os.makedirs(outdir, exist_ok=True)
-    log_path = os.path.join(outdir, "block_equations.log")
+    suffix = "_overprovide" if overprovide else ""
+    log_path = os.path.join(outdir, f"block_equations{suffix}.log")
     with open(log_path, "w") as f:
         for pattern, _ in blocks:
             f.write(f"D[{pattern}] = {results[pattern]}\n")

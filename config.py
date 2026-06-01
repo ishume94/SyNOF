@@ -63,3 +63,10 @@ WARMUP_MAXSIZE_BY = 0.2 * 0.001
 SAVE_TRAJECTORY = False
 # 2-RDM elements (p,q,r,s) to log trajectories for.
 TRAJECTORY_ELEMENTS = [(2, 1, 2, 1), (1, 3, 1, 3), (3, 1, 3, 1), (1, 2, 1, 2)]
+
+# PNOF5 block regression (recover_pnof5_blocks.py).
+# Geminal pairing as a list of subspaces, e.g. [[0, 1], [2, 3]]. This is the
+# ansatz (target-independent); same_pair/sgn are built from it, never from the
+# 2-RDM. None is allowed only for single-geminal systems (e.g. H2), where every
+# orbital shares one subspace; multi-geminal molecules must set it explicitly.
+PNOF_PAIRS = None
