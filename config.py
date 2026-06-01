@@ -30,8 +30,15 @@ RDM2_SDP_TOL = 1e-4
 # Include one- and two-electron integrals in the tracked natural-orbital basis
 # as additional symbolic-regression inputs.
 PASS_INTEGRALS = True
+# Bias PySR toward occupation-only structures by making integral variables more
+# complex than occupation combinations.
+PREFER_OCCUPATIONS = True
+OCCUPATION_VARIABLE_COMPLEXITY = 1
+INTEGRAL_VARIABLE_COMPLEXITY = 8
 # Unary operators used in `unary_operators` for PySRRegressor
-CUSTOM_OPERATORS = ["sqrt"]
+CUSTOM_OPERATORS = ["sqrt", "hole(x)=1-x"]
+COMPLEXITY_OF_OPERATORS = {"hole": 1}
+EXTRA_SYMPY_MAPPINGS = {"hole": lambda x: 1 - x}
 # Wall-time budget passed to PySR as timeout_in_seconds
 TIMEOUT_HOURS = 22.0
 # Number of Julia worker processes

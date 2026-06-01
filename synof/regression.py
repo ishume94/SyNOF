@@ -224,6 +224,10 @@ def _pass_integrals_enabled():
     return bool(getattr(cfg, "PASS_INTEGRALS", False))
 
 
+def _prefer_occupations_enabled():
+    return bool(getattr(cfg, "PREFER_OCCUPATIONS", False))
+
+
 def _occupation_feature_names(norb):
     return [f"n_{i}" for i in range(norb)]
 
@@ -248,6 +252,15 @@ def _integral_feature_names(norb):
         for p, q, r, s in _two_body_integral_indices(norb)
     ]
     return h_names + g_names
+
+
+def _occupation_preference_complexities(feature_names):
+    occupation_complexity = float(getattr(cfg, "OCCUPATION_VARIABLE_COMPLEXITY", 1))
+    integral_complexity = float(getattr(cfg, "INTEGRAL_VARIABLE_COMPLEXITY", 8))
+    return [
+        occupation_complexity if str(name).startswith("n_") else integral_complexity
+        for name in feature_names
+    ]
 
 
 def _select_integral_features(h_no_data, g_no_data, norb):
@@ -279,8 +292,13 @@ def _print_integral_input_reduction(norb):
 
 def _print_regression_input_summary(n_inputs, norb, feature_names):
     print(f"  Unique input variables for SR: {n_inputs}")
-    if feature_names is None:
+    if feature_names is None or n_inputs == norb:
         print(f"    occupations: {norb}")
+        if _prefer_occupations_enabled():
+            print(
+                "    occupation preference complexities: "
+                f"occupations={getattr(cfg, 'OCCUPATION_VARIABLE_COMPLEXITY', 1)}"
+            )
         return
 
     n_occ = norb
@@ -289,6 +307,12 @@ def _print_regression_input_summary(n_inputs, norb, feature_names):
     print(f"    occupations: {n_occ}")
     print(f"    one-body integrals: {n_h}")
     print(f"    two-body integrals: {n_g}")
+    if _prefer_occupations_enabled():
+        print(
+            "    occupation preference complexities: "
+            f"occupations={getattr(cfg, 'OCCUPATION_VARIABLE_COMPLEXITY', 1)}, "
+            f"integrals={getattr(cfg, 'INTEGRAL_VARIABLE_COMPLEXITY', 8)}"
+        )
 
 
 def _check_file_alignment(reference_files, candidate_files, label):
@@ -352,7 +376,7 @@ def load_regression_data(return_feature_names=False):
     assert n_data.shape[1] == norb, "Occupations length must match norb"
 
     X_data = n_data
-    feature_names = None
+    feature_names = _occupation_feature_names(norb) if _prefer_occupations_enabled() else None
 
     if pass_integrals:
         _check_file_alignment(file_n_list, file_h_no_list, "One-body integral")
@@ -484,6 +508,17 @@ def _get_pysr_settings():
     custom_operators = getattr(
         cfg, "CUSTOM_OPERATORS", getattr(cfg, "PYSR_CUSTOM_OPERATORS", ["sqrt"])
     )
+    prefer_occupations = bool(getattr(cfg, "PREFER_OCCUPATIONS", False))
+    complexity_of_operators = getattr(
+        cfg,
+        "COMPLEXITY_OF_OPERATORS",
+        getattr(cfg, "PYSR_COMPLEXITY_OF_OPERATORS", None),
+    )
+    extra_sympy_mappings = getattr(
+        cfg,
+        "EXTRA_SYMPY_MAPPINGS",
+        getattr(cfg, "PYSR_EXTRA_SYMPY_MAPPINGS", None),
+    )
     maxsize = int(getattr(cfg, "MAXSIZE", getattr(cfg, "PYSR_MAXSIZE", 30)))
     maxdepth = int(getattr(cfg, "MAXDEPTH", getattr(cfg, "PYSR_MAXDEPTH", 20)))
     populations = int(getattr(cfg, "POPULATIONS", getattr(cfg, "PYSR_POPULATIONS", 200)))
@@ -521,6 +556,11 @@ def _get_pysr_settings():
         raise TypeError(
             "CUSTOM_OPERATORS must be a list/tuple of PySR unary operator names."
         )
+    unary_operators = list(custom_operators)
+    if complexity_of_operators is not None:
+        complexity_of_operators = dict(complexity_of_operators)
+    if extra_sympy_mappings is not None:
+        extra_sympy_mappings = dict(extra_sympy_mappings)
     if select_k_features is not None and select_k_features <= 0:
         raise ValueError("SELECT_K_FEATURES must be > 0 when set.")
     if precision <= 0:
@@ -556,7 +596,10 @@ def _get_pysr_settings():
         "select_k_features": None if select_k_features is None else int(select_k_features),
         "precision": precision,
         "binary_operators": list(binary_operators),
-        "unary_operators": list(custom_operators),
+        "unary_operators": unary_operators,
+        "prefer_occupations": prefer_occupations,
+        "complexity_of_operators": complexity_of_operators,
+        "extra_sympy_mappings": extra_sympy_mappings,
         "maxsize": maxsize,
         "maxdepth": maxdepth,
         "populations": populations,
@@ -581,6 +624,8 @@ def _print_pysr_settings(settings):
     print(f"  PySR precision: {settings['precision']}")
     print(f"  PySR binary operators: {settings['binary_operators']}")
     print(f"  PySR unary operators: {settings['unary_operators']}")
+    print(f"  PySR prefer occupations: {settings['prefer_occupations']}")
+    print(f"  PySR complexity_of_operators: {settings['complexity_of_operators']}")
     print(f"  PySR maxsize/maxdepth: {settings['maxsize']}/{settings['maxdepth']}")
     print(
         f"  PySR populations/population_size: "
@@ -609,6 +654,14 @@ def _fit_symbolic_regression(X, Y, feature_names=None):
             )
         fit_kwargs["variable_names"] = feature_names
         print(f"  PySR variable names: {len(feature_names)} named inputs")
+        if settings["prefer_occupations"]:
+            fit_kwargs["complexity_of_variables"] = _occupation_preference_complexities(
+                feature_names
+            )
+            print(
+                "  PySR complexity_of_variables: "
+                f"{len(fit_kwargs['complexity_of_variables'])} weighted inputs"
+            )
 
     model = PySRRegressor(
         model_selection=settings["model_selection"],
@@ -632,6 +685,8 @@ def _fit_symbolic_regression(X, Y, feature_names=None):
         warmup_maxsize_by=settings["warmup_maxsize_by"],
         procs=settings["procs"],
         random_state=settings["random_state"],
+        complexity_of_operators=settings["complexity_of_operators"],
+        extra_sympy_mappings=settings["extra_sympy_mappings"],
     )
     model.fit(X, Y, **fit_kwargs)
     print("PySR fitting complete!")

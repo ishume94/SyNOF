@@ -32,6 +32,14 @@ Symbolic-regression preprocessing options:
   `h_i_j` and `g_p_q_r_s`; plot titles and plot-side equation files display
   them in physicist notation as `⟨i|h|j⟩` and `⟨ik|jl⟩`, where
   `g_i_j_k_l` is stored internally in chemist ordering `(ij|kl)`.
+- `PREFER_OCCUPATIONS`
+  When `PREFER_OCCUPATIONS=True`, PySR receives variable complexities that make
+  occupation variables cheap and integral variables expensive. This biases the
+  search toward terms such as `sqrt(n_i*n_j)` and
+  `sqrt(hole(n_i)*hole(n_j))` over bare integral variables. If no extra complexity is added,
+  the algorithm finds expressions depending only `h_i_j` and `g_p_q_r_s`.
+  The `hole` operator is configured independently through `CUSTOM_OPERATORS`, for example
+  `hole(x)=1-x`.
 - `CLEAN_SMALL`, `SMALL_THRESHOLD`
   When `CLEAN_SMALL=True`, any 2-RDM element with `abs(value) < SMALL_THRESHOLD`
   is set to `0` before symbolic regression.
