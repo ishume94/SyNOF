@@ -16,9 +16,17 @@ Pass --overprovide to add red-herring features (R, orbital indices, a third
 orbital's occupation) so you can check whether SR discards them; the result goes
 to block_equations_overprovide.log.
 
+Pass --discover to withhold the same_pair/sgn descriptors AND the orbital indices,
+giving SR only the occupations (n_p, n_q) plus a 'sign' operator, so it has to
+reconstruct the sign rule sign(n_p-1)*sign(n_q-1) from occupations alone; the
+result goes to block_equations_discover.log. For a single geminal (e.g. H2) the
+pairing is trivial, so success looks like sign(n_p-1)*sign(n_q-1)*sqrt(n_p*n_q)
+for the pqpq block; genuine pairing discovery needs a multi-geminal molecule.
+
 Usage:
   python recover_pnof5_blocks.py
   python recover_pnof5_blocks.py --overprovide
+  python recover_pnof5_blocks.py --discover
 """
 import sys
 
@@ -26,4 +34,5 @@ from synof.regression import run_block_regression
 
 if __name__ == "__main__":
     overprovide = "--overprovide" in sys.argv
-    run_block_regression(overprovide=overprovide)
+    discover = "--discover" in sys.argv
+    run_block_regression(overprovide=overprovide, discover=discover)

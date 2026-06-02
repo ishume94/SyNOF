@@ -460,9 +460,16 @@ def _print_pysr_settings(settings):
     print(f"  PySR procs: {settings['procs']}")
 
 
-def _fit_symbolic_regression(X, Y, loss_function=None, variable_names=None):
+def _fit_symbolic_regression(X, Y, loss_function=None, variable_names=None,
+                             extra_unary_operators=None):
     print("Fitting PySR model...")
     settings = _get_pysr_settings()
+    if extra_unary_operators:
+        merged = list(settings["unary_operators"])
+        for op in extra_unary_operators:
+            if op not in merged:
+                merged.append(op)
+        settings["unary_operators"] = merged
     _print_pysr_settings(settings)
 
     kwargs = dict(
@@ -741,20 +748,32 @@ def _orbital_pairing(occ_mean):
     return same_pair, sgn
 
 
-def _block_dataset(n_data, rdm2_no_data, same_pair, sgn, pattern, extra=False):
-    """Pool every (geometry, orbital-pair p<q) row for one 2-RDM block.
+def _block_dataset(n_data, rdm2_no_data, same_pair, sgn, pattern,
+                   extra=False, discover=False):
+    """Pool every (geometry, ordered orbital-pair p!=q) row for one 2-RDM block.
+
+    Both orderings (p,q) and (q,p) are emitted. The block target is symmetric
+    under p<->q (e.g. D[p,q,p,q]=D[q,p,q,p]); emitting only p<q lets SR learn a
+    one-sided reduction (e.g. sign(1-n_q) instead of sign(n_p-1)*sign(n_q-1))
+    that is right on p<q but wrong on the swap. Both orderings forbid that.
 
     pattern in {"pqpq" (transfer), "ppqq" (direct), "pqqp" (exchange)}.
-    With extra=True, append red-herring features (R, orbital indices, a third
-    orbital's occupation) that the law should NOT need; whether SR discards them
-    tests that geometry-/index-independence and locality were earned, not imposed.
-    Returns (X, y, feature_names). The "pqpq" block also gets the sign feature.
+    discover=True withholds the same_pair/sgn descriptors AND the orbital indices,
+    leaving only the occupations (n_p, n_q); paired with a 'sign' operator, SR must
+    reconstruct the sign rule sign(n_p-1)*sign(n_q-1) from occupations alone. The
+    indices are dropped because sign(q_idx-c) is an exact, cheaper sign-proxy that
+    SR would take over the physics.
+    extra=True appends red-herring features (R, a third orbital's occupation)
+    that the law should NOT need.
+    Returns (X, y, feature_names).
     """
     n_samples, norb = n_data.shape
     R_vals = np.linspace(cfg.R_MIN, cfg.R_MAX, n_samples)
     Xs, ys = [], []
     for p in range(norb):
-        for q in range(p + 1, norb):
+        for q in range(norb):
+            if q == p:
+                continue
             if pattern == "pqpq":
                 y = rdm2_no_data[:, p, q, p, q]
             elif pattern == "ppqq":
@@ -763,25 +782,34 @@ def _block_dataset(n_data, rdm2_no_data, same_pair, sgn, pattern, extra=False):
                 y = rdm2_no_data[:, p, q, q, p]
             else:
                 raise ValueError(f"unknown block pattern '{pattern}'")
-            cols = [n_data[:, p], n_data[:, q],
-                    np.full(n_samples, same_pair[p, q])]
-            names = ["n_p", "n_q", "same_pair"]
-            if pattern == "pqpq":
-                cols.append(np.full(n_samples, sgn[p, q]))
-                names.append("sgn")
+            if discover:
+                cols = [n_data[:, p], n_data[:, q]]
+                names = ["n_p", "n_q"]
+            else:
+                cols = [n_data[:, p], n_data[:, q],
+                        np.full(n_samples, same_pair[p, q])]
+                names = ["n_p", "n_q", "same_pair"]
+                if pattern == "pqpq":
+                    cols.append(np.full(n_samples, sgn[p, q]))
+                    names.append("sgn")
             if extra:
                 others = [k for k in range(norb) if k not in (p, q)]
                 n_other = n_data[:, others].max(axis=1) if others \
                     else np.zeros(n_samples)
-                cols += [R_vals, np.full(n_samples, float(p)),
-                         np.full(n_samples, float(q)), n_other]
-                names += ["R", "p_idx", "q_idx", "n_other"]
+                cols.append(R_vals)
+                names.append("R")
+                if not discover:
+                    cols += [np.full(n_samples, float(p)),
+                             np.full(n_samples, float(q))]
+                    names += ["p_idx", "q_idx"]
+                cols.append(n_other)
+                names.append("n_other")
             Xs.append(np.column_stack(cols))
             ys.append(y)
     return np.vstack(Xs), np.concatenate(ys), names
 
 
-def run_block_regression(overprovide=False):
+def run_block_regression(overprovide=False, discover=False):
     """Recover one pooled symbolic expression per PNOF5 2-RDM block.
 
     Instead of fitting each Gamma_pqrs separately, pool all orbital pairs and
@@ -789,26 +817,42 @@ def run_block_regression(overprovide=False):
     come from occupations + the PNOF ansatz (cfg.PNOF_PAIRS), never from the 2-RDM.
     With overprovide=True, extra red-herring features are added so you can see
     whether SR discards them (a check that the law is genuinely general).
+    With discover=True, same_pair/sgn AND the orbital indices are withheld; SR gets
+    only the occupations (n_p, n_q) plus a 'sign' operator, so it must reconstruct
+    the sign rule sign(n_p-1)*sign(n_q-1) from occupations alone.
     """
     print("\n" + "=" * 60)
     print("PNOF5 block regression (one pooled expression per block)")
-    print(f"  descriptors: occupations + PNOF_PAIRS ansatz (target-independent)")
+    if discover:
+        print("  discover mode: NO pairing/sgn/indices; features = n_p,n_q + 'sign' operator")
+    else:
+        print(f"  descriptors: occupations + PNOF_PAIRS ansatz (target-independent)")
     print(f"  overprovide red-herring features: {overprovide}")
     print("=" * 60)
 
     n_data, rdm2_no_data, norb = load_regression_data()
     occ_mean = n_data.mean(0)
-    same_pair, sgn = _orbital_pairing(occ_mean)
 
     print("Mean natural occupations (spin-summed, 0..2):")
     print("  " + ", ".join(f"n{p}={occ_mean[p]:.4f}" for p in range(norb)))
-    print("Same-pair partners (from occupations + ansatz, not the 2-RDM):")
-    for p in range(norb):
-        partners = [
-            f"{q}(sgn{int(sgn[p, q]):+d})"
-            for q in range(norb) if q != p and same_pair[p, q] > 0.5
-        ]
-        print(f"  orbital {p}: {', '.join(partners) if partners else '(none)'}")
+
+    if discover:
+        same_pair = sgn = None
+        nstrong = int(np.count_nonzero(occ_mean >= 1.0))
+        if nstrong <= 1:
+            print("NOTE: single geminal (<=1 strongly occupied orbital). The pairing "
+                  "is trivial, so this tests SIGN recovery only; success looks like "
+                  "sign(n_p-1)*sign(n_q-1)*sqrt(n_p*n_q) for pqpq. Genuine pairing "
+                  "discovery needs a multi-geminal molecule (e.g. LiH, H4).")
+    else:
+        same_pair, sgn = _orbital_pairing(occ_mean)
+        print("Same-pair partners (from occupations + ansatz, not the 2-RDM):")
+        for p in range(norb):
+            partners = [
+                f"{q}(sgn{int(sgn[p, q]):+d})"
+                for q in range(norb) if q != p and same_pair[p, q] > 0.5
+            ]
+            print(f"  orbital {p}: {', '.join(partners) if partners else '(none)'}")
 
     blocks = [
         ("pqpq", "transfer ~ sgn*sqrt(same_pair*n_p*n_q)"),
@@ -818,18 +862,22 @@ def run_block_regression(overprovide=False):
     results = {}
     for pattern, note in blocks:
         X, y, names = _block_dataset(
-            n_data, rdm2_no_data, same_pair, sgn, pattern, extra=overprovide
+            n_data, rdm2_no_data, same_pair, sgn, pattern,
+            extra=overprovide, discover=discover,
         )
         print(f"\n--- block D[{pattern}] ({note}) ---")
         print(f"    rows={X.shape[0]}, features={names}")
-        model = _fit_symbolic_regression(X, y, variable_names=names)
+        model = _fit_symbolic_regression(
+            X, y, variable_names=names,
+            extra_unary_operators=["sign"] if discover else None,
+        )
         eq = best_equation_strings(model)[0]
         results[pattern] = eq
         print(f"  [{pattern}] best: {eq}")
 
     outdir = f"{get_molecule_name(TEMPLATE)}_calculations"
     os.makedirs(outdir, exist_ok=True)
-    suffix = "_overprovide" if overprovide else ""
+    suffix = ("_discover" if discover else "") + ("_overprovide" if overprovide else "")
     log_path = os.path.join(outdir, f"block_equations{suffix}.log")
     with open(log_path, "w") as f:
         for pattern, _ in blocks:
