@@ -2,6 +2,7 @@ import os
 import json
 import shutil
 import numpy as np
+import sympy as sp
 
 from synof.utils import get_molecule_name
 from synof.template import TEMPLATE
@@ -361,7 +362,7 @@ def _get_pysr_settings():
     early_stop_condition = getattr(
         cfg,
         "EARLY_STOP_CONDITION",
-        getattr(cfg, "PYSR_EARLY_STOP_CONDITION", "f(loss, complexity) = (loss < 10e-6)"),
+        getattr(cfg, "PYSR_EARLY_STOP_CONDITION", None),
     )
     warmup_maxsize_by = float(
         getattr(cfg, "WARMUP_MAXSIZE_BY", getattr(cfg, "PYSR_WARMUP_MAXSIZE_BY", 0.2 * 0.001))
@@ -401,8 +402,10 @@ def _get_pysr_settings():
         raise ValueError("NITERATIONS must be > 0.")
     if timeout_hours <= 0:
         raise ValueError("TIMEOUT_HOURS must be > 0.")
-    if not isinstance(early_stop_condition, str) or not early_stop_condition:
-        raise TypeError("EARLY_STOP_CONDITION must be a non-empty string.")
+    if early_stop_condition is not None and (
+        not isinstance(early_stop_condition, str) or not early_stop_condition
+    ):
+        raise TypeError("EARLY_STOP_CONDITION must be None or a non-empty string.")
     if warmup_maxsize_by < 0:
         raise ValueError("WARMUP_MAXSIZE_BY must be >= 0.")
     if procs <= 0:
@@ -461,9 +464,12 @@ def _print_pysr_settings(settings):
 
 
 def _fit_symbolic_regression(X, Y, loss_function=None, variable_names=None,
-                             extra_unary_operators=None):
+                             extra_unary_operators=None, binary_operators=None,
+                             weights=None):
     print("Fitting PySR model...")
     settings = _get_pysr_settings()
+    if binary_operators is not None:
+        settings["binary_operators"] = list(binary_operators)
     if extra_unary_operators:
         merged = list(settings["unary_operators"])
         for op in extra_unary_operators:
@@ -511,10 +517,12 @@ def _fit_symbolic_regression(X, Y, loss_function=None, variable_names=None,
         print("  [trajectory] logged L1 loss_function + deterministic serial")
 
     model = PySRRegressor(**kwargs)
+    fit_kwargs = {}
     if variable_names is not None:
-        model.fit(X, Y, variable_names=variable_names)
-    else:
-        model.fit(X, Y)
+        fit_kwargs["variable_names"] = variable_names
+    if weights is not None:
+        fit_kwargs["weights"] = weights
+    model.fit(X, Y, **fit_kwargs)
     print("PySR fitting complete!")
     return model
 
@@ -809,6 +817,64 @@ def _block_dataset(n_data, rdm2_no_data, same_pair, sgn, pattern,
     return np.vstack(Xs), np.concatenate(ys), names
 
 
+def _full_tensor_dataset(n_data, rdm2_no_data, occ_mean, zero_tol=1e-8, discover=False):
+    """Pool every (geometry, full index tuple p,q,r,s) row into ONE dataset.
+
+    Where _block_dataset fixes the index pattern per block, this loops over all
+    (p,q,r,s) and hands SR the index-coincidence flags, so a single delta-gated
+    expression can reproduce the whole 2-RDM: the blocks become one law. Features:
+      occupations     n_p, n_q, n_r, n_s
+      coincidences    eq_pq, eq_pr, eq_ps, eq_qr, eq_qs, eq_rs   (1.0 / 0.0)
+      per-index signs s_p, s_q, s_r, s_s = sign(occ_mean-1), so SR can build the
+                      transfer sign s_p*s_q.
+    EVERY index tuple is kept, including the structurally-zero ones: dropping them
+    made the gate flags eq_pr, eq_qs constant on the surviving support (where
+    p==r and q==s always hold), hiding the very gate the single expression needs.
+    To stop the structurally-zero majority (~94% of rows) from swamping the L1
+    loss, per-row weights balance the zero and nonzero groups equally.
+    With discover=True the per-index sign features are withheld so SR must rebuild
+    the sign from occupations (paired with a 'sign' operator at fit time).
+    Returns (X, y, feature_names, weights).
+    """
+    n_samples, norb = n_data.shape
+    s_idx = np.where(occ_mean >= 1.0, 1.0, -1.0)
+    names = ["n_p", "n_q", "n_r", "n_s",
+             "eq_pq", "eq_pr", "eq_ps", "eq_qr", "eq_qs", "eq_rs"]
+    if not discover:
+        names += ["s_p", "s_q", "s_r", "s_s"]
+    Xs, ys = [], []
+    for p in range(norb):
+        for q in range(norb):
+            for r in range(norb):
+                for s in range(norb):
+                    y = rdm2_no_data[:, p, q, r, s]
+                    cols = [n_data[:, p], n_data[:, q], n_data[:, r], n_data[:, s]]
+                    for val in (p == q, p == r, p == s, q == r, q == s, r == s):
+                        cols.append(np.full(n_samples, 1.0 if val else 0.0))
+                    if not discover:
+                        cols += [np.full(n_samples, s_idx[p]),
+                                 np.full(n_samples, s_idx[q]),
+                                 np.full(n_samples, s_idx[r]),
+                                 np.full(n_samples, s_idx[s])]
+                    Xs.append(np.column_stack(cols))
+                    ys.append(y)
+    X = np.vstack(Xs)
+    y = np.concatenate(ys)
+    nz = np.abs(y) > zero_tol
+    weights = np.empty_like(y)
+    weights[nz] = 0.5 / max(int(nz.sum()), 1)
+    weights[~nz] = 0.5 / max(int((~nz).sum()), 1)
+
+    #print("names:", names)
+    #print("X:", X.shape, " y:", y.shape)
+    #for i, nm in enumerate(names):
+    #    print(f"  {nm:5s} row0={X[0, i]:+.4f}  unique[:8]={np.unique(X[:, i])[:8]}")
+    #print(f"  y      min={y.min():+.4f} max={y.max():+.4f} nonzero={int(nz.sum())}")
+    #assert 0, "feature inspection"
+
+    return X, y, names, weights
+
+
 def run_block_regression(overprovide=False, discover=False):
     """Recover one pooled symbolic expression per PNOF5 2-RDM block.
 
@@ -884,3 +950,92 @@ def run_block_regression(overprovide=False, discover=False):
             f.write(f"D[{pattern}] = {results[pattern]}\n")
     print(f"\nWrote {log_path}")
     return results
+
+
+def _canonicalize_equation(eq_str, names):
+    """Reduce an SR equation with the exact identities its features obey, so the
+    printed law drops meaningless artifacts without changing any prediction:
+      eq_xy**k -> eq_xy   (coincidence flags are 0/1, hence idempotent)
+      s_x**even -> 1, s_x**odd -> s_x, 1/s_x -> s_x   (per-index signs are +-1)
+    These hold on every row, so the value is untouched; only the surface form
+    shrinks. Conditional identities (e.g. n_r == n_p behind the gate) are NOT
+    applied, since they only hold on the support, not globally.
+    """
+    syms = {nm: sp.Symbol(nm, real=True) for nm in names}
+    expr = sp.sympify(eq_str, locals=syms)
+    delta = {syms[nm] for nm in names if nm.startswith("eq_")}
+    sign = {syms[nm] for nm in names if nm.startswith("s_")}
+
+    def _is_reducible(e):
+        return e.is_Pow and (
+            (e.base in delta and e.exp.is_number and e.exp.is_positive)
+            or (e.base in sign and e.exp.is_integer)
+        )
+
+    def _reduce(e):
+        if e.base in delta:
+            return e.base
+        return e.base if int(e.exp) % 2 else sp.Integer(1)
+
+    expr = sp.expand_power_base(expr, force=True)
+    expr = expr.replace(_is_reducible, _reduce)
+    expr = sp.powsimp(expr, force=True)
+    return str(expr)
+
+
+def run_full_tensor_regression(discover=False):
+    """Fit ONE symbolic expression for the entire 2-RDM (all p,q,r,s).
+
+    Generalizes run_block_regression: instead of one pooled law per block, pool
+    every index tuple AND geometry and give SR the index-coincidence flags, so a
+    single delta-gated expression reproduces the whole Gamma_pqrs. Loewdin-Shull
+    guarantees this closed form exists and is exact for a 2-electron system (H2).
+    With discover=True the per-index sign features are withheld and a 'sign'
+    operator is supplied, so SR must reconstruct the Loewdin-Shull sign from the
+    occupations (sign(n_p-1)*sign(n_q-1)) rather than being handed it.
+    """
+    print("\n" + "=" * 60)
+    print("Full-tensor regression (ONE expression for all of Gamma_pqrs)")
+    if discover:
+        print("  discover mode: NO sign features; features = occupations + coincidence flags")
+        print("  operators: + - * / sqrt sign (SR must rebuild the sign from occupations)")
+    else:
+        print("  features: occupations + coincidence flags + per-index signs")
+        print("  operators: + - * / sqrt")
+    print("=" * 60)
+
+    n_data, rdm2_no_data, norb = load_regression_data()
+    occ_mean = n_data.mean(0)
+    print("Mean natural occupations (spin-summed, 0..2):")
+    print("  " + ", ".join(f"n{p}={occ_mean[p]:.4f}" for p in range(norb)))
+    if discover:
+        nstrong = int(np.count_nonzero(occ_mean >= 1.0))
+        if nstrong <= 1:
+            print("NOTE: single geminal (<=1 strongly occupied orbital), so this tests "
+                  "SIGN recovery only; success looks like "
+                  "sign(n_p-1)*sign(n_q-1)*sqrt(n_p*n_q) on the transfer support.")
+
+    X, y, names, weights = _full_tensor_dataset(n_data, rdm2_no_data, occ_mean,
+                                                discover=discover)
+    nnz = int((np.abs(y) > 1e-8).sum())
+    print(f"\nPooled {X.shape[0]} rows over all index tuples x geometries "
+          f"({nnz} nonzero; weights balance the structurally-zero majority)")
+    print(f"    features = {names}")
+
+    model = _fit_symbolic_regression(
+        X, y, variable_names=names,
+        binary_operators=["+", "-", "*", "/"],
+        extra_unary_operators=["sign"] if discover else None,
+        weights=weights,
+    )
+    eq = best_equation_strings(model)[0]
+    eq = _canonicalize_equation(eq, names)
+    print(f"\n[full tensor] best: {eq}")
+
+    outdir = f"{get_molecule_name(TEMPLATE)}_calculations"
+    os.makedirs(outdir, exist_ok=True)
+    log_path = os.path.join(outdir, "full_tensor_equation.log")
+    with open(log_path, "w") as f:
+        f.write(f"Gamma[p,q,r,s] = {eq}\n")
+    print(f"Wrote {log_path}")
+    return eq

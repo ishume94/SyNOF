@@ -1,5 +1,5 @@
 # All configuration parameters
-POINTS = 10
+POINTS = 20
 R_MIN = 0.5
 R_MAX = 5.0
 BASIS = "6-31g"
@@ -30,16 +30,16 @@ RDM2_SDP_TOL = 1e-4
 # Unary operators used in `unary_operators` for PySRRegressor
 CUSTOM_OPERATORS = ["sqrt"]
 # Wall-time budget passed to PySR as timeout_in_seconds
-TIMEOUT_HOURS = 22.0
+TIMEOUT_HOURS = 0.5
 # Number of Julia worker processes
-PROCS = 192
+PROCS = 2
 
 # Additional PySRRegressor options
 MODEL_SELECTION = "best"
 ELEMENTWISE_LOSS = "L1DistLoss()"
-PROGRESS = False
-UPDATE = False
-VERBOSITY = 0 #0: Minimal output. 1: Default PySR output. 
+PROGRESS = True
+UPDATE = True
+VERBOSITY = 1 #0: Minimal output. 1: Default PySR output.
 DENOISE = False #Use a Gaussian process to denoise the data before regression.
 # None disables feature selection; an int keeps that many input features.
 SELECT_K_FEATURES = None
@@ -51,14 +51,18 @@ PRUNE_ALL_R = False
 ALL_R_THRESHOLD = 1e-3
 PRECISION = 64
 BINARY_OPERATORS = ["+", "-", "*", "/"]
-MAXSIZE = 30
+MAXSIZE = 40
 MAXDEPTH = 20
-POPULATIONS = 200
+POPULATIONS = 40
 POPULATION_SIZE = 30
-NITERATIONS = 10
+NITERATIONS = 100
 EARLY_STOP_CONDITION = "f(loss, complexity) = (loss < 10e-6)"
 # Warmup until 2% finished
 WARMUP_MAXSIZE_BY = 0.2 * 0.001
+
+# Fixed integer seed -> reproducible run (forces serial + deterministic, ignoring PROCS).
+# None uses parallel workers and is not reproducible.
+RANDOM_STATE = 0
 
 SAVE_TRAJECTORY = False
 # 2-RDM elements (p,q,r,s) to log trajectories for.
@@ -69,4 +73,4 @@ TRAJECTORY_ELEMENTS = [(2, 1, 2, 1), (1, 3, 1, 3), (3, 1, 3, 1), (1, 2, 1, 2)]
 # ansatz (target-independent); same_pair/sgn are built from it, never from the
 # 2-RDM. None is allowed only for single-geminal systems (e.g. H2), where every
 # orbital shares one subspace; multi-geminal molecules must set it explicitly.
-PNOF_PAIRS = None
+PNOF_PAIRS = [[0, 3], [1, 2]]
