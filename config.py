@@ -1,5 +1,5 @@
 # All configuration parameters
-POINTS = 20
+POINTS = 100
 R_MIN = 0.5
 R_MAX = 5.0
 BASIS = "6-31g"

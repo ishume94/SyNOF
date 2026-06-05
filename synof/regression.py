@@ -516,6 +516,9 @@ def _fit_symbolic_regression(X, Y, loss_function=None, variable_names=None,
         kwargs["run_id"] = "trajectory"
         print("  [trajectory] logged L1 loss_function + deterministic serial")
 
+    if "sqrt" in settings["unary_operators"]:
+        kwargs["nested_constraints"] = {"sqrt": {"sqrt": 0}}
+
     model = PySRRegressor(**kwargs)
     fit_kwargs = {}
     if variable_names is not None:
