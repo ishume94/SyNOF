@@ -3,7 +3,7 @@ import os
 
 from synof.config import BASIS
 from synof.template import TEMPLATE 
-from synof.utils import get_molecule_name 
+from synof.utils import get_calculation_name
 from natsort import natsorted
 from synof.calculations import _parse_R_from_folder,_build_integrals_no
 
@@ -27,7 +27,7 @@ def compute_energy_from_fci_2rdm(basis=BASIS):
       E_fci_ref   : (n,) FCI energies from PySCF (as saved)
       E_from_2rdm : (n,) energies reconstructed from FCI RDMs
     """
-    mol_name = get_molecule_name(TEMPLATE)
+    mol_name = get_calculation_name(TEMPLATE)
     base = f"{mol_name}_calculations"
 
     rdm2_files = []
@@ -100,7 +100,7 @@ def compute_energy_from_thresholded_fci_2rdm(threshold, basis=BASIS, all_r=False
     if threshold < 0:
         raise ValueError("threshold must be >= 0.")
 
-    mol_name = get_molecule_name(TEMPLATE)
+    mol_name = get_calculation_name(TEMPLATE)
     base = f"{mol_name}_calculations"
 
     rdm2_files = []
@@ -184,7 +184,7 @@ def compute_energy_from_predicted_2rdm(Yhat_tensor, basis=BASIS):
       R           : (n,)
       E_pred      : (n,)
     """
-    mol_name = get_molecule_name(TEMPLATE)
+    mol_name = get_calculation_name(TEMPLATE)
     base = f"{mol_name}_calculations"
 
     occ_files = []
@@ -237,7 +237,7 @@ def compute_frobenius_diff(Yhat_tensor):
       R        : (n,)
       diff_F   : (n,)
     """
-    mol_name = get_molecule_name(TEMPLATE)
+    mol_name = get_calculation_name(TEMPLATE)
     base = f"{mol_name}_calculations"
 
     rdm2_files = []

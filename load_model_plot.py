@@ -1,7 +1,7 @@
 import os 
 import numpy as np 
 
-from synof.utils import get_molecule_name
+from synof.utils import get_calculation_name
 from synof.template import TEMPLATE
 from natsort import natsorted
 from pysr import PySRRegressor
@@ -21,7 +21,7 @@ print("\n" + "=" * 60)
 print("Starting symbolic regression...")
 print("=" * 60)
 
-mol_name = get_molecule_name(TEMPLATE)
+mol_name = get_calculation_name(TEMPLATE)
 calc_base_dir =f"{mol_name}_calculations"
 file_n_list = []
 file_rdm2_no_list = []

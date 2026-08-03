@@ -4,7 +4,10 @@ def generate_atom_geometry(R, molecule=None):
     R is used as the bond length/scale parameter.
     """
     from math import cos, sin, radians, sqrt
-    from synof.config import MOLECULE, H4_RECT_ASPECT, H2O_ANGLE_DEG, NH3_ANGLE_DEG
+    from synof.config import (MOLECULE, H4_RECT_ASPECT,
+                              H4_SQUARE_TO_2H2_BOND,
+                              H4_2H2_SEPARATION, H2O_ANGLE_DEG,
+                              NH3_ANGLE_DEG)
 
     mol = (molecule or MOLECULE).strip()
 
@@ -50,15 +53,27 @@ Be  0.000000  0.000000  {R}"""
     if mol in {"H8_linear", "H8_linear_arrangement", "H8l"}:
         return _linear_h_chain(8, R)
 
-    if mol in {"H4_rect", "H4_rectangular", "H4_rectangle", "H4r"}:
-        short = R
-        long = H4_RECT_ASPECT * R
-        x = 0.5 * short
-        z = 0.5 * long
+    def _two_h2_rectangle(bond, separation):
+        """Two horizontal H2 fragments separated along z.
+
+        bond == separation gives square H4; fixed bond and increasing
+        separation gives the size-consistency limit H2 + H2.
+        """
+        x = 0.5 * bond
+        z = 0.5 * separation
         return f"""H  {-x}  0.000000  {-z}
 H  {x}  0.000000  {-z}
 H  {-x}  0.000000  {z}
 H  {x}  0.000000  {z}"""
+
+    if mol in {"H4_rect", "H4_rectangular", "H4_rectangle", "H4r"}:
+        return _two_h2_rectangle(R, H4_RECT_ASPECT * R)
+
+    if mol == "H4_square_to_2H2":
+        return _two_h2_rectangle(H4_SQUARE_TO_2H2_BOND, R)
+
+    if mol in {"H4_2H2", "H4_two_h2", "H4_two_H2"}:
+        return _two_h2_rectangle(R, H4_2H2_SEPARATION)
 
     if mol in {"H8_cube", "H8c"}:
         # R sets the full edge length of the cube.
@@ -107,7 +122,8 @@ H  {-0.5*r_xy}  {-0.866025403784}  {z}"""
     raise ValueError(
         f"Unsupported molecule '{mol}'. "
         "Choose from: H2, LiH, He2, Be2, H4_linear, H6_linear, H8_linear, "
-        "H4_rect, H8_cube, H20_cube, H2O, NH3."
+        "H4_rectangular, H4_square_to_2H2, H4_2H2, H8_cube, H20_cube, "
+        "H2O, NH3."
     )
 
 
@@ -126,6 +142,8 @@ multiplicity = 1
 basis = "{BASIS}"
 title = "{NAME}".split('_')[0]
 molecule_name = "{NAME}"
+_name_parts = molecule_name.split('_')
+dataset_name = '_'.join(_name_parts[:-2]) or title
 
 R = {R}  # Distance parameter
 RDM2_SYM_TOL = {RDM2_SYM_TOL}
@@ -157,7 +175,7 @@ def _report_rdm2_symmetry(label, rdm2, tol):
     )
 
 # --- Folders for saving data ---
-main_folder = title + "_calculations"
+main_folder = dataset_name + "_calculations"
 molecule_folder = os.path.join(main_folder, molecule_name)
 os.makedirs(molecule_folder, exist_ok=True)
 

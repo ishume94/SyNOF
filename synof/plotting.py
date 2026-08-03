@@ -11,7 +11,7 @@ from synof.analysis import (
     compute_frobenius_diff,
 )
 from synof.template import TEMPLATE
-from synof.utils import get_molecule_name
+from synof.utils import get_calculation_name
 
 
 def _threshold_tag(threshold):
@@ -168,7 +168,7 @@ def plot_predicted_energy_sdp(Yhat_tensor, basis=BASIS, tol=RDM2_SDP_TOL):
     print("Generating SDP check plot for predicted 2-RDM...")
     print("=" * 60)
 
-    mol_name = get_molecule_name(TEMPLATE)
+    mol_name = get_calculation_name(TEMPLATE)
     plots_dir = os.path.join(f"{mol_name}_calculations", "plots")
     os.makedirs(plots_dir, exist_ok=True)
 
@@ -278,7 +278,7 @@ def plot_thresholded_fci_energy_and_error(
     abs_error_plot = np.maximum(abs_error, np.finfo(float).tiny)
 
     if plots_dir is None:
-        mol_name = get_molecule_name(TEMPLATE)
+        mol_name = get_calculation_name(TEMPLATE)
         plots_dir = os.path.join(f"{mol_name}_calculations", "plots")
     os.makedirs(plots_dir, exist_ok=True)
 
@@ -332,7 +332,7 @@ def plot_thresholded_fci_pruning_fraction(
     zeroed_fraction = np.asarray(zeroed_fraction, dtype=float)
 
     if plots_dir is None:
-        mol_name = get_molecule_name(TEMPLATE)
+        mol_name = get_calculation_name(TEMPLATE)
         plots_dir = os.path.join(f"{mol_name}_calculations", "plots")
     os.makedirs(plots_dir, exist_ok=True)
 
@@ -359,7 +359,7 @@ def plot_individual_rdm_elements(Yhat_tensor, eq_tensor=None, basis=BASIS):
     
     from natsort import natsorted
     
-    mol_name = get_molecule_name(TEMPLATE)
+    mol_name = get_calculation_name(TEMPLATE)
     base = f"{mol_name}_calculations"
     
     # Load FCI 2-RDM data
@@ -469,7 +469,7 @@ def plot_diagonal_rdm_elements_only(Yhat_tensor, eq_tensor=None, basis=BASIS):
     
     from natsort import natsorted
     
-    mol_name = get_molecule_name(TEMPLATE)
+    mol_name = get_calculation_name(TEMPLATE)
     base = f"{mol_name}_calculations"
     
     # Load FCI 2-RDM data
@@ -572,7 +572,7 @@ def plot_selected_rdm_elements(Yhat_tensor, element_indices=None, basis=BASIS):
     
     from natsort import natsorted
     
-    mol_name = get_molecule_name(TEMPLATE)
+    mol_name = get_calculation_name(TEMPLATE)
     base = f"{mol_name}_calculations"
     
     # Load FCI 2-RDM data
@@ -652,7 +652,7 @@ def plot_energies_and_frobenius(Yhat_tensor, eq_tensor=None, basis=BASIS, plot_a
     print("=" * 60)
     
     # Get molecule name and create plots subdirectory
-    mol_name = get_molecule_name(TEMPLATE)
+    mol_name = get_calculation_name(TEMPLATE)
     plots_dir = os.path.join(f"{mol_name}_calculations", "plots")
     os.makedirs(plots_dir, exist_ok=True)
     

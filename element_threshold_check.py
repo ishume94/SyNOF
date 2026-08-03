@@ -7,7 +7,7 @@ from synof.analysis import compute_energy_from_thresholded_fci_2rdm
 from synof.config import BASIS
 from synof.plotting import plot_thresholded_fci_energy_and_error, plot_thresholded_fci_pruning_fraction
 from synof.template import TEMPLATE
-from synof.utils import get_molecule_name
+from synof.utils import get_calculation_name
 
 
 def _threshold_tag(threshold):
@@ -71,7 +71,7 @@ if __name__ == "__main__":
         R_values, zeroed_fraction, threshold, output_tag=mode_tag
     )
 
-    mol_name = get_molecule_name(TEMPLATE)
+    mol_name = get_calculation_name(TEMPLATE)
     plots_dir = os.path.join(f"{mol_name}_calculations", "plots")
     os.makedirs(plots_dir, exist_ok=True)
 

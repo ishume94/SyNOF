@@ -26,9 +26,9 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 
 from synof.template import TEMPLATE
-from synof.utils import get_molecule_name
+from synof.utils import get_calculation_name
 
-BASE = f"{get_molecule_name(TEMPLATE)}_calculations"
+BASE = f"{get_calculation_name(TEMPLATE)}_calculations"
 OUTDIR = os.path.join(BASE, "plots", "search_trajectory")
 MANIFEST = os.path.join(OUTDIR, "trajectory_manifest.json")
 

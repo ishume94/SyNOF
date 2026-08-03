@@ -3,7 +3,7 @@ import subprocess
 import numpy as np 
 from pyscf import gto
 
-from .utils import get_molecule_name
+from .utils import get_calculation_name
 from .template import TEMPLATE, generate_atom_geometry
 from .config import POINTS, R_MIN, R_MAX, BASIS, MOLECULE, RDM2_SYM_TOL
 from .config import USE_MOM
@@ -25,7 +25,7 @@ def _geometry_data_present(molecule_folder):
 
 
 def run_files_organized():
-    mol_name = get_molecule_name(TEMPLATE)
+    mol_name = get_calculation_name(TEMPLATE)
     main_results_folder = f"{mol_name}_calculations"
     os.makedirs(main_results_folder, exist_ok=True)
 

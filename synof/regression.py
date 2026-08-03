@@ -6,17 +6,12 @@ import numpy as np
 import sympy as sp
 from fractions import Fraction
 
-from synof.utils import get_molecule_name, get_molecule_name_from_geometry
+from synof.utils import get_calculation_name
 from synof.template import TEMPLATE, generate_atom_geometry
 from natsort import natsorted
-from pysr import PySRRegressor
 from synof import config as cfg
 
 RDM2_SYM_TOL = cfg.RDM2_SYM_TOL
-
-def unflatten_to_2rdm(vec, norb):
-    return vec.reshape(norb, norb, norb, norb)
-
 
 def _equivalent_indices(p, q, r, s):
     # Symmetries for spin-summed spatial 2-RDM in chemist's notation:
@@ -243,7 +238,7 @@ def _recover_best_equation(model):
 
 
 def _R_of_path(path):
-    """R (Angstrom) parsed from a <mol>_<R>/ folder name, e.g. HLi_2_5000 -> 2.5."""
+    """R (Angstrom) parsed from a <mol>_<R>/ folder name, e.g. LiH_2_5000 -> 2.5."""
     mt = re.search(r"_(\d+)_(\d+)$", os.path.basename(os.path.dirname(path)))
     return float(f"{mt.group(1)}.{mt.group(2)}") if mt else None
 
@@ -257,10 +252,9 @@ def load_regression_data(molecule=None, rmin=None, rmax=None):
     rmin, rmax: keep only geometries with rmin <= R <= rmax (None = no bound).
     """
     if molecule is None:
-        mol_name = get_molecule_name(TEMPLATE)
+        mol_name = get_calculation_name(TEMPLATE)
     else:
-        mol_name = get_molecule_name_from_geometry(
-            generate_atom_geometry(1.0, molecule))
+        mol_name = get_calculation_name(TEMPLATE, molecule=molecule)
     calc_base_dir = f"{mol_name}_calculations"
 
     file_n_list = []
@@ -512,6 +506,10 @@ def _print_pysr_settings(settings):
 def _fit_symbolic_regression(X, Y, loss_function=None, variable_names=None,
                              extra_unary_operators=None, binary_operators=None,
                              weights=None, sink=None, print_settings=True):
+    # Import lazily so diagnostics and expression post-processing do not start
+    # Julia when no symbolic-regression fit is requested.
+    from pysr import PySRRegressor
+
     print("Fitting PySR model...")
     settings = _get_pysr_settings()
     if binary_operators is not None:
@@ -581,7 +579,7 @@ def _fit_symbolic_regression(X, Y, loss_function=None, variable_names=None,
 
 def _trajectory_outdir():
     """Folder holding the trajectory artifacts that make_trajectory_plot.py reads."""
-    mol_name = get_molecule_name(TEMPLATE)
+    mol_name = get_calculation_name(TEMPLATE)
     return os.path.join(f"{mol_name}_calculations", "plots", "search_trajectory")
 
 
@@ -652,7 +650,7 @@ def _setup_trajectory_logging(y_processed, active_mask, norb):
         if idx_u is None:
             raise ValueError(
                 f"TRAJECTORY_ELEMENTS contains Γ[{p},{q},{r},{s}], which is not a valid "
-                f"2-RDM element for {get_molecule_name(TEMPLATE)} (norb={norb}); valid "
+                f"2-RDM element for {get_calculation_name(TEMPLATE)} (norb={norb}); valid "
                 f"orbital indices are 0..{norb - 1}."
             )
         if not active_mask[idx_u]:
@@ -683,7 +681,7 @@ def _finalize_trajectory_logging(targets, eq_tensor):
     """Convert each element's log -> traj_<tag>.npy and write trajectory_manifest.json."""
     outdir = _trajectory_outdir()
     manifest = {
-        "molecule": get_molecule_name(TEMPLATE),
+        "molecule": get_calculation_name(TEMPLATE),
         "niter": int(getattr(cfg, "NITERATIONS", 0)),
         "elements": [],
     }
@@ -995,17 +993,13 @@ def run_regression():
     return models, Yhat_tensor, eq_tensor
 
 
-def _orbital_pairing(occ_mean, pairs="config"):
-    """Target-independent pairing and sign descriptors (never use the 2-RDM).
+def _orbital_pairing(occ_mean, pairs=None):
+    """Build same-subspace and strong/weak sign descriptors.
 
     sign: s_p = +1 if occ_mean[p] >= 1 else -1 (strong/weak from occupations
-    only); sgn[p,q] = s_p*s_q reproduces the geminal-coefficient sign.
-    same_pair: the ansatz subspaces when given -- pairs="config" reads
-    cfg.PNOF_PAIRS, an explicit list/None overrides it (per-molecule pairing for
-    pooled fits). Otherwise, for a single geminal (one strongly occupied orbital)
-    every orbital shares that one subspace; with >1 geminal the pairing is not a
-    function of occupations, so the pairs are required rather than guessed or
-    read off the target.
+    only); sgn[p,q] = s_p*s_q is passed as a descriptor to every block.
+    same_pair: the mutual-information subspaces supplied in `pairs`. If no pairs
+    are supplied, the single-head case falls back to one shared subspace.
     Returns (same_pair, sgn) as (norb, norb) float matrices.
     """
     norb = occ_mean.shape[0]
@@ -1015,9 +1009,8 @@ def _orbital_pairing(occ_mean, pairs="config"):
 
     same_pair = np.zeros((norb, norb))
     np.fill_diagonal(same_pair, 1.0)
-    pairs_cfg = getattr(cfg, "PNOF_PAIRS", None) if pairs == "config" else pairs
-    if pairs_cfg is not None:
-        for group in pairs_cfg:
+    if pairs is not None:
+        for group in pairs:
             for a in group:
                 for b in group:
                     same_pair[a, b] = 1.0
@@ -1027,22 +1020,18 @@ def _orbital_pairing(occ_mean, pairs="config"):
             same_pair[:] = 1.0
         else:
             raise ValueError(
-                f"{nstrong} strongly occupied orbitals (>1 geminal); the pairing "
-                "is not a function of occupations and is not read from the 2-RDM. "
-                "Set the ansatz subspaces, e.g. [[0,1],[2,3]] (cfg.PNOF_PAIRS, or "
-                "the molecule's cfg.POOL_MOLECULES entry when pooling)."
+                f"{nstrong} strongly occupied orbitals require explicit "
+                "mutual-information subspaces."
             )
     return same_pair, sgn
 
 
 def _active_orbitals(same_pair):
-    """Orbitals that belong to a geminal (have an off-diagonal same-pair partner).
+    """Orbitals with an off-diagonal partner in the same subspace.
 
-    Unpaired orbitals -- e.g. the empty virtual NOs of a larger basis, frozen at
-    ~0 occupation and absent from cfg.PNOF_PAIRS -- carry no pairing structure and
-    only contribute ~0 rows that would swamp the pooled fit, so they are excluded.
-    Returns a sorted list of active indices, or None (= keep all) when same_pair
-    is None.
+    Unpaired orbitals, such as empty virtual NOs, only contribute near-zero rows
+    that would swamp the fit, so they are excluded. Returns sorted active indices,
+    or None when `same_pair` is None.
     """
     if same_pair is None:
         return None
@@ -1051,89 +1040,71 @@ def _active_orbitals(same_pair):
     return [p for p in range(norb) if np.any((same_pair[p] > 0.5) & off[p])]
 
 
-def _pairhop_pairing(n_data, rdm2_no_data, floor=1e-3):
-    """Derive the geminal subspaces (PNOF_PAIRS) from the FCI pair-hop coupling
-    c_ij = <|Gamma[i,j,i,j]| / sqrt(ni nj)>_R, which is ~1 within a geminal and ~0
-    across. Strongly occupied orbitals are geminal heads; each weak orbital joins
-    the head it couples to most strongly. Returns the subspace list, or None when
-    no multi-orbital geminal is found (single-geminal fallback).
-    """
-    n = n_data / 2.0
-    occ_mean = n_data.mean(0)
-    G = 0.5 * rdm2_no_data
-    norb = n.shape[1]
-    C = np.zeros((norb, norb))
-    for i in range(norb):
-        for j in range(norb):
-            if i == j:
-                continue
-            d = np.sqrt(n[:, i] * n[:, j])
-            m = d > floor
-            if m.any():
-                C[i, j] = np.mean(np.abs(G[m, i, j, i, j]) / d[m])
-    heads = [p for p in range(norb) if occ_mean[p] > 1.0]
-    groups = {h: [h] for h in heads}
-    for q in range(norb):
-        if q in heads or occ_mean[q] < floor:
-            continue
-        h = max(heads, key=lambda hh: C[hh, q])
-        if C[h, q] > 0.5:
-            groups[h].append(q)
-    pairs = [sorted(g) for g in groups.values() if len(g) > 1]
-    return pairs or None
+def _mutual_information_pairing(n_data, threshold=1e-2):
+    """Derive orbital subspaces from orbital mutual information.
 
-
-def _geminal_pairing(n_data, rdm2_no_data, floor=1e-3):
-    """Derive geminal subspaces (PNOF_PAIRS) from the natural geminals, with NO
-    sqrt(n) assumption. Build the singlet pair matrix M[i,j] = <Gamma[i,j,i,j]>_R
-    (pair occupation on the diagonal, pair-hop off-diagonal); for disjoint
-    geminals M = sum_g c_g c_g^T, so its leading N/2 eigenvectors ARE the geminals.
-    Each occupied orbital joins the geminal where it carries the most weight. This
-    is well-defined even when the geminals are degenerate (symmetric systems),
-    unlike the pair-hop threshold. Returns the subspace list, or None.
-    """
-    occ_mean = (n_data / 2.0).mean(0)
-    norb = n_data.shape[1]
-    M = np.einsum("gijij->ij", 0.5 * rdm2_no_data) / n_data.shape[0]
-    M = 0.5 * (M + M.T)
-    npair = int(round(occ_mean.sum()))
-    w, V = np.linalg.eigh(M)
-    gems = np.argsort(-w)[:npair]
-    groups = {}
-    for i in range(norb):
-        if occ_mean[i] < floor:
-            continue
-        g = int(np.argmax([V[i, k] ** 2 for k in gems]))
-        groups.setdefault(g, []).append(i)
-    pairs = [sorted(v) for v in groups.values() if len(v) > 1]
-    return pairs or None
-
-
-def _entanglement_pairing(molecule=None, threshold=1e-2):
-    """Derive geminal subspaces from orbital mutual information
     I_ij = s(1)_i + s(1)_j - s(2)_ij (saved per geometry as _mutual_info.npy by the
-    template). Strongly occupied orbitals are geminal heads; each weaker orbital
-    joins the head it is most entangled with (mean_R I_ij) above `threshold`.
-    Unlike the pair-hop coupling, I_ij captures every correlation channel and ranks
-    them. Returns the subspace list, or None.
+    template). Strongly occupied orbitals are subspace heads; each weaker orbital
+    joins the head with the largest mean_R I_ij above `threshold`. I_ij is a total
+    orbital-correlation score, not a pure entanglement measure. MI and occupation
+    files must cover the same geometry folders. Returns the subspace list, or None.
     """
-    if molecule is None:
-        mol_name = get_molecule_name(TEMPLATE)
-    else:
-        mol_name = get_molecule_name_from_geometry(generate_atom_geometry(1.0, molecule))
+    mol_name = get_calculation_name(TEMPLATE)
     files = []
+    occ_files = []
     for root, _, fs in os.walk(f"{mol_name}_calculations"):
         for fn in fs:
             if fn.endswith("_mutual_info.npy"):
                 files.append(os.path.join(root, fn))
+            elif fn.endswith("_occ_spin_summed.npy"):
+                occ_files.append(os.path.join(root, fn))
     if not files:
         raise FileNotFoundError(
             f"No *_mutual_info.npy under {mol_name}_calculations; regenerate the "
             "data with the current template to get orbital mutual information.")
-    I = np.mean([np.load(f) for f in natsorted(files)], axis=0)
-    n_data, _, norb = load_regression_data(molecule=molecule)
-    occ_mean = n_data.mean(0)
+    mi_by_geometry = {os.path.dirname(path): path for path in files}
+    occ_by_geometry = {os.path.dirname(path): path for path in occ_files}
+    if set(mi_by_geometry) != set(occ_by_geometry):
+        missing_mi = len(set(occ_by_geometry) - set(mi_by_geometry))
+        extra_mi = len(set(mi_by_geometry) - set(occ_by_geometry))
+        raise ValueError(
+            "Mutual-information and occupation scans do not match: "
+            f"{missing_mi} geometry folder(s) lack MI and {extra_mi} MI folder(s) "
+            "lack occupations."
+        )
+    geometry_dirs = natsorted(mi_by_geometry)
+    loaded_occ = np.array([np.load(occ_by_geometry[d]) for d in geometry_dirs])
+    if loaded_occ.shape != n_data.shape or not np.allclose(loaded_occ, n_data):
+        raise ValueError(
+            "Mutual-information geometry ordering does not match regression data."
+        )
+    pairing_dirs = geometry_dirs
+    if get_calculation_name(TEMPLATE) == "H4_square_to_2H2":
+        fraction = float(cfg.H4_SQUARE_TO_2H2_PAIRING_TAIL_FRACTION)
+        if not 0.0 < fraction <= 1.0:
+            raise ValueError(
+                "H4_SQUARE_TO_2H2_PAIRING_TAIL_FRACTION must be in (0,1]."
+            )
+        first = max(0, len(geometry_dirs) - int(np.ceil(fraction * len(geometry_dirs))))
+        pairing_dirs = geometry_dirs[first:]
+        print(
+            "square-to-2H2 pairing: averaging mutual information over "
+            f"the last {len(pairing_dirs)}/{len(geometry_dirs)} geometries"
+        )
+    I = np.mean([np.load(mi_by_geometry[d]) for d in pairing_dirs], axis=0)
+    norb = n_data.shape[1]
+    if I.shape != (norb, norb):
+        raise ValueError(
+            f"Mean mutual-information matrix has shape {I.shape}; expected "
+            f"({norb}, {norb})."
+        )
+    pairing_indices = [geometry_dirs.index(d) for d in pairing_dirs]
+    occ_mean = loaded_occ[pairing_indices].mean(0)
     heads = [p for p in range(norb) if occ_mean[p] > 1.0]
+    if not heads:
+        raise ValueError(
+            "Mutual-information pairing found no orbital with mean occupation > 1."
+        )
     groups = {h: [h] for h in heads}
     for q in range(norb):
         if q in heads or occ_mean[q] < 1e-3:
@@ -1145,88 +1116,71 @@ def _entanglement_pairing(molecule=None, threshold=1e-2):
     return pairs or None
 
 
-def _pair_integrals(molecule=None):
-    """Per-geometry NO-basis pair integrals mirroring the J/K/L blocks:
-    vJ[g,p,q]=(pp|qq), vK[g,p,q]=(pq|qp), vL[g,p,q]=(pq|pq). Natsorted to match
-    load_regression_data. Returns (vJ, vK, vL), each (n_geo, norb, norb).
-    """
-    from synof.calculations import _build_integrals_no
-    if molecule is None:
-        mol_name = get_molecule_name(TEMPLATE)
+def _block_equivalent_indices(pattern, p, q):
+    """Return the unique tensor slots represented by one canonical p < q pair."""
+    if not p < q:
+        raise ValueError(f"block pairs must satisfy p < q; received ({p}, {q})")
+    if pattern == "ppqq":
+        representative = (p, p, q, q)
+    elif pattern == "pqqp":
+        representative = (p, q, q, p)
+    elif pattern == "pqpq":
+        representative = (p, q, p, q)
     else:
-        mol_name = get_molecule_name_from_geometry(generate_atom_geometry(1.0, molecule))
-    basis = getattr(cfg, "BASIS", "6-31g")
-    cno_files = []
-    for root, _, files in os.walk(f"{mol_name}_calculations"):
-        for fn in files:
-            if fn.endswith("_C_no.npy"):
-                cno_files.append(os.path.join(root, fn))
-    cno_files = natsorted(cno_files)
-    vJ, vK, vL = [], [], []
-    for f in cno_files:
-        eri = _build_integrals_no(_R_of_path(f), np.load(f), mol_name, basis)[2]
-        vJ.append(np.einsum("ppqq->pq", eri))
-        vK.append(np.einsum("pqqp->pq", eri))
-        vL.append(np.einsum("pqpq->pq", eri))
-    return np.array(vJ), np.array(vK), np.array(vL)
+        raise ValueError(f"unknown block pattern '{pattern}'")
+    return tuple(dict.fromkeys(_equivalent_indices(*representative)))
 
 
-def _block_dataset(n_data, rdm2_no_data, same_pair, sgn, pattern, subset="all",
-                   integrals=None, use_abs=False):
-    """Pool every (geometry, ordered pair p!=q) row for one 2-RDM block, fitting
-    the cumulant Delta = Gamma - Gamma_HF (per-spin n in [0,1], halved 2-RDM).
-    pattern: "pqpq" transfer/L, "ppqq" direct/J, "pqqp" exchange/K. subset:
-    "intra" same-geminal (PNOF5), "inter" cross (beyond-PNOF5, uses h=1-n),
-    "all" both. Features n_p,n_q,h_p,h_q (+ same_pair for "all", + sgn for pqpq,
-    + NO-basis pair integrals vJ,vK,vL when integrals is given).
-    use_abs=True fits |Delta| (form only) and drops the sgn feature; the sign
-    (-J, +K, sgn*L) is reapplied analytically at reconstruction.
-    Only geminal-member orbitals are pooled. Returns (X, y, names) or (None,)*3.
+def _block_dataset(n_data, rdm2_no_data, same_pair, sgn, pattern, subset):
+    """Build one signed cumulant dataset for an off-diagonal J/K/L block.
+
+    Pools every geometry and canonical orbital pair p < q. The target uses
+    per-spin occupations n in [0,1] and the pair-normalized 2-RDM D=Gamma/2:
+
+        Delta = D - D^(0) = (Gamma - Gamma^(0)) / 2.
+
     """
+    if subset not in {"intra", "inter"}:
+        raise ValueError(f"unknown block subset '{subset}'")
+    if same_pair is None:
+        raise ValueError("intra/inter block fitting requires orbital subspaces")
+    if sgn is None:
+        raise ValueError("every J/K/L block fit requires the sgn descriptor")
     n = n_data / 2.0
     sep = 0.5 * hf_rdm2(n_data)
     D = 0.5 * rdm2_no_data
     n_samples, norb = n.shape
-    if same_pair is None:
-        active = [p for p in range(norb) if n[:, p].mean() > 1e-2]
-    else:
-        active = _active_orbitals(same_pair)
+    active = _active_orbitals(same_pair)
     Xs, ys = [], []
     for p in range(norb):
         if active is not None and p not in active:
             continue
-        for q in range(norb):
-            if q == p or (active is not None and q not in active):
+        for q in range(p + 1, norb):
+            if active is not None and q not in active:
                 continue
             if subset == "intra" and same_pair[p, q] <= 0.5:
                 continue
             if subset == "inter" and same_pair[p, q] > 0.5:
                 continue
-            if pattern == "pqpq":
-                y = D[:, p, q, p, q] - sep[:, p, q, p, q]
-            elif pattern == "ppqq":
-                y = D[:, p, p, q, q] - sep[:, p, p, q, q]
-            elif pattern == "pqqp":
-                y = D[:, p, q, q, p] - sep[:, p, q, q, p]
-            else:
-                raise ValueError(f"unknown block pattern '{pattern}'")
-            if use_abs:
-                y = np.abs(y)
-            #cols = [n[:, p], n[:, q]]
-            #names = ["n_p", "n_q"] 
+            slots = _block_equivalent_indices(pattern, p, q)
+            target_slots = np.stack(
+                [D[(slice(None),) + idx] - sep[(slice(None),) + idx]
+                 for idx in slots],
+                axis=1,
+            )
+            max_symmetry_error = float(
+                np.max(np.abs(target_slots - target_slots[:, :1]))
+            )
+            if max_symmetry_error > RDM2_SYM_TOL:
+                raise ValueError(
+                    f"Delta[{pattern}] symmetry mismatch for ({p}, {q}): "
+                    f"{max_symmetry_error:.3e} > {RDM2_SYM_TOL:.3e}"
+                )
+            y = target_slots.mean(axis=1)
             cols = [n[:, p], n[:, q], 1.0 - n[:, p], 1.0 - n[:, q]]
             names = ["n_p", "n_q", "h_p", "h_q"]
-            if subset == "all" and same_pair is not None:
-                cols.append(np.full(n_samples, same_pair[p, q]))
-                names.append("same_pair")
-            if pattern == "pqpq" and sgn is not None and not use_abs:
-                cols.append(np.full(n_samples, sgn[p, q]))
-                names.append("sgn")
-
-            if integrals is not None:
-                vJ, vK, vL = integrals
-                cols += [vJ[:, p, q], vK[:, p, q], vL[:, p, q]]
-                names += ["vJ", "vK", "vL"]
+            cols.append(np.full(n_samples, sgn[p, q]))
+            names.append("sgn")
             Xs.append(np.column_stack(cols))
             ys.append(y)
     if not Xs:
@@ -1234,105 +1188,84 @@ def _block_dataset(n_data, rdm2_no_data, same_pair, sgn, pattern, subset="all",
     return np.vstack(Xs), np.concatenate(ys), names
 
 
-def _pooled_block_dataset(contexts, pattern, subset="all", use_abs=False):
-    """Concatenate one block/subset dataset across molecules; contexts is a list
-    of (mol, n_data, rdm2_no_data, same_pair, sgn, integrals). Rows stack into one
-    fit, so the law is a functional. Returns (X, y, names, counts) or (None,)*3, [].
+def _write_block_expression_artifact(path, results, jobs, pairs, active,
+                                     inactive, job_details):
+    """Persist recovered block laws and their conventions as structured JSON."""
+    job_lookup = {
+        key: {"pattern": pattern, "regime": subset, "label": note}
+        for key, pattern, subset, note in jobs
+    }
+    expressions = {}
+    for key, (raw, clean) in results.items():
+        expressions[key] = {
+            **job_lookup[key],
+            "features": job_details.get(key, {}).get("features", []),
+            "training_rows": job_details.get(key, {}).get("training_rows"),
+            "raw": str(raw),
+            "clean": str(clean),
+        }
+    payload = {
+        "schema_version": 1,
+        "dataset": get_calculation_name(TEMPLATE),
+        "geometry_mode": cfg.MOLECULE,
+        "basis": cfg.BASIS,
+        "target": "Delta = D - D0 = (Gamma - Gamma0) / 2",
+        "occupation_convention": "n_p = occupation_spin_summed / 2 in [0,1]",
+        "pair_order": "p < q; predictions copied to tensor-equivalent slots",
+        "pairing": "orbital mutual information",
+        "square_to_2h2_pairing_tail_fraction": (
+            float(cfg.H4_SQUARE_TO_2H2_PAIRING_TAIL_FRACTION)
+            if get_calculation_name(TEMPLATE) == "H4_square_to_2H2"
+            else None
+        ),
+        "orbital_subspaces": [list(map(int, group)) for group in (pairs or [])],
+        "active_orbitals": list(map(int, active or [])),
+        "inactive_orbitals": list(map(int, inactive)),
+        "symbolic_regression": {
+            "niterations": int(cfg.NITERATIONS),
+            "timeout_hours_per_block": float(cfg.TIMEOUT_HOURS),
+            "model_selection": cfg.MODEL_SELECTION,
+            "random_state": cfg.RANDOM_STATE,
+        },
+        "expressions": expressions,
+    }
+    with open(path, "w") as f:
+        json.dump(payload, f, indent=2, sort_keys=True)
+
+
+def run_block_regression():
+    """Fit signed occupation-based laws for the off-diagonal J/K/L cumulants.
+
+    Mutual information supplies fixed orbital subspaces. Separate laws are fitted
+    for intra- and inter-subspace pairs. Only p < q is fitted, and sgn is passed
+    to every J/K/L fit.
     """
-    Xs, ys, counts, names = [], [], [], None
-    for mol, n_data, rdm2_no_data, same_pair, sgn, integrals in contexts:
-        X, y, nm = _block_dataset(n_data, rdm2_no_data, same_pair, sgn,
-                                  pattern, subset=subset, integrals=integrals,
-                                  use_abs=use_abs)
-        if X is None:
-            continue
-        Xs.append(X)
-        ys.append(y)
-        names = nm
-        counts.append(f"{mol}:{X.shape[0]}")
-    if not Xs:
-        return None, None, None, []
-    return np.vstack(Xs), np.concatenate(ys), names, counts
+    n_data, rdm2_no_data, norb = load_regression_data()
+    pairs = _mutual_information_pairing(n_data)
+    print(f"auto-derived orbital subspaces (mutual information): {pairs}")
+    same_pair, sgn = _orbital_pairing(n_data.mean(0), pairs)
+    active = _active_orbitals(same_pair)
+    print(f"active orbitals (in a subspace): {active}")
+    inactive = sorted(set(range(norb)) - set(active))
+    if inactive:
+        print(f"excluded orbitals (no MI-subspace partner): {inactive}")
+    for p in active:
+        partners = [f"{q}(sgn{int(sgn[p, q]):+d})"
+                    for q in range(norb) if q != p and same_pair[p, q] > 0.5]
+        print(f"  orbital {p}: {', '.join(partners) if partners else '(none)'}")
 
+    subsets = ("intra", "inter")
+    blocks = [("ppqq", "direct/J"),
+              ("pqqp", "exchange/K"),
+              ("pqpq", "transfer/L")]
+    jobs = [(f"{pattern}|{subset}", pattern, subset, note)
+            for pattern, note in blocks for subset in subsets]
 
-def run_block_regression(pool=False, loose=False, use_integrals=False,
-                         pairing="pairhop", use_abs=False):
-    """Fit one pooled law per 2-RDM block cumulant Delta = Gamma - Gamma_HF, split
-    into intra (same-geminal -> PNOF5) and inter (cross -> beyond-PNOF5). Pairing
-    from cfg.PNOF_PAIRS, never the 2-RDM. pool=True concatenates cfg.POOL_MOLECULES
-    into one functional fit. loose=True drops the pairing entirely -- no same flag,
-    no intra/inter split -- and pools every occupied-orbital pair per block (only
-    occupation features n,h and sgn), to see what SR recovers with no geminal
-    information. use_integrals=True adds the NO-basis pair integrals (pp|qq),
-    (pq|qp),(pq|pq) as features vJ,vK,vL so SR can gate on them (self-emergent
-    pairing / dynamic correlation). pairing="geminal" derives the pairing by
-    diagonalizing the natural-geminal pair matrix (no sqrt-form assumption)
-    instead of the pair-hop threshold. use_abs=True fits |Delta| (form only,
-    no sgn); the sign is reapplied analytically when reconstructing. Log name
-    reflects the mode (_loose/_gem/_int/_abs).
-    """
-    if pool:
-        pool_cfg = getattr(cfg, "POOL_MOLECULES", None)
-        if not pool_cfg:
-            raise ValueError("pool=True needs cfg.POOL_MOLECULES {molecule: PNOF_PAIRS}.")
-    else:
-        pool_cfg = {cfg.MOLECULE: getattr(cfg, "PNOF_PAIRS", None)}
-
-    contexts = []
-    for mol, pairs in pool_cfg.items():
-        n_data, rdm2_no_data, norb = load_regression_data(molecule=mol)
-        #import glob; print("n_data_diag", np.array([np.load(f) for f in natsorted(glob.glob(f"{get_molecule_name_from_geometry(generate_atom_geometry(1.0, mol))}_calculations/*/*_occ_spin_summed_diag.npy"))]))
-        #print("n_data",n_data)
-        #print("norb",norb) 
-        #assert 0 
-        if loose:
-            s = np.where(n_data.mean(0) >= 1.0, 1.0, -1.0)
-            sgn = np.outer(s, s)
-            np.fill_diagonal(sgn, 1.0)
-            same_pair = None
-            print(f"[{mol}] LOOSE: no pairing; all occupied-orbital pairs pooled per block")
-        else:
-            if pairs is None:
-                if pairing == "geminal":
-                    pairs = _geminal_pairing(n_data, rdm2_no_data)
-                elif pairing == "entanglement":
-                    pairs = _entanglement_pairing(mol)
-                else:
-                    pairs = _pairhop_pairing(n_data, rdm2_no_data)
-                print(f"[{mol}] auto-derived PNOF_PAIRS ({pairing}): {pairs}")
-            same_pair, sgn = _orbital_pairing(n_data.mean(0), pairs)
-            active = _active_orbitals(same_pair)
-            print(f"[{mol}] active orbitals (in a geminal): {active}")
-            for p in active:
-                partners = [f"{q}(sgn{int(sgn[p, q]):+d})"
-                            for q in range(norb) if q != p and same_pair[p, q] > 0.5]
-                print(f"  orbital {p}: {', '.join(partners) if partners else '(none)'}")
-        integrals = _pair_integrals(mol) if use_integrals else None
-        contexts.append((mol, n_data, rdm2_no_data, same_pair, sgn, integrals))
-
-    if loose:
-        subsets = ["all"]
-    else:
-        has_intra = has_inter = False
-        for _, _, _, same_pair, _, _ in contexts:
-            off = ~np.eye(same_pair.shape[0], dtype=bool)
-            has_intra |= bool(np.any((same_pair > 0.5) & off))
-            has_inter |= bool(np.any((same_pair <= 0.5) & off))
-        subsets = [s for s, ok in (("intra", has_intra), ("inter", has_inter)) if ok]
-
-    blocks = [("pqpq", "transfer/L"), ("ppqq", "direct/J"), ("pqqp", "exchange/K")]
-    jobs = [(pat if sub == "all" else f"{pat}|{sub}", pat, sub, note)
-            for pat, note in blocks for sub in subsets]
-
-    outdir = "pooled_calculations" if pool \
-        else f"{get_molecule_name(TEMPLATE)}_calculations"
+    outdir = f"{get_calculation_name(TEMPLATE)}_calculations"
     os.makedirs(outdir, exist_ok=True)
-    log_name = ("block_equations"
-                + ("_loose" if loose else "_gem" if pairing == "geminal"
-                   else "_ent" if pairing == "entanglement" else "")
-                + ("_int" if use_integrals else "")
-                + ("_abs" if use_abs else "") + ".log")
-    log_path = os.path.join(outdir, log_name)
+    log_path = os.path.join(outdir, "block_equations_ent.log")
+    artifact_path = os.path.join(outdir, "block_expressions_ent.json")
+    job_details = {}
 
     def _save(results):
         with open(log_path, "w") as f:
@@ -1341,17 +1274,24 @@ def run_block_regression(pool=False, loose=False, use_integrals=False,
                     raw, clean = results[k]
                     f.write(f"Delta[{k}] = {raw}\n")
                     f.write(f"Delta_clean[{k}] = {clean}\n")
+        _write_block_expression_artifact(
+            artifact_path, results, jobs, pairs, active, inactive, job_details
+        )
 
     results, key, sink = {}, None, {}
     try:
         for key, pattern, subset, note in jobs:
             sink.clear()
-            X, y, names, counts = _pooled_block_dataset(contexts, pattern,
-                                                        subset=subset, use_abs=use_abs)
+            X, y, names = _block_dataset(
+                n_data, rdm2_no_data, same_pair, sgn, pattern, subset
+            )
             if X is None:
                 continue
-            print(f"\n--- Delta[{key}] ({note}) rows={X.shape[0]} "
-                  f"({', '.join(counts)}) feats={names} ---")
+            job_details[key] = {
+                "features": list(names),
+                "training_rows": int(X.shape[0]),
+            }
+            print(f"\n--- Delta[{key}] ({note}) rows={X.shape[0]} feats={names} ---")
             model = _fit_symbolic_regression(X, y, variable_names=names, sink=sink)
             raw = best_equation_strings(model)[0]
             results[key] = (raw, _snap_equation(raw))
@@ -1367,5 +1307,5 @@ def run_block_regression(pool=False, loose=False, use_integrals=False,
               f"block(s) to {log_path}")
         raise
     print(f"\nWrote {log_path}")
+    print(f"Wrote {artifact_path}")
     return results
-
