@@ -9,7 +9,7 @@ BASIS = "sto-3g"
 #   H2, LiH, He2, Be2, H4_linear, H6_linear, H8_linear,
 #   H4_rectangular, H4_square_to_2H2, H4_2H2,
 #   H8_cube, H20_cube, H2O, NH3
-MOLECULE = "H2"
+MOLECULE = "H4_linear"
 
 # Geometry-specific parameters (R is used as the bond length/scale)
 # H4_rectangular: original fixed-aspect path. R is the short side and the long

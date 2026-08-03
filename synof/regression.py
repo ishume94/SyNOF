@@ -505,7 +505,10 @@ def _print_pysr_settings(settings):
 
 def _fit_symbolic_regression(X, Y, loss_function=None, variable_names=None,
                              extra_unary_operators=None, binary_operators=None,
-                             weights=None, sink=None, print_settings=True):
+                             unary_operators=None, weights=None, sink=None,
+                             print_settings=True, output_directory=None,
+                             run_id=None, deterministic=False, maxsize=None,
+                             progress=None, expression_spec=None):
     # Import lazily so diagnostics and expression post-processing do not start
     # Julia when no symbolic-regression fit is requested.
     from pysr import PySRRegressor
@@ -514,12 +517,22 @@ def _fit_symbolic_regression(X, Y, loss_function=None, variable_names=None,
     settings = _get_pysr_settings()
     if binary_operators is not None:
         settings["binary_operators"] = list(binary_operators)
-    if extra_unary_operators:
+    if unary_operators is not None:
+        settings["unary_operators"] = list(unary_operators)
+    elif extra_unary_operators:
         merged = list(settings["unary_operators"])
         for op in extra_unary_operators:
             if op not in merged:
                 merged.append(op)
         settings["unary_operators"] = merged
+    if maxsize is not None:
+        if not isinstance(maxsize, (int, np.integer)) or int(maxsize) <= 0:
+            raise ValueError("maxsize override must be a positive integer")
+        settings["maxsize"] = int(maxsize)
+    if progress is not None:
+        if not isinstance(progress, (bool, np.bool_)):
+            raise TypeError("progress override must be a boolean")
+        settings["progress"] = bool(progress)
     if print_settings:
         _print_pysr_settings(settings)
 
@@ -544,11 +557,24 @@ def _fit_symbolic_regression(X, Y, loss_function=None, variable_names=None,
         warmup_maxsize_by=settings["warmup_maxsize_by"],
         random_state=settings["random_state"],
     )
+    if output_directory is not None:
+        kwargs["output_directory"] = os.fspath(output_directory)
+    if run_id is not None:
+        kwargs["run_id"] = str(run_id)
+    if expression_spec is not None:
+        kwargs["expression_spec"] = expression_spec
 
     if loss_function is None:
         # Normal production path: built-in elementwise loss + parallel workers.
         kwargs["elementwise_loss"] = settings["elementwise_loss"]
-        kwargs["procs"] = settings["procs"]
+        if deterministic:
+            kwargs["parallelism"] = "serial"
+            kwargs["deterministic"] = True
+            if kwargs["random_state"] is None:
+                kwargs["random_state"] = 0
+            print("  PySR deterministic serial override: True")
+        else:
+            kwargs["procs"] = settings["procs"]
     else:
         run_root = os.path.join(_trajectory_outdir(), "pysr_runs")
         shutil.rmtree(run_root, ignore_errors=True)
@@ -1040,16 +1066,20 @@ def _active_orbitals(same_pair):
     return [p for p in range(norb) if np.any((same_pair[p] > 0.5) & off[p])]
 
 
-def _mutual_information_pairing(n_data, threshold=1e-2):
+def _mutual_information_pairing(
+        n_data, threshold=1e-2, molecule=None, geometry_indices=None):
     """Derive orbital subspaces from orbital mutual information.
 
     I_ij = s(1)_i + s(1)_j - s(2)_ij (saved per geometry as _mutual_info.npy by the
     template). Strongly occupied orbitals are subspace heads; each weaker orbital
     joins the head with the largest mean_R I_ij above `threshold`. I_ij is a total
     orbital-correlation score, not a pure entanglement measure. MI and occupation
-    files must cover the same geometry folders. Returns the subspace list, or None.
+    files must cover the same geometry folders. ``molecule`` selects a scan
+    independently of the current config; ``geometry_indices`` optionally freezes
+    the pairing from a whole-geometry training subset. Returns the subspace list,
+    or None.
     """
-    mol_name = get_calculation_name(TEMPLATE)
+    mol_name = get_calculation_name(TEMPLATE, molecule=molecule)
     files = []
     occ_files = []
     for root, _, fs in os.walk(f"{mol_name}_calculations"):
@@ -1079,7 +1109,14 @@ def _mutual_information_pairing(n_data, threshold=1e-2):
             "Mutual-information geometry ordering does not match regression data."
         )
     pairing_dirs = geometry_dirs
-    if get_calculation_name(TEMPLATE) == "H4_square_to_2H2":
+    if geometry_indices is not None:
+        geometry_indices = np.asarray(geometry_indices, dtype=int)
+        if geometry_indices.ndim != 1 or not len(geometry_indices):
+            raise ValueError("geometry_indices must be a non-empty 1D sequence")
+        if np.min(geometry_indices) < 0 or np.max(geometry_indices) >= len(geometry_dirs):
+            raise ValueError("geometry_indices contain an out-of-range geometry")
+        pairing_dirs = [geometry_dirs[index] for index in geometry_indices]
+    elif mol_name == "H4_square_to_2H2":
         fraction = float(cfg.H4_SQUARE_TO_2H2_PAIRING_TAIL_FRACTION)
         if not 0.0 < fraction <= 1.0:
             raise ValueError(

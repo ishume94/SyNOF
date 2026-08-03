@@ -17,7 +17,7 @@ def _energy_from_rdm(E_nuc, h1_no, eri_no, rdm1_no, rdm2_no):
     return E_nuc + one_e + two_e
 
 
-def compute_energy_from_fci_2rdm(basis=BASIS):
+def compute_energy_from_fci_2rdm(basis=BASIS, molecule=None):
     """
     For each geometry:
       - load FCI 2-RDM (NO basis), 1-RDM (NO basis), C_no, and reference energies
@@ -27,7 +27,7 @@ def compute_energy_from_fci_2rdm(basis=BASIS):
       E_fci_ref   : (n,) FCI energies from PySCF (as saved)
       E_from_2rdm : (n,) energies reconstructed from FCI RDMs
     """
-    mol_name = get_calculation_name(TEMPLATE)
+    mol_name = get_calculation_name(TEMPLATE, molecule=molecule)
     base = f"{mol_name}_calculations"
 
     rdm2_files = []
@@ -68,7 +68,9 @@ def compute_energy_from_fci_2rdm(basis=BASIS):
         C_no = np.load(f_Cno)
         E_arr = np.load(f_E)  # [E_rhf, E_fci]
 
-        E_nuc, h1_no, eri_no = _build_integrals_no(R, C_no, mol_name, basis)
+        E_nuc, h1_no, eri_no = _build_integrals_no(
+            R, C_no, mol_name, basis, molecule=molecule
+        )
         E_rec = _energy_from_rdm(E_nuc, h1_no, eri_no, rdm1_no, rdm2_no)
 
         R_list.append(R)
@@ -82,7 +84,8 @@ def compute_energy_from_fci_2rdm(basis=BASIS):
     )
 
 
-def compute_energy_from_thresholded_fci_2rdm(threshold, basis=BASIS, all_r=False):
+def compute_energy_from_thresholded_fci_2rdm(
+        threshold, basis=BASIS, all_r=False, molecule=None):
     """
     For each geometry:
       - load the saved FullCI 1-RDM, 2-RDM, C_no, and reference energies
@@ -100,7 +103,7 @@ def compute_energy_from_thresholded_fci_2rdm(threshold, basis=BASIS, all_r=False
     if threshold < 0:
         raise ValueError("threshold must be >= 0.")
 
-    mol_name = get_calculation_name(TEMPLATE)
+    mol_name = get_calculation_name(TEMPLATE, molecule=molecule)
     base = f"{mol_name}_calculations"
 
     rdm2_files = []
@@ -156,7 +159,9 @@ def compute_energy_from_thresholded_fci_2rdm(threshold, basis=BASIS, all_r=False
         rdm2_thresholded = rdm2_no.copy()
         rdm2_thresholded[zero_mask] = 0.0
 
-        E_nuc, h1_no, eri_no = _build_integrals_no(R, C_no, mol_name, basis)
+        E_nuc, h1_no, eri_no = _build_integrals_no(
+            R, C_no, mol_name, basis, molecule=molecule
+        )
         E_rec = _energy_from_rdm(E_nuc, h1_no, eri_no, rdm1_no, rdm2_thresholded)
 
         R_list.append(R)
@@ -174,7 +179,8 @@ def compute_energy_from_thresholded_fci_2rdm(threshold, basis=BASIS, all_r=False
     )
 
 
-def compute_energy_from_predicted_2rdm(Yhat_tensor, basis=BASIS):
+def compute_energy_from_predicted_2rdm(
+        Yhat_tensor, basis=BASIS, molecule=None):
     """
     For each geometry i:
       - use predicted 2-RDM: Yhat_tensor[i]
@@ -184,7 +190,7 @@ def compute_energy_from_predicted_2rdm(Yhat_tensor, basis=BASIS):
       R           : (n,)
       E_pred      : (n,)
     """
-    mol_name = get_calculation_name(TEMPLATE)
+    mol_name = get_calculation_name(TEMPLATE, molecule=molecule)
     base = f"{mol_name}_calculations"
 
     occ_files = []
@@ -218,7 +224,9 @@ def compute_energy_from_predicted_2rdm(Yhat_tensor, basis=BASIS):
 
         rdm2_no_pred = Yhat_tensor[i]
 
-        E_nuc, h1_no, eri_no = _build_integrals_no(R, C_no, mol_name, basis)
+        E_nuc, h1_no, eri_no = _build_integrals_no(
+            R, C_no, mol_name, basis, molecule=molecule
+        )
         E_val = _energy_from_rdm(E_nuc, h1_no, eri_no, rdm1_no_pred, rdm2_no_pred)
 
         R_list.append(R)
@@ -227,7 +235,7 @@ def compute_energy_from_predicted_2rdm(Yhat_tensor, basis=BASIS):
     return np.array(R_list), np.array(E_pred)
 
 
-def compute_frobenius_diff(Yhat_tensor):
+def compute_frobenius_diff(Yhat_tensor, molecule=None):
     """
     Frobenius norm || Γ_FCI - Γ_pred ||_F at each geometry.
     Assumes:
@@ -237,7 +245,7 @@ def compute_frobenius_diff(Yhat_tensor):
       R        : (n,)
       diff_F   : (n,)
     """
-    mol_name = get_calculation_name(TEMPLATE)
+    mol_name = get_calculation_name(TEMPLATE, molecule=molecule)
     base = f"{mol_name}_calculations"
 
     rdm2_files = []
