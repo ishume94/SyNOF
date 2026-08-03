@@ -178,7 +178,10 @@ mol.build(
 )
 
 # --- RHF reference with sequential MOM initialization ---
-has_prev_scf = os.path.exists(prev_mol_file) and os.path.exists(prev_Cmo_file)
+# USE_MOM=False disables both the MOM SCF guess and the NO tracking below,
+# so every geometry is an independent RHF in the raw eigh NO order.
+USE_MOM = {USE_MOM}
+has_prev_scf = USE_MOM and os.path.exists(prev_mol_file) and os.path.exists(prev_Cmo_file)
 
 if has_prev_scf:
     # Load previous geometry and its RHF MOs
@@ -289,7 +292,69 @@ else:
     rdm1_no_tr = rdm1_no_diag
     rdm2_no_tr = rdm2_no_diag
     U_tr = U_diag
+    perm = np.arange(norb)
 _report_rdm2_symmetry("NO (tracked)", rdm2_no_tr, RDM2_SYM_TOL)
+
+# --- Orbital mutual information I_ij in the tracked NO basis ---
+# Fermionic two-orbital von Neumann entropies from the FCI vector:
+#   I_ij = s(1)_i + s(1)_j - s(2)_ij  (total correlation between orbitals i,j).
+from pyscf.fci import cistring as _cistring
+
+def _perm_sign(seq):
+    s = 1
+    for a in range(len(seq)):
+        for b in range(a + 1, len(seq)):
+            if seq[a] > seq[b]:
+                s = -s
+    return s
+
+def _mutual_information(ci, norb, nelec):
+    na, nb = nelec
+    occ_a = _cistring.gen_occslst(range(norb), na)
+    occ_b = _cistring.gen_occslst(range(norb), nb)
+    masks, amps = [], []
+    for ia, oa in enumerate(occ_a):
+        for ib, ob in enumerate(occ_b):
+            c = ci[ia, ib]
+            if abs(c) < 1e-14:
+                continue
+            m = 0
+            for o in oa:
+                m |= 1 << int(o)
+            for o in ob:
+                m |= 1 << (norb + int(o))
+            masks.append(m)
+            amps.append(c)
+    Ltot = 2 * norb
+    occlists = [[m for m in range(Ltot) if (mask >> m) & 1] for mask in masks]
+
+    def _ent(A):
+        B = [m for m in range(Ltot) if m not in A]
+        posn = dict((m, k) for k, m in enumerate(list(A) + B))
+        bmap = dict()
+        rows = []
+        for mask, occ, c in zip(masks, occlists, amps):
+            sgn = _perm_sign([posn[m] for m in occ])
+            aidx = sum(1 << k for k, m in enumerate(A) if (mask >> m) & 1)
+            bkey = tuple((mask >> m) & 1 for m in B)
+            bmap.setdefault(bkey, len(bmap))
+            rows.append((aidx, bmap[bkey], sgn * c))
+        M = np.zeros((2 ** len(A), len(bmap)))
+        for ai, bi, val in rows:
+            M[ai, bi] += val
+        w = np.linalg.eigvalsh(M @ M.T)
+        w = w[w > 1e-12]
+        return float(-np.sum(w * np.log(w)))
+
+    s1 = [_ent([p, norb + p]) for p in range(norb)]
+    I = np.zeros((norb, norb))
+    for p in range(norb):
+        for q in range(p + 1, norb):
+            I[p, q] = I[q, p] = s1[p] + s1[q] - _ent([p, norb + p, q, norb + q])
+    return I
+
+ci_no_diag = fci.addons.transform_ci_for_orbital_rotation(fcivec, norb, nelec, U_diag)
+mutual_info = _mutual_information(ci_no_diag, norb, nelec)[np.ix_(perm, perm)]
 
 # --- Energies ---
 E_rhf = mf.e_tot
@@ -315,6 +380,7 @@ np.save(os.path.join(molecule_folder, title + "_occ_spin_summed.npy"), occ_tr)
 np.save(os.path.join(molecule_folder, title + "_occ_per_spin.npy"), occ_tr / 2.0)
 np.save(os.path.join(molecule_folder, title + "_rdm1_no.npy"), rdm1_no_tr)
 np.save(os.path.join(molecule_folder, title + "_rdm2_no.npy"), rdm2_no_tr)
+np.save(os.path.join(molecule_folder, title + "_mutual_info.npy"), mutual_info)
 
 # NOs: raw diagonal basis (for debugging/analysis)
 np.save(os.path.join(molecule_folder, title + "_C_no_diag.npy"), C_no_diag)

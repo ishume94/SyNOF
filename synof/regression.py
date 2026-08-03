@@ -1,11 +1,13 @@
 import os
+import re
 import json
 import shutil
 import numpy as np
 import sympy as sp
+from fractions import Fraction
 
-from synof.utils import get_molecule_name
-from synof.template import TEMPLATE
+from synof.utils import get_molecule_name, get_molecule_name_from_geometry
+from synof.template import TEMPLATE, generate_atom_geometry
 from natsort import natsorted
 from pysr import PySRRegressor
 from synof import config as cfg
@@ -223,8 +225,42 @@ def best_equation_strings(model):
     return eq_strings
 
 
-def load_regression_data():
-    mol_name = get_molecule_name(TEMPLATE)
+def _recover_best_equation(model):
+    """Reload a partially-fitted model's on-disk hall_of_fame and return its best
+    equation string, or None if the search was cut short before writing anything.
+
+    PySR streams hall_of_fame.csv to [output_directory_]/[run_id_] during the
+    search, so after an interrupt (timeout kill, Ctrl-C) model.refresh() can pull
+    the best-so-far even though model.fit() never returned.
+    """
+    if model is None:
+        return None
+    try:
+        model.refresh()
+        return best_equation_strings(model)[0]
+    except Exception:
+        return None
+
+
+def _R_of_path(path):
+    """R (Angstrom) parsed from a <mol>_<R>/ folder name, e.g. HLi_2_5000 -> 2.5."""
+    mt = re.search(r"_(\d+)_(\d+)$", os.path.basename(os.path.dirname(path)))
+    return float(f"{mt.group(1)}.{mt.group(2)}") if mt else None
+
+
+def load_regression_data(molecule=None, rmin=None, rmax=None):
+    """Load occupations + NO-basis 2-RDMs for one molecule's R scan.
+
+    molecule: MOLECULE-style name (e.g. "H4_linear") to read a system other than
+    the configured one (its <mol>_calculations/ must already exist);
+    None = the configured cfg.MOLECULE.
+    rmin, rmax: keep only geometries with rmin <= R <= rmax (None = no bound).
+    """
+    if molecule is None:
+        mol_name = get_molecule_name(TEMPLATE)
+    else:
+        mol_name = get_molecule_name_from_geometry(
+            generate_atom_geometry(1.0, molecule))
     calc_base_dir = f"{mol_name}_calculations"
 
     file_n_list = []
@@ -239,6 +275,16 @@ def load_regression_data():
 
     file_n_list = natsorted(file_n_list)
     file_rdm2_no_list = natsorted(file_rdm2_no_list)
+
+    if rmin is not None or rmax is not None:
+        lo = -np.inf if rmin is None else rmin
+        hi = np.inf if rmax is None else rmax
+        keep = [k for k in range(len(file_n_list))
+                if (_R_of_path(file_n_list[k]) is not None
+                    and lo <= _R_of_path(file_n_list[k]) <= hi)]
+        file_n_list = [file_n_list[k] for k in keep]
+        file_rdm2_no_list = [file_rdm2_no_list[k] for k in keep]
+        print(f"R window [{lo},{hi}]: kept {len(file_n_list)} geometries")
 
     print(f"Found {len(file_n_list)} occupation files")
     print(f"Found {len(file_rdm2_no_list)} 2-RDM files")
@@ -465,7 +511,7 @@ def _print_pysr_settings(settings):
 
 def _fit_symbolic_regression(X, Y, loss_function=None, variable_names=None,
                              extra_unary_operators=None, binary_operators=None,
-                             weights=None):
+                             weights=None, sink=None, print_settings=True):
     print("Fitting PySR model...")
     settings = _get_pysr_settings()
     if binary_operators is not None:
@@ -476,7 +522,8 @@ def _fit_symbolic_regression(X, Y, loss_function=None, variable_names=None,
             if op not in merged:
                 merged.append(op)
         settings["unary_operators"] = merged
-    _print_pysr_settings(settings)
+    if print_settings:
+        _print_pysr_settings(settings)
 
     kwargs = dict(
         model_selection=settings["model_selection"],
@@ -520,6 +567,8 @@ def _fit_symbolic_regression(X, Y, loss_function=None, variable_names=None,
         kwargs["nested_constraints"] = {"sqrt": {"sqrt": 0}}
 
     model = PySRRegressor(**kwargs)
+    if sink is not None:
+        sink["model"] = model
     fit_kwargs = {}
     if variable_names is not None:
         fit_kwargs["variable_names"] = variable_names
@@ -673,13 +722,199 @@ def _finalize_trajectory_logging(targets, eq_tensor):
     print(f"  [trajectory] wrote {manifest_path}")
 
 
+def hf_rdm2(n_data):
+    """Mean-field part of the spin-summed 2-RDM in the NO basis, built from the
+    FCI occupations. PySCF chemist ordering D[p,q,r,s] = <a_p+ a_r+ a_s a_q>:
+    HF[p,q,r,s] = n_p n_r (d_pq d_rs - d_ps d_qr / 2).
+    """
+    d = np.eye(n_data.shape[1])
+    coul = np.einsum("ap,ar,pq,rs->apqrs", n_data, n_data, d, d)
+    exch = np.einsum("ap,ar,ps,qr->apqrs", n_data, n_data, d, d)
+    return coul - 0.5 * exch
+
+
+def _hf_term_string(p, q, r, s):
+    if p == q == r == s:
+        return f"n{p}*n{p}/2"
+    if p == q and r == s:
+        return f"n{p}*n{r}"
+    if p == s and q == r:
+        return f"-n{p}*n{q}/2"
+    return ""
+
+
+def _compose_fallback(pqrs, delta_eq):
+    """Plain-string composition, used only when sympy cannot parse the law."""
+    hf = _hf_term_string(*pqrs)
+    d = str(delta_eq).strip()
+    try:
+        if float(d) == 0.0:
+            d = ""
+    except ValueError:
+        pass
+    if not hf:
+        return d if d else "0"
+    if not d:
+        return hf
+    return f"{hf} + ({d})"
+
+
+def _hf_expr(p, q, r, s):
+    n = lambda i: sp.Symbol(f"n{i}")
+    if p == q == r == s:
+        return n(p) * n(p) / 2
+    if p == q and r == s:
+        return n(p) * n(r)
+    if p == s and q == r:
+        return -n(p) * n(q) / 2
+    return sp.Integer(0)
+
+
+def _index_set_groups(col_indices, active_mask):
+    """Group active output columns by the set of orbital indices they involve,
+    so each group is fitted with only its own occupations as features."""
+    groups = {}
+    for col, pqrs in enumerate(col_indices):
+        if not active_mask[col]:
+            continue
+        groups.setdefault(tuple(sorted(set(pqrs))), []).append(col)
+    return groups
+
+
+def _snap_constant(c, tol):
+    if abs(c) <= tol:
+        return sp.Integer(0)
+    r = round(c)
+    if r != 0 and abs(c - r) <= tol * max(1.0, abs(c)):
+        return sp.Integer(int(r))
+    fr = Fraction(c).limit_denominator(16)
+    if fr != 0 and abs(c - float(fr)) <= tol * max(1.0, abs(c)):
+        return sp.Rational(fr.numerator, fr.denominator)
+    return None
+
+
+def _snap_equation(eq_str, tol=1e-2):
+    """Snap the float constants in an SR equation to 0 / integers / small
+    fractions (denominator <= 16), e.g. n_p*n_q/(-0.50000475) -> -2*n_p*n_q.
+    Un-snappable constants are left as-is. Values may change, so the raw fit is
+    kept alongside. Returns the cleaned string (or the original if unparsable).
+    """
+    try:
+        expr = sp.sympify(eq_str)
+    except Exception:
+        return eq_str
+    repl = {}
+    for fl in expr.atoms(sp.Float):
+        snapped = _snap_constant(float(fl), tol)
+        if snapped is not None:
+            repl[fl] = snapped
+    return str(expr.xreplace(repl)) if repl else eq_str
+
+
+def _clean_equation(delta_eq, pqrs, names, X, y_total):
+    """Compose Gamma = HF + Delta symbolically (pqrs=None: no HF term, clean
+    `delta_eq` on its own), then snap floating constants to simple exact values
+    (0, integers, fractions with denominator <= 16), drop negligible additive
+    terms and simplify. Every candidate is kept only if its
+    L1 loss on this element's own Gamma data stays within
+    base*1.25 + 1e-3*mean|Gamma| + 1e-6.
+
+    Collapsing to exactly 0 is judged on an ABSOLUTE criterion instead
+    (loss(0) <= 1e-6 + 1e-3*mean|Gamma|), so it only fires for elements that are
+    genuinely at noise level. Using the base-relative budget here would let a
+    badly fitted law be silently replaced by 0.
+    Returns (equation_string, predicted_values or None).
+    """
+    syms = [sp.Symbol(nm) for nm in names]
+    hf = sp.Integer(0) if pqrs is None else _hf_expr(*pqrs)
+    try:
+        total = hf + sp.sympify(str(delta_eq), locals=dict(zip(names, syms)))
+    except Exception:
+        if pqrs is None:
+            return str(delta_eq), None
+        return _compose_fallback(pqrs, delta_eq), None
+    cols = [X[:, k] for k in range(X.shape[1])]
+
+    def _eval(e):
+        try:
+            v = np.asarray(sp.lambdify(syms, e, "numpy")(*cols), dtype=float)
+            if v.ndim == 0:
+                v = np.full(y_total.shape, float(v))
+            return v if np.all(np.isfinite(v)) else None
+        except Exception:
+            return None
+
+    def _loss(e):
+        v = _eval(e)
+        if v is None:
+            return np.inf, None
+        return float(np.mean(np.abs(v - y_total))), v
+
+    base, base_vals = _loss(total)
+    if base_vals is None:
+        return _compose_fallback(pqrs, delta_eq), None
+    budget = base * 1.25 + 1e-3 * float(np.mean(np.abs(y_total))) + 1e-6
+
+    def _prune(e):
+        changed = True
+        while changed and isinstance(e, sp.Add):
+            changed = False
+            for t in e.args:
+                l, _ = _loss(e - t)
+                if l <= budget:
+                    e = e - t
+                    changed = True
+                    break
+        return e
+
+    def _candidate(b, tol):
+        if tol is not None:
+            subs = {}
+            for c in b.atoms(sp.Float):
+                s = _snap_constant(float(c), tol)
+                if s is not None:
+                    subs[c] = s
+            if not subs:
+                return None
+            b = b.subs(subs)
+        e = _prune(sp.expand(b))
+        f = sp.simplify(e)
+        return f if sp.count_ops(f) <= sp.count_ops(e) else e
+
+    best, best_vals = total, base_vals
+    bases = [total]
+    try:
+        bases.append(sp.simplify(total))
+    except Exception:
+        pass
+    for rnd in range(2):
+        for b in (bases if rnd == 0 else [best]):
+            for tol in (None, 1e-8, 1e-6, 1e-4, 1e-2, 5e-2):
+                try:
+                    cand = _candidate(b, tol)
+                except Exception:
+                    continue
+                if cand is None:
+                    continue
+                l, v = _loss(cand)
+                if v is not None and l <= budget:
+                    best, best_vals = cand, v
+    zl, zv = _loss(sp.Integer(0))
+    if zv is not None and zl <= 1e-6 + 1e-3 * float(np.mean(np.abs(y_total))):
+        best, best_vals = sp.Integer(0), zv
+    return str(best), best_vals
+
+
 def run_regression():
     print("\n" + "=" * 60)
     print("Starting symbolic regression...")
     print("=" * 60)
-    
+
     n_data, rdm2_no_data, norb = load_regression_data()
-    y_reshaped, symmetry_groups = prepare_regression_targets(rdm2_no_data, norb)
+    hf_data = hf_rdm2(n_data)
+    y_reshaped, symmetry_groups = prepare_regression_targets(
+        rdm2_no_data - hf_data, norb
+    )
     y_processed, active_mask = preprocess_regression_targets(y_reshaped)
 
     # Optional SyFES-style search-trajectory logging (see cfg.SAVE_TRAJECTORY).
@@ -691,46 +926,86 @@ def run_regression():
         )
 
     n_samples, n_outputs = y_processed.shape
+    if symmetry_groups is not None:
+        col_indices, _ = rdm2_symmetry_groups(norb)
+    else:
+        col_indices = [tuple(int(x) for x in np.unravel_index(k, (norb,) * 4))
+                       for k in range(n_outputs)]
+
     yhat_outputs = np.zeros((n_samples, n_outputs), dtype=float)
     eq_outputs = np.full(n_outputs, "0", dtype=object)
 
-    if np.any(active_mask):
+    groups = _index_set_groups(col_indices, active_mask)
+    print("Target: cumulant Delta = Gamma - Gamma_HF (HF part added back "
+          "analytically afterwards).")
+    print(f"{len(groups)} index-set fits, each restricted to its own occupations; "
+          "the PySR timeout applies per fit.")
+
+    models = {}
+    first = True
+    for key in sorted(groups, key=lambda k: (len(k), k)):
+        cols = groups[key]
+        X = n_data[:, list(key)]
+        names = [f"n{o}" for o in key]
+        print(f"\n--- orbitals {key}: {len(cols)} unique element(s) ---")
         model = _fit_symbolic_regression(
-            n_data, y_processed[:, active_mask], loss_function=traj_loss
+            X, y_processed[:, cols], loss_function=traj_loss,
+            variable_names=names, print_settings=first,
         )
-        yhat_active = model.predict(n_data)
-        if np.ndim(yhat_active) == 1:
-            yhat_active = yhat_active[:, None]
-        yhat_outputs[:, active_mask] = yhat_active
-        eq_outputs[np.where(active_mask)[0]] = np.array(best_equation_strings(model), dtype=object)
-    else:
-        model = None
+        first = False
+        pred = model.predict(X)
+        if np.ndim(pred) == 1:
+            pred = pred[:, None]
+        yhat_outputs[:, cols] = pred
+        for c, eq in zip(cols, best_equation_strings(model)):
+            eq_outputs[c] = eq
+        models[key] = model
+    if not groups:
         print("All outputs were pruned by PRUNE_ALL_R. Skipping symbolic regression.")
 
-    # 1) Numeric predictions on training (or new) X: Very important to calculate errors with the final results!!
+    idxs = np.array(col_indices)
+    hf_cols = hf_data[:, idxs[:, 0], idxs[:, 1], idxs[:, 2], idxs[:, 3]]
+    ytot_outputs = yhat_outputs + hf_cols
+    target_tot = y_processed + hf_cols
+    n_cleaned = 0
+    for c, pqrs in enumerate(col_indices):
+        key = tuple(sorted(set(pqrs)))
+        names = [f"n{o}" for o in key]
+        raw = _compose_fallback(pqrs, eq_outputs[c])
+        s, vals = _clean_equation(eq_outputs[c], pqrs, names,
+                                  n_data[:, list(key)], target_tot[:, c])
+        eq_outputs[c] = s
+        if vals is not None:
+            ytot_outputs[:, c] = vals
+        if s != raw:
+            n_cleaned += 1
+    if groups:
+        print(f"Composed Gamma = HF + Delta and cleaned {n_cleaned} equation(s).")
+
     Yhat_tensor = output_predictions_to_tensor(
-        yhat_outputs, norb, symmetry_groups=symmetry_groups
-    )   # shape: (n_samples, norb, norb, norb, norb)
-    # Symbolic best-fit formulas for each (p,q,r,s):
+        ytot_outputs, norb, symmetry_groups=symmetry_groups
+    )
     eq_tensor = output_equations_to_tensor(
         eq_outputs.tolist(), norb, symmetry_groups=symmetry_groups
-    )           # shape: (norb, norb, norb, norb)
+    )
 
     if traj_targets:
         _finalize_trajectory_logging(traj_targets, eq_tensor)
 
-    return model, Yhat_tensor, eq_tensor
+    return models, Yhat_tensor, eq_tensor
 
 
-def _orbital_pairing(occ_mean):
+def _orbital_pairing(occ_mean, pairs="config"):
     """Target-independent pairing and sign descriptors (never use the 2-RDM).
 
     sign: s_p = +1 if occ_mean[p] >= 1 else -1 (strong/weak from occupations
     only); sgn[p,q] = s_p*s_q reproduces the geminal-coefficient sign.
-    same_pair: cfg.PNOF_PAIRS (the ansatz subspaces) when given. Otherwise, for a
-    single geminal (one strongly occupied orbital) every orbital shares that one
-    subspace; with >1 geminal the pairing is not a function of occupations, so
-    PNOF_PAIRS is required rather than guessed or read off the target.
+    same_pair: the ansatz subspaces when given -- pairs="config" reads
+    cfg.PNOF_PAIRS, an explicit list/None overrides it (per-molecule pairing for
+    pooled fits). Otherwise, for a single geminal (one strongly occupied orbital)
+    every orbital shares that one subspace; with >1 geminal the pairing is not a
+    function of occupations, so the pairs are required rather than guessed or
+    read off the target.
     Returns (same_pair, sgn) as (norb, norb) float matrices.
     """
     norb = occ_mean.shape[0]
@@ -740,7 +1015,7 @@ def _orbital_pairing(occ_mean):
 
     same_pair = np.zeros((norb, norb))
     np.fill_diagonal(same_pair, 1.0)
-    pairs_cfg = getattr(cfg, "PNOF_PAIRS", None)
+    pairs_cfg = getattr(cfg, "PNOF_PAIRS", None) if pairs == "config" else pairs
     if pairs_cfg is not None:
         for group in pairs_cfg:
             for a in group:
@@ -754,291 +1029,343 @@ def _orbital_pairing(occ_mean):
             raise ValueError(
                 f"{nstrong} strongly occupied orbitals (>1 geminal); the pairing "
                 "is not a function of occupations and is not read from the 2-RDM. "
-                "Set cfg.PNOF_PAIRS to the ansatz subspaces, e.g. [[0,1],[2,3]]."
+                "Set the ansatz subspaces, e.g. [[0,1],[2,3]] (cfg.PNOF_PAIRS, or "
+                "the molecule's cfg.POOL_MOLECULES entry when pooling)."
             )
     return same_pair, sgn
 
 
-def _block_dataset(n_data, rdm2_no_data, same_pair, sgn, pattern,
-                   extra=False, discover=False):
-    """Pool every (geometry, ordered orbital-pair p!=q) row for one 2-RDM block.
+def _active_orbitals(same_pair):
+    """Orbitals that belong to a geminal (have an off-diagonal same-pair partner).
 
-    Both orderings (p,q) and (q,p) are emitted. The block target is symmetric
-    under p<->q (e.g. D[p,q,p,q]=D[q,p,q,p]); emitting only p<q lets SR learn a
-    one-sided reduction (e.g. sign(1-n_q) instead of sign(n_p-1)*sign(n_q-1))
-    that is right on p<q but wrong on the swap. Both orderings forbid that.
-
-    pattern in {"pqpq" (transfer), "ppqq" (direct), "pqqp" (exchange)}.
-    discover=True withholds the same_pair/sgn descriptors AND the orbital indices,
-    leaving only the occupations (n_p, n_q); paired with a 'sign' operator, SR must
-    reconstruct the sign rule sign(n_p-1)*sign(n_q-1) from occupations alone. The
-    indices are dropped because sign(q_idx-c) is an exact, cheaper sign-proxy that
-    SR would take over the physics.
-    extra=True appends red-herring features (R, a third orbital's occupation)
-    that the law should NOT need.
-    Returns (X, y, feature_names).
+    Unpaired orbitals -- e.g. the empty virtual NOs of a larger basis, frozen at
+    ~0 occupation and absent from cfg.PNOF_PAIRS -- carry no pairing structure and
+    only contribute ~0 rows that would swamp the pooled fit, so they are excluded.
+    Returns a sorted list of active indices, or None (= keep all) when same_pair
+    is None.
     """
-    n_samples, norb = n_data.shape
-    R_vals = np.linspace(cfg.R_MIN, cfg.R_MAX, n_samples)
+    if same_pair is None:
+        return None
+    norb = same_pair.shape[0]
+    off = ~np.eye(norb, dtype=bool)
+    return [p for p in range(norb) if np.any((same_pair[p] > 0.5) & off[p])]
+
+
+def _pairhop_pairing(n_data, rdm2_no_data, floor=1e-3):
+    """Derive the geminal subspaces (PNOF_PAIRS) from the FCI pair-hop coupling
+    c_ij = <|Gamma[i,j,i,j]| / sqrt(ni nj)>_R, which is ~1 within a geminal and ~0
+    across. Strongly occupied orbitals are geminal heads; each weak orbital joins
+    the head it couples to most strongly. Returns the subspace list, or None when
+    no multi-orbital geminal is found (single-geminal fallback).
+    """
+    n = n_data / 2.0
+    occ_mean = n_data.mean(0)
+    G = 0.5 * rdm2_no_data
+    norb = n.shape[1]
+    C = np.zeros((norb, norb))
+    for i in range(norb):
+        for j in range(norb):
+            if i == j:
+                continue
+            d = np.sqrt(n[:, i] * n[:, j])
+            m = d > floor
+            if m.any():
+                C[i, j] = np.mean(np.abs(G[m, i, j, i, j]) / d[m])
+    heads = [p for p in range(norb) if occ_mean[p] > 1.0]
+    groups = {h: [h] for h in heads}
+    for q in range(norb):
+        if q in heads or occ_mean[q] < floor:
+            continue
+        h = max(heads, key=lambda hh: C[hh, q])
+        if C[h, q] > 0.5:
+            groups[h].append(q)
+    pairs = [sorted(g) for g in groups.values() if len(g) > 1]
+    return pairs or None
+
+
+def _geminal_pairing(n_data, rdm2_no_data, floor=1e-3):
+    """Derive geminal subspaces (PNOF_PAIRS) from the natural geminals, with NO
+    sqrt(n) assumption. Build the singlet pair matrix M[i,j] = <Gamma[i,j,i,j]>_R
+    (pair occupation on the diagonal, pair-hop off-diagonal); for disjoint
+    geminals M = sum_g c_g c_g^T, so its leading N/2 eigenvectors ARE the geminals.
+    Each occupied orbital joins the geminal where it carries the most weight. This
+    is well-defined even when the geminals are degenerate (symmetric systems),
+    unlike the pair-hop threshold. Returns the subspace list, or None.
+    """
+    occ_mean = (n_data / 2.0).mean(0)
+    norb = n_data.shape[1]
+    M = np.einsum("gijij->ij", 0.5 * rdm2_no_data) / n_data.shape[0]
+    M = 0.5 * (M + M.T)
+    npair = int(round(occ_mean.sum()))
+    w, V = np.linalg.eigh(M)
+    gems = np.argsort(-w)[:npair]
+    groups = {}
+    for i in range(norb):
+        if occ_mean[i] < floor:
+            continue
+        g = int(np.argmax([V[i, k] ** 2 for k in gems]))
+        groups.setdefault(g, []).append(i)
+    pairs = [sorted(v) for v in groups.values() if len(v) > 1]
+    return pairs or None
+
+
+def _entanglement_pairing(molecule=None, threshold=1e-2):
+    """Derive geminal subspaces from orbital mutual information
+    I_ij = s(1)_i + s(1)_j - s(2)_ij (saved per geometry as _mutual_info.npy by the
+    template). Strongly occupied orbitals are geminal heads; each weaker orbital
+    joins the head it is most entangled with (mean_R I_ij) above `threshold`.
+    Unlike the pair-hop coupling, I_ij captures every correlation channel and ranks
+    them. Returns the subspace list, or None.
+    """
+    if molecule is None:
+        mol_name = get_molecule_name(TEMPLATE)
+    else:
+        mol_name = get_molecule_name_from_geometry(generate_atom_geometry(1.0, molecule))
+    files = []
+    for root, _, fs in os.walk(f"{mol_name}_calculations"):
+        for fn in fs:
+            if fn.endswith("_mutual_info.npy"):
+                files.append(os.path.join(root, fn))
+    if not files:
+        raise FileNotFoundError(
+            f"No *_mutual_info.npy under {mol_name}_calculations; regenerate the "
+            "data with the current template to get orbital mutual information.")
+    I = np.mean([np.load(f) for f in natsorted(files)], axis=0)
+    n_data, _, norb = load_regression_data(molecule=molecule)
+    occ_mean = n_data.mean(0)
+    heads = [p for p in range(norb) if occ_mean[p] > 1.0]
+    groups = {h: [h] for h in heads}
+    for q in range(norb):
+        if q in heads or occ_mean[q] < 1e-3:
+            continue
+        h = max(heads, key=lambda hh: I[hh, q])
+        if I[h, q] > threshold:
+            groups[h].append(q)
+    pairs = [sorted(g) for g in groups.values() if len(g) > 1]
+    return pairs or None
+
+
+def _pair_integrals(molecule=None):
+    """Per-geometry NO-basis pair integrals mirroring the J/K/L blocks:
+    vJ[g,p,q]=(pp|qq), vK[g,p,q]=(pq|qp), vL[g,p,q]=(pq|pq). Natsorted to match
+    load_regression_data. Returns (vJ, vK, vL), each (n_geo, norb, norb).
+    """
+    from synof.calculations import _build_integrals_no
+    if molecule is None:
+        mol_name = get_molecule_name(TEMPLATE)
+    else:
+        mol_name = get_molecule_name_from_geometry(generate_atom_geometry(1.0, molecule))
+    basis = getattr(cfg, "BASIS", "6-31g")
+    cno_files = []
+    for root, _, files in os.walk(f"{mol_name}_calculations"):
+        for fn in files:
+            if fn.endswith("_C_no.npy"):
+                cno_files.append(os.path.join(root, fn))
+    cno_files = natsorted(cno_files)
+    vJ, vK, vL = [], [], []
+    for f in cno_files:
+        eri = _build_integrals_no(_R_of_path(f), np.load(f), mol_name, basis)[2]
+        vJ.append(np.einsum("ppqq->pq", eri))
+        vK.append(np.einsum("pqqp->pq", eri))
+        vL.append(np.einsum("pqpq->pq", eri))
+    return np.array(vJ), np.array(vK), np.array(vL)
+
+
+def _block_dataset(n_data, rdm2_no_data, same_pair, sgn, pattern, subset="all",
+                   integrals=None, use_abs=False):
+    """Pool every (geometry, ordered pair p!=q) row for one 2-RDM block, fitting
+    the cumulant Delta = Gamma - Gamma_HF (per-spin n in [0,1], halved 2-RDM).
+    pattern: "pqpq" transfer/L, "ppqq" direct/J, "pqqp" exchange/K. subset:
+    "intra" same-geminal (PNOF5), "inter" cross (beyond-PNOF5, uses h=1-n),
+    "all" both. Features n_p,n_q,h_p,h_q (+ same_pair for "all", + sgn for pqpq,
+    + NO-basis pair integrals vJ,vK,vL when integrals is given).
+    use_abs=True fits |Delta| (form only) and drops the sgn feature; the sign
+    (-J, +K, sgn*L) is reapplied analytically at reconstruction.
+    Only geminal-member orbitals are pooled. Returns (X, y, names) or (None,)*3.
+    """
+    n = n_data / 2.0
+    sep = 0.5 * hf_rdm2(n_data)
+    D = 0.5 * rdm2_no_data
+    n_samples, norb = n.shape
+    if same_pair is None:
+        active = [p for p in range(norb) if n[:, p].mean() > 1e-2]
+    else:
+        active = _active_orbitals(same_pair)
     Xs, ys = [], []
     for p in range(norb):
+        if active is not None and p not in active:
+            continue
         for q in range(norb):
-            if q == p:
+            if q == p or (active is not None and q not in active):
+                continue
+            if subset == "intra" and same_pair[p, q] <= 0.5:
+                continue
+            if subset == "inter" and same_pair[p, q] > 0.5:
                 continue
             if pattern == "pqpq":
-                y = rdm2_no_data[:, p, q, p, q]
+                y = D[:, p, q, p, q] - sep[:, p, q, p, q]
             elif pattern == "ppqq":
-                y = rdm2_no_data[:, p, p, q, q]
+                y = D[:, p, p, q, q] - sep[:, p, p, q, q]
             elif pattern == "pqqp":
-                y = rdm2_no_data[:, p, q, q, p]
+                y = D[:, p, q, q, p] - sep[:, p, q, q, p]
             else:
                 raise ValueError(f"unknown block pattern '{pattern}'")
-            if discover:
-                cols = [n_data[:, p], n_data[:, q]]
-                names = ["n_p", "n_q"]
-            else:
-                cols = [n_data[:, p], n_data[:, q],
-                        np.full(n_samples, same_pair[p, q])]
-                names = ["n_p", "n_q", "same_pair"]
-                if pattern == "pqpq":
-                    cols.append(np.full(n_samples, sgn[p, q]))
-                    names.append("sgn")
-            if extra:
-                others = [k for k in range(norb) if k not in (p, q)]
-                n_other = n_data[:, others].max(axis=1) if others \
-                    else np.zeros(n_samples)
-                cols.append(R_vals)
-                names.append("R")
-                if not discover:
-                    cols += [np.full(n_samples, float(p)),
-                             np.full(n_samples, float(q))]
-                    names += ["p_idx", "q_idx"]
-                cols.append(n_other)
-                names.append("n_other")
+            if use_abs:
+                y = np.abs(y)
+            #cols = [n[:, p], n[:, q]]
+            #names = ["n_p", "n_q"] 
+            cols = [n[:, p], n[:, q], 1.0 - n[:, p], 1.0 - n[:, q]]
+            names = ["n_p", "n_q", "h_p", "h_q"]
+            if subset == "all" and same_pair is not None:
+                cols.append(np.full(n_samples, same_pair[p, q]))
+                names.append("same_pair")
+            if pattern == "pqpq" and sgn is not None and not use_abs:
+                cols.append(np.full(n_samples, sgn[p, q]))
+                names.append("sgn")
+
+            if integrals is not None:
+                vJ, vK, vL = integrals
+                cols += [vJ[:, p, q], vK[:, p, q], vL[:, p, q]]
+                names += ["vJ", "vK", "vL"]
             Xs.append(np.column_stack(cols))
             ys.append(y)
+    if not Xs:
+        return None, None, None
     return np.vstack(Xs), np.concatenate(ys), names
 
 
-def _full_tensor_dataset(n_data, rdm2_no_data, occ_mean, zero_tol=1e-8, discover=False):
-    """Pool every (geometry, full index tuple p,q,r,s) row into ONE dataset.
-
-    Where _block_dataset fixes the index pattern per block, this loops over all
-    (p,q,r,s) and hands SR the index-coincidence flags, so a single delta-gated
-    expression can reproduce the whole 2-RDM: the blocks become one law. Features:
-      occupations     n_p, n_q, n_r, n_s
-      coincidences    eq_pq, eq_pr, eq_ps, eq_qr, eq_qs, eq_rs   (1.0 / 0.0)
-      per-index signs s_p, s_q, s_r, s_s = sign(occ_mean-1), so SR can build the
-                      transfer sign s_p*s_q.
-    EVERY index tuple is kept, including the structurally-zero ones: dropping them
-    made the gate flags eq_pr, eq_qs constant on the surviving support (where
-    p==r and q==s always hold), hiding the very gate the single expression needs.
-    To stop the structurally-zero majority (~94% of rows) from swamping the L1
-    loss, per-row weights balance the zero and nonzero groups equally.
-    With discover=True the per-index sign features are withheld so SR must rebuild
-    the sign from occupations (paired with a 'sign' operator at fit time).
-    Returns (X, y, feature_names, weights).
+def _pooled_block_dataset(contexts, pattern, subset="all", use_abs=False):
+    """Concatenate one block/subset dataset across molecules; contexts is a list
+    of (mol, n_data, rdm2_no_data, same_pair, sgn, integrals). Rows stack into one
+    fit, so the law is a functional. Returns (X, y, names, counts) or (None,)*3, [].
     """
-    n_samples, norb = n_data.shape
-    s_idx = np.where(occ_mean >= 1.0, 1.0, -1.0)
-    names = ["n_p", "n_q", "n_r", "n_s",
-             "eq_pq", "eq_pr", "eq_ps", "eq_qr", "eq_qs", "eq_rs"]
-    if not discover:
-        names += ["s_p", "s_q", "s_r", "s_s"]
-    Xs, ys = [], []
-    for p in range(norb):
-        for q in range(norb):
-            for r in range(norb):
-                for s in range(norb):
-                    y = rdm2_no_data[:, p, q, r, s]
-                    cols = [n_data[:, p], n_data[:, q], n_data[:, r], n_data[:, s]]
-                    for val in (p == q, p == r, p == s, q == r, q == s, r == s):
-                        cols.append(np.full(n_samples, 1.0 if val else 0.0))
-                    if not discover:
-                        cols += [np.full(n_samples, s_idx[p]),
-                                 np.full(n_samples, s_idx[q]),
-                                 np.full(n_samples, s_idx[r]),
-                                 np.full(n_samples, s_idx[s])]
-                    Xs.append(np.column_stack(cols))
-                    ys.append(y)
-    X = np.vstack(Xs)
-    y = np.concatenate(ys)
-    nz = np.abs(y) > zero_tol
-    weights = np.empty_like(y)
-    weights[nz] = 0.5 / max(int(nz.sum()), 1)
-    weights[~nz] = 0.5 / max(int((~nz).sum()), 1)
-
-    #print("names:", names)
-    #print("X:", X.shape, " y:", y.shape)
-    #for i, nm in enumerate(names):
-    #    print(f"  {nm:5s} row0={X[0, i]:+.4f}  unique[:8]={np.unique(X[:, i])[:8]}")
-    #print(f"  y      min={y.min():+.4f} max={y.max():+.4f} nonzero={int(nz.sum())}")
-    #assert 0, "feature inspection"
-
-    return X, y, names, weights
+    Xs, ys, counts, names = [], [], [], None
+    for mol, n_data, rdm2_no_data, same_pair, sgn, integrals in contexts:
+        X, y, nm = _block_dataset(n_data, rdm2_no_data, same_pair, sgn,
+                                  pattern, subset=subset, integrals=integrals,
+                                  use_abs=use_abs)
+        if X is None:
+            continue
+        Xs.append(X)
+        ys.append(y)
+        names = nm
+        counts.append(f"{mol}:{X.shape[0]}")
+    if not Xs:
+        return None, None, None, []
+    return np.vstack(Xs), np.concatenate(ys), names, counts
 
 
-def run_block_regression(overprovide=False, discover=False):
-    """Recover one pooled symbolic expression per PNOF5 2-RDM block.
-
-    Instead of fitting each Gamma_pqrs separately, pool all orbital pairs and
-    geometries within a block and fit a single law. The same_pair/sgn descriptors
-    come from occupations + the PNOF ansatz (cfg.PNOF_PAIRS), never from the 2-RDM.
-    With overprovide=True, extra red-herring features are added so you can see
-    whether SR discards them (a check that the law is genuinely general).
-    With discover=True, same_pair/sgn AND the orbital indices are withheld; SR gets
-    only the occupations (n_p, n_q) plus a 'sign' operator, so it must reconstruct
-    the sign rule sign(n_p-1)*sign(n_q-1) from occupations alone.
+def run_block_regression(pool=False, loose=False, use_integrals=False,
+                         pairing="pairhop", use_abs=False):
+    """Fit one pooled law per 2-RDM block cumulant Delta = Gamma - Gamma_HF, split
+    into intra (same-geminal -> PNOF5) and inter (cross -> beyond-PNOF5). Pairing
+    from cfg.PNOF_PAIRS, never the 2-RDM. pool=True concatenates cfg.POOL_MOLECULES
+    into one functional fit. loose=True drops the pairing entirely -- no same flag,
+    no intra/inter split -- and pools every occupied-orbital pair per block (only
+    occupation features n,h and sgn), to see what SR recovers with no geminal
+    information. use_integrals=True adds the NO-basis pair integrals (pp|qq),
+    (pq|qp),(pq|pq) as features vJ,vK,vL so SR can gate on them (self-emergent
+    pairing / dynamic correlation). pairing="geminal" derives the pairing by
+    diagonalizing the natural-geminal pair matrix (no sqrt-form assumption)
+    instead of the pair-hop threshold. use_abs=True fits |Delta| (form only,
+    no sgn); the sign is reapplied analytically when reconstructing. Log name
+    reflects the mode (_loose/_gem/_int/_abs).
     """
-    print("\n" + "=" * 60)
-    print("PNOF5 block regression (one pooled expression per block)")
-    if discover:
-        print("  discover mode: NO pairing/sgn/indices; features = n_p,n_q + 'sign' operator")
+    if pool:
+        pool_cfg = getattr(cfg, "POOL_MOLECULES", None)
+        if not pool_cfg:
+            raise ValueError("pool=True needs cfg.POOL_MOLECULES {molecule: PNOF_PAIRS}.")
     else:
-        print(f"  descriptors: occupations + PNOF_PAIRS ansatz (target-independent)")
-    print(f"  overprovide red-herring features: {overprovide}")
-    print("=" * 60)
+        pool_cfg = {cfg.MOLECULE: getattr(cfg, "PNOF_PAIRS", None)}
 
-    n_data, rdm2_no_data, norb = load_regression_data()
-    occ_mean = n_data.mean(0)
+    contexts = []
+    for mol, pairs in pool_cfg.items():
+        n_data, rdm2_no_data, norb = load_regression_data(molecule=mol)
+        #import glob; print("n_data_diag", np.array([np.load(f) for f in natsorted(glob.glob(f"{get_molecule_name_from_geometry(generate_atom_geometry(1.0, mol))}_calculations/*/*_occ_spin_summed_diag.npy"))]))
+        #print("n_data",n_data)
+        #print("norb",norb) 
+        #assert 0 
+        if loose:
+            s = np.where(n_data.mean(0) >= 1.0, 1.0, -1.0)
+            sgn = np.outer(s, s)
+            np.fill_diagonal(sgn, 1.0)
+            same_pair = None
+            print(f"[{mol}] LOOSE: no pairing; all occupied-orbital pairs pooled per block")
+        else:
+            if pairs is None:
+                if pairing == "geminal":
+                    pairs = _geminal_pairing(n_data, rdm2_no_data)
+                elif pairing == "entanglement":
+                    pairs = _entanglement_pairing(mol)
+                else:
+                    pairs = _pairhop_pairing(n_data, rdm2_no_data)
+                print(f"[{mol}] auto-derived PNOF_PAIRS ({pairing}): {pairs}")
+            same_pair, sgn = _orbital_pairing(n_data.mean(0), pairs)
+            active = _active_orbitals(same_pair)
+            print(f"[{mol}] active orbitals (in a geminal): {active}")
+            for p in active:
+                partners = [f"{q}(sgn{int(sgn[p, q]):+d})"
+                            for q in range(norb) if q != p and same_pair[p, q] > 0.5]
+                print(f"  orbital {p}: {', '.join(partners) if partners else '(none)'}")
+        integrals = _pair_integrals(mol) if use_integrals else None
+        contexts.append((mol, n_data, rdm2_no_data, same_pair, sgn, integrals))
 
-    print("Mean natural occupations (spin-summed, 0..2):")
-    print("  " + ", ".join(f"n{p}={occ_mean[p]:.4f}" for p in range(norb)))
-
-    if discover:
-        same_pair = sgn = None
-        nstrong = int(np.count_nonzero(occ_mean >= 1.0))
-        if nstrong <= 1:
-            print("NOTE: single geminal (<=1 strongly occupied orbital). The pairing "
-                  "is trivial, so this tests SIGN recovery only; success looks like "
-                  "sign(n_p-1)*sign(n_q-1)*sqrt(n_p*n_q) for pqpq. Genuine pairing "
-                  "discovery needs a multi-geminal molecule (e.g. LiH, H4).")
+    if loose:
+        subsets = ["all"]
     else:
-        same_pair, sgn = _orbital_pairing(occ_mean)
-        print("Same-pair partners (from occupations + ansatz, not the 2-RDM):")
-        for p in range(norb):
-            partners = [
-                f"{q}(sgn{int(sgn[p, q]):+d})"
-                for q in range(norb) if q != p and same_pair[p, q] > 0.5
-            ]
-            print(f"  orbital {p}: {', '.join(partners) if partners else '(none)'}")
+        has_intra = has_inter = False
+        for _, _, _, same_pair, _, _ in contexts:
+            off = ~np.eye(same_pair.shape[0], dtype=bool)
+            has_intra |= bool(np.any((same_pair > 0.5) & off))
+            has_inter |= bool(np.any((same_pair <= 0.5) & off))
+        subsets = [s for s, ok in (("intra", has_intra), ("inter", has_inter)) if ok]
 
-    blocks = [
-        ("pqpq", "transfer ~ sgn*sqrt(same_pair*n_p*n_q)"),
-        ("ppqq", "direct ~ (1-same_pair)*n_p*n_q; vanishes for a single geminal"),
-        ("pqqp", "exchange ~ inter-pair only; vanishes for a single geminal"),
-    ]
-    results = {}
-    for pattern, note in blocks:
-        X, y, names = _block_dataset(
-            n_data, rdm2_no_data, same_pair, sgn, pattern,
-            extra=overprovide, discover=discover,
-        )
-        print(f"\n--- block D[{pattern}] ({note}) ---")
-        print(f"    rows={X.shape[0]}, features={names}")
-        model = _fit_symbolic_regression(
-            X, y, variable_names=names,
-            extra_unary_operators=["sign"] if discover else None,
-        )
-        eq = best_equation_strings(model)[0]
-        results[pattern] = eq
-        print(f"  [{pattern}] best: {eq}")
+    blocks = [("pqpq", "transfer/L"), ("ppqq", "direct/J"), ("pqqp", "exchange/K")]
+    jobs = [(pat if sub == "all" else f"{pat}|{sub}", pat, sub, note)
+            for pat, note in blocks for sub in subsets]
 
-    outdir = f"{get_molecule_name(TEMPLATE)}_calculations"
+    outdir = "pooled_calculations" if pool \
+        else f"{get_molecule_name(TEMPLATE)}_calculations"
     os.makedirs(outdir, exist_ok=True)
-    suffix = ("_discover" if discover else "") + ("_overprovide" if overprovide else "")
-    log_path = os.path.join(outdir, f"block_equations{suffix}.log")
-    with open(log_path, "w") as f:
-        for pattern, _ in blocks:
-            f.write(f"D[{pattern}] = {results[pattern]}\n")
+    log_name = ("block_equations"
+                + ("_loose" if loose else "_gem" if pairing == "geminal"
+                   else "_ent" if pairing == "entanglement" else "")
+                + ("_int" if use_integrals else "")
+                + ("_abs" if use_abs else "") + ".log")
+    log_path = os.path.join(outdir, log_name)
+
+    def _save(results):
+        with open(log_path, "w") as f:
+            for k, _, _, _ in jobs:
+                if k in results:
+                    raw, clean = results[k]
+                    f.write(f"Delta[{k}] = {raw}\n")
+                    f.write(f"Delta_clean[{k}] = {clean}\n")
+
+    results, key, sink = {}, None, {}
+    try:
+        for key, pattern, subset, note in jobs:
+            sink.clear()
+            X, y, names, counts = _pooled_block_dataset(contexts, pattern,
+                                                        subset=subset, use_abs=use_abs)
+            if X is None:
+                continue
+            print(f"\n--- Delta[{key}] ({note}) rows={X.shape[0]} "
+                  f"({', '.join(counts)}) feats={names} ---")
+            model = _fit_symbolic_regression(X, y, variable_names=names, sink=sink)
+            raw = best_equation_strings(model)[0]
+            results[key] = (raw, _snap_equation(raw))
+            print(f"  [{key}] raw:   {raw}")
+            print(f"  [{key}] clean: {results[key][1]}")
+            _save(results)
+    except (KeyboardInterrupt, Exception) as err:
+        partial = _recover_best_equation(sink.get("model"))
+        if partial is not None and key is not None and key not in results:
+            results[key] = (partial, _snap_equation(partial))
+        _save(results)
+        print(f"\nInterrupted ({type(err).__name__}); saved {len(results)} "
+              f"block(s) to {log_path}")
+        raise
     print(f"\nWrote {log_path}")
     return results
 
-
-def _canonicalize_equation(eq_str, names):
-    """Reduce an SR equation with the exact identities its features obey, so the
-    printed law drops meaningless artifacts without changing any prediction:
-      eq_xy**k -> eq_xy   (coincidence flags are 0/1, hence idempotent)
-      s_x**even -> 1, s_x**odd -> s_x, 1/s_x -> s_x   (per-index signs are +-1)
-    These hold on every row, so the value is untouched; only the surface form
-    shrinks. Conditional identities (e.g. n_r == n_p behind the gate) are NOT
-    applied, since they only hold on the support, not globally.
-    """
-    syms = {nm: sp.Symbol(nm, real=True) for nm in names}
-    expr = sp.sympify(eq_str, locals=syms)
-    delta = {syms[nm] for nm in names if nm.startswith("eq_")}
-    sign = {syms[nm] for nm in names if nm.startswith("s_")}
-
-    def _is_reducible(e):
-        return e.is_Pow and (
-            (e.base in delta and e.exp.is_number and e.exp.is_positive)
-            or (e.base in sign and e.exp.is_integer)
-        )
-
-    def _reduce(e):
-        if e.base in delta:
-            return e.base
-        return e.base if int(e.exp) % 2 else sp.Integer(1)
-
-    expr = sp.expand_power_base(expr, force=True)
-    expr = expr.replace(_is_reducible, _reduce)
-    expr = sp.powsimp(expr, force=True)
-    return str(expr)
-
-
-def run_full_tensor_regression(discover=False):
-    """Fit ONE symbolic expression for the entire 2-RDM (all p,q,r,s).
-
-    Generalizes run_block_regression: instead of one pooled law per block, pool
-    every index tuple AND geometry and give SR the index-coincidence flags, so a
-    single delta-gated expression reproduces the whole Gamma_pqrs. Loewdin-Shull
-    guarantees this closed form exists and is exact for a 2-electron system (H2).
-    With discover=True the per-index sign features are withheld and a 'sign'
-    operator is supplied, so SR must reconstruct the Loewdin-Shull sign from the
-    occupations (sign(n_p-1)*sign(n_q-1)) rather than being handed it.
-    """
-    print("\n" + "=" * 60)
-    print("Full-tensor regression (ONE expression for all of Gamma_pqrs)")
-    if discover:
-        print("  discover mode: NO sign features; features = occupations + coincidence flags")
-        print("  operators: + - * / sqrt sign (SR must rebuild the sign from occupations)")
-    else:
-        print("  features: occupations + coincidence flags + per-index signs")
-        print("  operators: + - * / sqrt")
-    print("=" * 60)
-
-    n_data, rdm2_no_data, norb = load_regression_data()
-    occ_mean = n_data.mean(0)
-    print("Mean natural occupations (spin-summed, 0..2):")
-    print("  " + ", ".join(f"n{p}={occ_mean[p]:.4f}" for p in range(norb)))
-    if discover:
-        nstrong = int(np.count_nonzero(occ_mean >= 1.0))
-        if nstrong <= 1:
-            print("NOTE: single geminal (<=1 strongly occupied orbital), so this tests "
-                  "SIGN recovery only; success looks like "
-                  "sign(n_p-1)*sign(n_q-1)*sqrt(n_p*n_q) on the transfer support.")
-
-    X, y, names, weights = _full_tensor_dataset(n_data, rdm2_no_data, occ_mean,
-                                                discover=discover)
-    nnz = int((np.abs(y) > 1e-8).sum())
-    print(f"\nPooled {X.shape[0]} rows over all index tuples x geometries "
-          f"({nnz} nonzero; weights balance the structurally-zero majority)")
-    print(f"    features = {names}")
-
-    model = _fit_symbolic_regression(
-        X, y, variable_names=names,
-        binary_operators=["+", "-", "*", "/"],
-        extra_unary_operators=["sign"] if discover else None,
-        weights=weights,
-    )
-    eq = best_equation_strings(model)[0]
-    eq = _canonicalize_equation(eq, names)
-    print(f"\n[full tensor] best: {eq}")
-
-    outdir = f"{get_molecule_name(TEMPLATE)}_calculations"
-    os.makedirs(outdir, exist_ok=True)
-    log_path = os.path.join(outdir, "full_tensor_equation.log")
-    with open(log_path, "w") as f:
-        f.write(f"Gamma[p,q,r,s] = {eq}\n")
-    print(f"Wrote {log_path}")
-    return eq
