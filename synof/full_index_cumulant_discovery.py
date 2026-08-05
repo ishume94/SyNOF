@@ -1,0 +1,1301 @@
+"""Label-free, full-index symbolic rediscovery of the H2 cumulant.
+
+The experiment deliberately gives one ordinary scalar PySR tree only local
+occupation values, individual orbital phase roles, and the six primitive
+Kronecker equalities of ``(i,j,k,l)``.  It does not provide J/K/L selectors,
+block masks, canonical pairs, ``same_pair``, a pair-product sign, holes, or
+preassembled occupation products.
+
+Every ordered non-all-equal tensor tuple is fitted independently.  The
+all-equal ``p=q`` cumulant remains outside this learned component, matching the
+block-recovery convention used elsewhere in the repository.
+"""
+
+from datetime import datetime, timezone
+from itertools import islice, permutations
+from contextlib import contextmanager
+import hashlib
+import json
+import math
+import os
+import signal
+import shutil
+import time
+
+import numpy as np
+import sympy as sp
+
+from synof import config as cfg
+from synof.index_discovery import (
+    _index_tuples,
+    _kronecker_features,
+    evaluate_index_expression,
+    geometry_train_test_rows,
+)
+from synof.regression import (
+    _fit_symbolic_regression,
+    _get_pysr_settings,
+    _recover_best_equation,
+    _snap_equation,
+    check_rdm2_symmetry,
+    hf_rdm2,
+    load_regression_data,
+)
+from synof.template import TEMPLATE
+from synof.utils import get_calculation_name
+
+
+FULL_INDEX_FEATURE_NAMES = (
+    "n_i", "n_j", "n_k", "n_l",
+    "s_i", "s_j", "s_k", "s_l",
+    "d_ij", "d_ik", "d_il", "d_jk", "d_jl", "d_kl",
+)
+
+# These are used only after a learned expression has been frozen.  Neither
+# expression is supplied to PySR, the weights, or model selection.
+H2_OFFDIAGONAL_REFERENCE = (
+    "-2*n_i*n_k*d_ij*d_kl + n_i*n_j*d_il*d_jk "
+    "+ s_i*s_j*sqrt(n_i*n_j)*d_ik*d_jl"
+)
+H2_GUARDED_REFERENCE = (
+    "-2*n_i*n_k*d_ij*d_kl*(1-d_ik) "
+    "+ n_i*n_j*d_il*d_jk*(1-d_ij) "
+    "+ s_i*s_j*sqrt(n_i*n_j)*d_ik*d_jl*(1-d_ij)"
+)
+POSTFIT_TOPOLOGY_INTERPRETATION = {
+    "0011": "J: (i,i,k,k)",
+    "0110": "K: (i,j,j,i)",
+    "0101": "L: (i,j,i,j)",
+}
+
+
+class _SearchTerminated(KeyboardInterrupt):
+    """Raised when a scheduler sends SIGTERM during the PySR search."""
+
+
+@contextmanager
+def _capture_search_sigterm():
+    """Convert catchable scheduler termination into a savable interruption."""
+    def raise_interruption(signum, frame):
+        del signum, frame
+        raise _SearchTerminated("PySR search received SIGTERM")
+
+    try:
+        previous = signal.getsignal(signal.SIGTERM)
+        signal.signal(signal.SIGTERM, raise_interruption)
+    except (AttributeError, ValueError):
+        # Signal handlers can only be installed in the main Python thread.
+        yield
+        return
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+
+
+def _data_fingerprint(n_data, rdm2_no_data):
+    """Hash ordered regression inputs so saved splits cannot be replayed wrong."""
+    digest = hashlib.sha256()
+    for value in (n_data, rdm2_no_data):
+        array = np.ascontiguousarray(value)
+        digest.update(str(array.shape).encode("ascii"))
+        digest.update(array.dtype.str.encode("ascii"))
+        digest.update(array.tobytes())
+    return digest.hexdigest()
+
+
+def _json_number(value):
+    """Represent non-finite PySR diagnostics as explicit JSON strings."""
+    number = float(value)
+    if np.isfinite(number):
+        return number
+    if np.isnan(number):
+        return "NaN"
+    return "Infinity" if number > 0.0 else "-Infinity"
+
+
+def equality_signature(indices):
+    """Restricted-growth label for an index tuple, independent of its values."""
+    mapping = {}
+    labels = []
+    for value in map(int, indices):
+        if value not in mapping:
+            mapping[value] = len(mapping)
+        labels.append(str(mapping[value]))
+    return "".join(labels)
+
+
+def derive_h2_orbital_roles(n_data, training_geometries, threshold=1.0):
+    """Derive individual strong/weak phase roles from training occupations.
+
+    ``s_a=+1`` marks the single strongly occupied natural orbital and ``-1``
+    marks the weak orbitals.  Returning individual roles, rather than their
+    pair product, leaves PySR to discover the required sign multiplication.
+    """
+    n_data = np.asarray(n_data, dtype=float)
+    if n_data.ndim != 2:
+        raise ValueError("n_data must have shape (n_geometries,norb)")
+    train = np.asarray(training_geometries, dtype=int)
+    if train.ndim != 1 or not len(train):
+        raise ValueError("training_geometries must be a non-empty 1-D array")
+    if np.min(train) < 0 or np.max(train) >= len(n_data):
+        raise ValueError("training geometry index lies outside n_data")
+    if not np.isfinite(threshold):
+        raise ValueError("role threshold must be finite")
+
+    mean_occupations = n_data[train].mean(axis=0)
+    roles = np.where(mean_occupations >= float(threshold), 1.0, -1.0)
+    n_strong = int(np.count_nonzero(roles > 0.0))
+    if n_strong != 1:
+        raise ValueError(
+            "The H2 phase-role convention requires exactly one strongly "
+            f"occupied orbital in the training split; found {n_strong}."
+        )
+    return roles, mean_occupations
+
+
+def _offdiagonal_index_table(norb):
+    if not isinstance(norb, (int, np.integer)) or int(norb) < 4:
+        raise ValueError(
+            "Full H2 index rediscovery requires at least four orbitals so all "
+            "14 non-all-equal equality partitions are represented."
+        )
+    indices = _index_tuples(int(norb))
+    all_equal = np.all(indices == indices[:, :1], axis=1)
+    return indices[~all_equal]
+
+
+def build_full_index_features(n_per_spin, orbital_roles, indices):
+    """Build local occupation/role/delta rows in geometry-major order."""
+    n_per_spin = np.asarray(n_per_spin, dtype=float)
+    orbital_roles = np.asarray(orbital_roles, dtype=float)
+    indices = np.asarray(indices, dtype=int)
+    if n_per_spin.ndim != 2:
+        raise ValueError("n_per_spin must have shape (n_geometries,norb)")
+    n_geometry, norb = n_per_spin.shape
+    if orbital_roles.shape != (norb,):
+        raise ValueError(
+            f"orbital_roles has shape {orbital_roles.shape}; expected {(norb,)}"
+        )
+    if not np.all(np.isin(orbital_roles, (-1.0, 1.0))):
+        raise ValueError("orbital_roles must contain only -1 and +1")
+    if indices.ndim != 2 or indices.shape[1] != 4:
+        raise ValueError("indices must have shape (n_index_rows,4)")
+    if np.min(indices) < 0 or np.max(indices) >= norb:
+        raise ValueError("tensor index lies outside the orbital space")
+
+    n_index = len(indices)
+    occupations = n_per_spin[:, indices]
+    roles = np.broadcast_to(
+        orbital_roles[indices][None, :, :], (n_geometry, n_index, 4)
+    )
+    deltas = _kronecker_features(indices)
+    delta_rows = np.broadcast_to(
+        deltas[None, :, :], (n_geometry, n_index, 6)
+    )
+    return np.concatenate((occupations, roles, delta_rows), axis=2).reshape(
+        n_geometry * n_index, len(FULL_INDEX_FEATURE_NAMES)
+    )
+
+
+def build_full_index_h2_cumulant_dataset(
+        n_data, rdm2_no_data, orbital_roles):
+    """Pool every ordered non-all-equal H2 cumulant element into one dataset."""
+    n_data = np.asarray(n_data, dtype=float)
+    rdm2_no_data = np.asarray(rdm2_no_data, dtype=float)
+    if n_data.ndim != 2:
+        raise ValueError("n_data must have shape (n_geometries,norb)")
+    n_geometry, norb = n_data.shape
+    expected = (n_geometry, norb, norb, norb, norb)
+    if rdm2_no_data.shape != expected:
+        raise ValueError(
+            f"rdm2_no_data has shape {rdm2_no_data.shape}; expected {expected}"
+        )
+    if not np.all(np.isfinite(n_data)) or not np.all(np.isfinite(rdm2_no_data)):
+        raise ValueError("occupations and 2-RDM targets must be finite")
+    electron_counts = n_data.sum(axis=1)
+    if np.max(np.abs(electron_counts - 2.0)) > 1e-6:
+        raise ValueError(
+            "Full-index H2 rediscovery requires a two-electron dataset; "
+            f"electron counts range from {electron_counts.min():.8f} to "
+            f"{electron_counts.max():.8f}."
+        )
+
+    n = 0.5 * n_data
+    if np.min(n) < -1e-10 or np.max(n) > 1.0 + 1e-10:
+        raise ValueError("per-spin occupations must lie in [0,1]")
+    indices = _offdiagonal_index_table(norb)
+    X = build_full_index_features(n, orbital_roles, indices)
+    delta_tensor = 0.5 * (rdm2_no_data - hf_rdm2(n_data))
+    target_by_geometry = delta_tensor[
+        :, indices[:, 0], indices[:, 1], indices[:, 2], indices[:, 3]
+    ]
+    y = target_by_geometry.reshape(-1)
+
+    signatures_by_index = np.asarray(
+        [equality_signature(row) for row in indices], dtype="<U4"
+    )
+    metadata = {
+        "geometry_index": np.repeat(np.arange(n_geometry), len(indices)),
+        "tensor_index": np.tile(indices, (n_geometry, 1)),
+        "equality_signature": np.tile(signatures_by_index, n_geometry),
+        "index_table": indices,
+        "index_deltas": _kronecker_features(indices),
+        "signature_by_index": signatures_by_index,
+    }
+    return X, y, list(FULL_INDEX_FEATURE_NAMES), metadata
+
+
+def topology_balanced_weights(signatures):
+    """Give every observed equality partition equal total loss weight."""
+    signatures = np.asarray(signatures, dtype=str)
+    if signatures.ndim != 1 or not len(signatures):
+        raise ValueError("signatures must be a non-empty 1-D array")
+    labels, inverse, counts = np.unique(
+        signatures, return_inverse=True, return_counts=True
+    )
+    weights = len(signatures) / (len(labels) * counts[inverse].astype(float))
+    return weights
+
+
+def _array_metrics(prediction, target, weights=None):
+    prediction = np.asarray(prediction, dtype=float)
+    target = np.asarray(target, dtype=float)
+    if prediction.shape != target.shape or prediction.ndim != 1:
+        raise ValueError("prediction and target must be equal-length 1-D arrays")
+    if weights is None:
+        weights = np.ones(len(target), dtype=float)
+    else:
+        weights = np.asarray(weights, dtype=float)
+        if weights.shape != target.shape or np.any(weights < 0.0):
+            raise ValueError("weights must be nonnegative and match target")
+    norm = float(np.sum(weights))
+    if norm <= 0.0:
+        raise ValueError("metric weights must have positive total mass")
+    error = prediction - target
+    mae = float(np.sum(weights * np.abs(error)) / norm)
+    rmse = float(np.sqrt(np.sum(weights * error * error) / norm))
+    target_rms = float(np.sqrt(np.sum(weights * target * target) / norm))
+    return {
+        "mae": mae,
+        "rmse": rmse,
+        "max_abs_error": float(np.max(np.abs(error))),
+        "target_rms": target_rms,
+        "normalized_rmse": rmse / max(target_rms, 1e-15),
+    }
+
+
+def _metric_bundle(prediction, target, signatures, rows):
+    rows = np.asarray(rows, dtype=int)
+    selected_signatures = np.asarray(signatures)[rows]
+    weights = topology_balanced_weights(selected_signatures)
+    result = {
+        "unweighted": _array_metrics(prediction[rows], target[rows]),
+        "topology_balanced": _array_metrics(
+            prediction[rows], target[rows], weights=weights
+        ),
+        "by_equality_signature": {},
+    }
+    for signature in sorted(set(selected_signatures)):
+        local = rows[selected_signatures == signature]
+        result["by_equality_signature"][signature] = _array_metrics(
+            prediction[local], target[local]
+        )
+    return result
+
+
+def _topology_support_audit(
+        prediction, target, signatures, rows, tolerance=1e-8):
+    rows = np.asarray(rows, dtype=int)
+    signatures = np.asarray(signatures, dtype=str)
+    records = {}
+    target_active = []
+    predicted_active = []
+    for signature in sorted(set(signatures[rows])):
+        selected = rows[signatures[rows] == signature]
+        target_max = float(np.max(np.abs(target[selected])))
+        prediction_max = float(np.max(np.abs(prediction[selected])))
+        is_target_active = target_max > tolerance
+        is_predicted_active = prediction_max > tolerance
+        target_active.append(is_target_active)
+        predicted_active.append(is_predicted_active)
+        records[signature] = {
+            "rows": int(len(selected)),
+            "target_rms": float(np.sqrt(np.mean(target[selected] ** 2))),
+            "target_max_abs": target_max,
+            "prediction_rms": float(
+                np.sqrt(np.mean(prediction[selected] ** 2))
+            ),
+            "prediction_max_abs": prediction_max,
+            "target_active": bool(is_target_active),
+            "predicted_active": bool(is_predicted_active),
+            "metrics": _array_metrics(prediction[selected], target[selected]),
+        }
+    truth = np.asarray(target_active, dtype=bool)
+    found = np.asarray(predicted_active, dtype=bool)
+    true_positive = int(np.count_nonzero(truth & found))
+    false_positive = int(np.count_nonzero(~truth & found))
+    false_negative = int(np.count_nonzero(truth & ~found))
+    precision = true_positive / max(true_positive + false_positive, 1)
+    recall = true_positive / max(true_positive + false_negative, 1)
+    return {
+        "tolerance": float(tolerance),
+        "patterns": records,
+        "support": {
+            "true_positive": true_positive,
+            "false_positive": false_positive,
+            "false_negative": false_negative,
+            "precision": float(precision),
+            "recall": float(recall),
+            "f1": float(
+                2.0 * precision * recall / max(precision + recall, 1e-15)
+            ),
+        },
+    }
+
+
+def scatter_offdiagonal_predictions(
+        prediction, metadata, n_geometry, norb, fill_value=0.0):
+    """Scatter independently evaluated rows; no tensor-equivalent copying."""
+    prediction = np.asarray(prediction, dtype=float)
+    geometry = np.asarray(metadata["geometry_index"], dtype=int)
+    tensor_index = np.asarray(metadata["tensor_index"], dtype=int)
+    if prediction.shape != (len(geometry),):
+        raise ValueError("prediction length does not match row metadata")
+    tensor = np.full(
+        (n_geometry, norb, norb, norb, norb), float(fill_value), dtype=float
+    )
+    tensor[
+        geometry,
+        tensor_index[:, 0], tensor_index[:, 1],
+        tensor_index[:, 2], tensor_index[:, 3],
+    ] = prediction
+    return tensor
+
+
+def reconstruct_hybrid_gamma(
+        prediction, metadata, n_data, rdm2_no_data):
+    """Use learned rows everywhere except the externally retained diagonal."""
+    n_data = np.asarray(n_data, dtype=float)
+    rdm2_no_data = np.asarray(rdm2_no_data, dtype=float)
+    n_geometry, norb = n_data.shape
+    delta_target = 0.5 * (rdm2_no_data - hf_rdm2(n_data))
+    delta_prediction = delta_target.copy()
+    geometry = np.asarray(metadata["geometry_index"], dtype=int)
+    tensor_index = np.asarray(metadata["tensor_index"], dtype=int)
+    delta_prediction[
+        geometry,
+        tensor_index[:, 0], tensor_index[:, 1],
+        tensor_index[:, 2], tensor_index[:, 3],
+    ] = prediction
+    gamma_prediction = hf_rdm2(n_data) + 2.0 * delta_prediction
+    if gamma_prediction.shape != (n_geometry, norb, norb, norb, norb):
+        raise AssertionError("hybrid reconstruction produced the wrong shape")
+    return delta_prediction, gamma_prediction
+
+
+def _tensor_diagnostics(gamma_prediction, gamma_target, n_data, tolerance):
+    D = 0.5 * np.asarray(gamma_prediction, dtype=float)
+    D_target = 0.5 * np.asarray(gamma_target, dtype=float)
+    electron_counts = np.asarray(n_data, dtype=float).sum(axis=1)
+    trace_target = 0.5 * electron_counts * (electron_counts - 1.0)
+    trace = np.einsum("giijj->g", D)
+    contraction = np.einsum("gpqrr->gpq", D)
+    n = 0.5 * np.asarray(n_data, dtype=float)
+    contraction_target = (
+        (electron_counts[:, None, None] - 1.0)
+        * n[:, :, None]
+        * np.eye(n.shape[1])[None, :, :]
+    )
+    symmetry_ok, symmetry = check_rdm2_symmetry(gamma_prediction)
+    return {
+        "pair_normalized_trace": {
+            "normalization": "N(N-1)/2",
+            "max_abs_error": float(np.max(np.abs(trace - trace_target))),
+            "mean_abs_error": float(np.mean(np.abs(trace - trace_target))),
+            "failures": int(np.count_nonzero(
+                np.abs(trace - trace_target) > tolerance
+            )),
+        },
+        "pair_normalized_contraction": {
+            "max_abs_error": float(np.max(np.abs(
+                contraction - contraction_target
+            ))),
+        },
+        "tensor_symmetry": {
+            "passed": bool(symmetry_ok),
+            "pair_swap_max_abs": float(symmetry["pair_swap"]),
+            "pair_exchange_max_abs": float(symmetry["pair_exchange"]),
+        },
+        "gamma_frobenius": {
+            "mean": float(np.mean(np.sqrt(np.sum(
+                (gamma_prediction - gamma_target) ** 2,
+                axis=(1, 2, 3, 4),
+            )))),
+            "max": float(np.max(np.sqrt(np.sum(
+                (gamma_prediction - gamma_target) ** 2,
+                axis=(1, 2, 3, 4),
+            )))),
+        },
+        "target_pair_normalized_trace_max_abs_error": float(np.max(np.abs(
+            np.einsum("giijj->g", D_target) - trace_target
+        ))),
+    }
+
+
+def _prediction_symmetry_audit(prediction, metadata, n_geometry, norb):
+    tensor = scatter_offdiagonal_predictions(
+        prediction, metadata, n_geometry, norb, fill_value=0.0
+    )
+    return {
+        "simultaneous_pair_swap_max_abs": float(np.max(np.abs(
+            tensor - tensor.transpose(0, 2, 1, 4, 3)
+        ))),
+        "pair_exchange_max_abs": float(np.max(np.abs(
+            tensor - tensor.transpose(0, 3, 4, 1, 2)
+        ))),
+        "policy": (
+            "all permitted tuples were predicted independently; no equivalent "
+            "slots were copied or symmetrized"
+        ),
+    }
+
+
+def _permutation_equivariance_audit(
+        expression, n_data, orbital_roles, metadata, test_geometries):
+    n_data = np.asarray(n_data, dtype=float)
+    roles = np.asarray(orbital_roles, dtype=float)
+    test = np.asarray(test_geometries, dtype=int)
+    indices = np.asarray(metadata["index_table"], dtype=int)
+    norb = n_data.shape[1]
+    max_permutations = math.factorial(norb) if norb <= 6 else 120
+    permutation_rows = list(islice(permutations(range(norb)), max_permutations))
+
+    original_X = build_full_index_features(0.5 * n_data, roles, indices)
+    original = evaluate_index_expression(
+        expression, original_X, FULL_INDEX_FEATURE_NAMES
+    )
+    original_tensor = scatter_offdiagonal_predictions(
+        original, metadata, len(n_data), norb, fill_value=0.0
+    )
+    maximum = 0.0
+    for permutation in permutation_rows:
+        order = np.asarray(permutation, dtype=int)
+        permuted_X = build_full_index_features(
+            0.5 * n_data[test][:, order], roles[order], indices
+        )
+        permuted_prediction = evaluate_index_expression(
+            expression, permuted_X, FULL_INDEX_FEATURE_NAMES
+        ).reshape(len(test), len(indices))
+        mapped = order[indices]
+        expected = original_tensor[test][
+            :, mapped[:, 0], mapped[:, 1], mapped[:, 2], mapped[:, 3]
+        ]
+        maximum = max(
+            maximum,
+            float(np.max(np.abs(permuted_prediction - expected))),
+        )
+    return {
+        "permutations_tested": int(len(permutation_rows)),
+        "exhaustive": bool(norb <= 6),
+        "max_abs_error": float(maximum),
+    }
+
+
+def _symbolic_difference(expression, reference):
+    symbols = {name: sp.Symbol(name) for name in FULL_INDEX_FEATURE_NAMES}
+    try:
+        difference = sp.simplify(
+            sp.sympify(str(expression), locals=symbols)
+            - sp.sympify(str(reference), locals=symbols)
+        )
+        text = str(difference)
+        return {
+            "unconstrained_symbolic_equal": bool(difference == 0),
+            "simplified_difference": text[:4000],
+            "truncated": len(text) > 4000,
+        }
+    except Exception as exc:
+        return {
+            "unconstrained_symbolic_equal": False,
+            "simplification_error": f"{type(exc).__name__}: {exc}",
+        }
+
+
+def _postfit_reference_certification(
+        expression, X, y, metadata, rows, orbital_roles, seed):
+    """Consult the known H2 law only after ``expression`` is frozen."""
+    reference = evaluate_index_expression(
+        H2_OFFDIAGONAL_REFERENCE, X, FULL_INDEX_FEATURE_NAMES
+    )
+    learned = evaluate_index_expression(
+        expression, X, FULL_INDEX_FEATURE_NAMES
+    )
+    indices = np.asarray(metadata["index_table"], dtype=int)
+    norb = len(orbital_roles)
+    rng = np.random.default_rng(int(seed) + 104729)
+    synthetic_n = rng.uniform(0.02, 0.98, size=(128, norb))
+    synthetic_X = build_full_index_features(
+        synthetic_n, orbital_roles, indices
+    )
+    synthetic_reference = evaluate_index_expression(
+        H2_OFFDIAGONAL_REFERENCE, synthetic_X, FULL_INDEX_FEATURE_NAMES
+    )
+    synthetic_learned = evaluate_index_expression(
+        expression, synthetic_X, FULL_INDEX_FEATURE_NAMES
+    )
+    return {
+        "timing_policy": (
+            "the analytical law was evaluated only after the PySR expression "
+            "was selected and frozen"
+        ),
+        "reference_expression": H2_OFFDIAGONAL_REFERENCE,
+        "guarded_not_identifiable_expression": H2_GUARDED_REFERENCE,
+        "physical_target_vs_reference": _metric_bundle(
+            reference, y, metadata["equality_signature"], rows["full"]
+        ),
+        "learned_vs_reference": {
+            split_name: _array_metrics(
+                learned[split_rows], reference[split_rows]
+            )
+            for split_name, split_rows in rows.items()
+        },
+        "synthetic_independent_occupations": {
+            "physical": False,
+            "purpose": (
+                "post-fit algebraic stress test away from the H2 sum(n)=1 "
+                "manifold; it is not training data or a physical RDM set"
+            ),
+            "samples": int(len(synthetic_n)),
+            "metrics": _array_metrics(
+                synthetic_learned, synthetic_reference
+            ),
+        },
+        "symbolic_comparison": _symbolic_difference(
+            expression, H2_OFFDIAGONAL_REFERENCE
+        ),
+        "topology_interpretation_added_postfit": (
+            POSTFIT_TOPOLOGY_INTERPRETATION
+        ),
+    }
+
+
+def _effective_pysr_settings():
+    settings = _get_pysr_settings()
+    overrides = {
+        "model_selection": str(getattr(
+            cfg, "FULL_INDEX_MODEL_SELECTION", "accuracy"
+        )),
+        "elementwise_loss": str(getattr(
+            cfg, "FULL_INDEX_ELEMENTWISE_LOSS", "L2DistLoss()"
+        )),
+        "early_stop_condition": getattr(
+            cfg, "FULL_INDEX_EARLY_STOP_CONDITION", None
+        ),
+    }
+    settings.update(overrides)
+    settings["maxsize"] = int(getattr(cfg, "FULL_INDEX_MAXSIZE", 40))
+    settings["binary_operators"] = list(getattr(
+        cfg, "FULL_INDEX_BINARY_OPERATORS", ["+", "-", "*"]
+    ))
+    settings["unary_operators"] = list(getattr(
+        cfg, "FULL_INDEX_UNARY_OPERATORS", ["sqrt"]
+    ))
+    if settings["maxsize"] < 30:
+        raise ValueError(
+            "FULL_INDEX_MAXSIZE must be at least 30; the exact unguarded H2 "
+            "tree is already about size 30."
+        )
+    if settings["select_k_features"] is not None:
+        raise ValueError(
+            "SELECT_K_FEATURES must be None for full rediscovery; automatic "
+            "feature removal could discard a required primitive input."
+        )
+    if "sqrt" not in settings["unary_operators"]:
+        raise ValueError("FULL_INDEX_UNARY_OPERATORS must include 'sqrt'")
+    required_binary = {"+", "-", "*"}
+    if not required_binary.issubset(settings["binary_operators"]):
+        raise ValueError(
+            "FULL_INDEX_BINARY_OPERATORS must include '+', '-', and '*'"
+        )
+    return settings, overrides
+
+
+def _write_results(outdir, payload):
+    os.makedirs(outdir, exist_ok=True)
+    json_path = os.path.join(outdir, "full_index_cumulant_results.json")
+    temporary = f"{json_path}.tmp"
+    with open(temporary, "w") as handle:
+        json.dump(payload, handle, indent=2, sort_keys=True, allow_nan=False)
+    os.replace(temporary, json_path)
+
+    equation_path = os.path.join(outdir, "full_index_cumulant_equation.log")
+    with open(equation_path, "w") as handle:
+        handle.write(f"status = {payload['status']}\n")
+        handle.write("PySR_settings_source = config.py + FULL_INDEX_*\n")
+        for key, value in payload.get("pysr_settings", {}).items():
+            handle.write(f"PySR[{key}] = {value}\n")
+        result = payload.get("expression")
+        if result is not None:
+            handle.write(
+                f"Delta_full_index_raw = {result['raw']['expression']}\n"
+            )
+            handle.write(
+                f"Delta_full_index_clean = {result['clean']['expression']}\n"
+            )
+            for variant in ("raw", "clean"):
+                metrics = result[variant]["test"]["unweighted"]
+                handle.write(
+                    f"{variant}_test_mae = {metrics['mae']}\n"
+                    f"{variant}_test_normalized_rmse = "
+                    f"{metrics['normalized_rmse']}\n"
+                    f"{variant}_test_max_abs_error = "
+                    f"{metrics['max_abs_error']}\n"
+                )
+                postprocessing = payload.get("postprocessing") or {}
+                energy = postprocessing.get(variant, {}).get("energy", {})
+                if "mean_absolute_error_hartree" in energy:
+                    handle.write(
+                        f"{variant}_mean_energy_abs_error_hartree = "
+                        f"{energy['mean_absolute_error_hartree']}\n"
+                        f"{variant}_max_energy_abs_error_hartree = "
+                        f"{energy['max_absolute_error_hartree']}\n"
+                    )
+                plots = postprocessing.get(variant, {}).get("plots", {})
+                for plot_name, plot_path in plots.items():
+                    handle.write(
+                        f"{variant}_{plot_name}_plot = {plot_path}\n"
+                    )
+        partial = payload.get("partial_expression")
+        if partial is not None:
+            handle.write(f"Delta_full_index_partial = {partial}\n")
+
+    timing_path = os.path.join(outdir, "full_index_cumulant_timing.log")
+    with open(timing_path, "w") as handle:
+        handle.write(f"status = {payload['status']}\n")
+        handle.write(f"started_at_utc = {payload.get('started_at_utc')}\n")
+        handle.write(f"finished_at_utc = {payload.get('finished_at_utc')}\n")
+        handle.write(f"elapsed_seconds = {payload.get('elapsed_seconds')}\n")
+    return json_path, equation_path, timing_path
+
+
+def _save_pareto_front(model, outdir, run_directory):
+    pareto_path = os.path.join(outdir, "pysr_pareto.csv")
+    records = []
+    try:
+        equations = model.equations_
+        if isinstance(equations, list):
+            equations = equations[0]
+        equations.to_csv(pareto_path, index=False)
+        for _, row in equations.iterrows():
+            record = {}
+            for key in (
+                "complexity", "loss", "score", "equation", "sympy_format"
+            ):
+                if key in row:
+                    value = row[key]
+                    if key in {"complexity"}:
+                        value = int(value)
+                    elif key in {"loss", "score"}:
+                        value = _json_number(value)
+                    else:
+                        value = str(value)
+                    record[key] = value
+            records.append(record)
+    except Exception:
+        pareto_path = None
+
+    hall_path = os.path.join(outdir, "pysr_hall_of_fame.csv")
+    source = (
+        os.path.join(run_directory, "hall_of_fame.csv")
+        if run_directory is not None else None
+    )
+    if source is not None and not os.path.isfile(source):
+        backup = f"{source}.bak"
+        source = backup if os.path.isfile(backup) else None
+    if source is not None:
+        shutil.copy2(source, hall_path)
+    else:
+        hall_path = None
+    return pareto_path, hall_path, records
+
+
+def _model_run_directory(model):
+    if model is None:
+        return None
+    output_directory = getattr(model, "output_directory_", None)
+    run_id = getattr(model, "run_id_", None)
+    if output_directory is None or run_id is None:
+        return None
+    return os.path.join(str(output_directory), str(run_id))
+
+
+def _best_model_record(model):
+    row = model.get_best()
+    raw = str(row["sympy_format"] if "sympy_format" in row else row["equation"])
+    record = {
+        "raw": raw,
+        "backend_equation": str(row["equation"]),
+    }
+    for key in ("complexity", "loss", "score"):
+        if key in row:
+            record[key] = (
+                int(row[key]) if key == "complexity"
+                else _json_number(row[key])
+            )
+    return record
+
+
+def _plot_topology_predictions(
+        prediction, target, signatures, rows, path, title):
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    rows = np.asarray(rows, dtype=int)
+    signatures = np.asarray(signatures, dtype=str)
+    labels = sorted(set(signatures[rows]))
+    fig, axes = plt.subplots(4, 4, figsize=(13, 12))
+    for axis in axes.flat:
+        axis.set_visible(False)
+    for axis, signature in zip(axes.flat, labels):
+        axis.set_visible(True)
+        selected = rows[signatures[rows] == signature]
+        axis.scatter(target[selected], prediction[selected], s=7, alpha=0.55)
+        values = np.concatenate((target[selected], prediction[selected]))
+        lo, hi = float(values.min()), float(values.max())
+        if hi == lo:
+            lo, hi = lo - 1e-12, hi + 1e-12
+        axis.plot([lo, hi], [lo, hi], "k--", linewidth=0.7)
+        interpretation = POSTFIT_TOPOLOGY_INTERPRETATION.get(signature)
+        label = (
+            signature if interpretation is None
+            else f"{signature} ({interpretation.split(':', 1)[0]})"
+        )
+        axis.set_title(label)
+        axis.set_xlabel("target Delta")
+        axis.set_ylabel("predicted Delta")
+    fig.suptitle(title)
+    fig.tight_layout()
+    fig.savefig(path, dpi=220)
+    plt.close(fig)
+
+
+def _plot_energy(R, E_reference, E_prediction, path, variant):
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    order = np.argsort(R)
+    R = np.asarray(R)[order]
+    E_reference = np.asarray(E_reference)[order]
+    E_prediction = np.asarray(E_prediction)[order]
+    fig, axes = plt.subplots(
+        2, 1, figsize=(7.2, 7.0), sharex=True,
+        gridspec_kw={"height_ratios": [2.2, 1.0]},
+    )
+    axes[0].plot(R, E_reference, "k-", label="FCI")
+    axes[0].plot(R, E_prediction, "C0--", label=f"full-index {variant}")
+    axes[0].set_ylabel("Energy (Hartree)")
+    axes[0].legend()
+    axes[0].set_title("H2 hybrid-diagonal 2-RDM energy")
+    axes[1].plot(R, 1000.0 * (E_prediction - E_reference), "C3-")
+    axes[1].axhline(0.0, color="k", linewidth=0.7)
+    axes[1].set_xlabel("R (Angstrom)")
+    axes[1].set_ylabel("error (mHa)")
+    fig.tight_layout()
+    fig.savefig(path, dpi=240)
+    plt.close(fig)
+
+
+def _postprocess_variant(
+        variant, expression, X, y, metadata, rows, n_data, rdm2_no_data,
+        orbital_roles, molecule, basis, outdir, seed, tolerance):
+    prediction = evaluate_index_expression(
+        expression, X, FULL_INDEX_FEATURE_NAMES
+    )
+    n_geometry, norb = n_data.shape
+    delta_prediction, gamma_prediction = reconstruct_hybrid_gamma(
+        prediction, metadata, n_data, rdm2_no_data
+    )
+    delta_path = os.path.join(outdir, f"Delta_pred_{variant}.npy")
+    gamma_path = os.path.join(outdir, f"Gamma_pred_hybrid_{variant}.npy")
+    np.save(delta_path, delta_prediction)
+    np.save(gamma_path, gamma_prediction)
+
+    plots_dir = os.path.join(outdir, "plots")
+    os.makedirs(plots_dir, exist_ok=True)
+    topology_plot = os.path.join(
+        plots_dir, f"topology_predictions_{variant}.png"
+    )
+    _plot_topology_predictions(
+        prediction, y, metadata["equality_signature"], rows["test"],
+        topology_plot, f"Held-out equality-topology predictions ({variant})",
+    )
+
+    result = {
+        "expression": str(expression),
+        "prediction_files": {
+            "delta": delta_path,
+            "gamma_hybrid_diagonal": gamma_path,
+        },
+        "metrics": {
+            split_name: _metric_bundle(
+                prediction, y, metadata["equality_signature"], split_rows
+            )
+            for split_name, split_rows in rows.items()
+        },
+        "test_topology_support": _topology_support_audit(
+            prediction, y, metadata["equality_signature"], rows["test"],
+            tolerance=tolerance,
+        ),
+        "independent_tensor_symmetry": _prediction_symmetry_audit(
+            prediction, metadata, n_geometry, norb
+        ),
+        "orbital_relabeling_equivariance": _permutation_equivariance_audit(
+            expression, n_data, orbital_roles, metadata,
+            np.unique(metadata["geometry_index"][rows["test"]]),
+        ),
+        "postfit_reference": _postfit_reference_certification(
+            expression, X, y, metadata, rows, orbital_roles, seed
+        ),
+        "hybrid_tensor_diagnostics": _tensor_diagnostics(
+            gamma_prediction, rdm2_no_data, n_data, tolerance
+        ),
+        "plots": {"topology_predictions": topology_plot},
+    }
+
+    from synof.analysis import (
+        compute_energy_from_fci_2rdm,
+        compute_energy_from_predicted_2rdm,
+    )
+    R, E_fci, E_from_fci_rdm = compute_energy_from_fci_2rdm(
+        basis=basis, molecule=molecule
+    )
+    R_prediction, E_prediction = compute_energy_from_predicted_2rdm(
+        gamma_prediction, basis=basis, molecule=molecule
+    )
+    if not np.allclose(R, R_prediction):
+        raise ValueError("predicted and FCI energy grids do not align")
+    if not (
+        np.all(np.isfinite(E_fci))
+        and np.all(np.isfinite(E_from_fci_rdm))
+        and np.all(np.isfinite(E_prediction))
+    ):
+        raise ValueError("energy reconstruction produced non-finite values")
+    energy_error = E_prediction - E_fci
+    energy_path = os.path.join(plots_dir, f"energy_{variant}.png")
+    _plot_energy(R, E_fci, E_prediction, energy_path, variant)
+    result["plots"]["energy"] = energy_path
+    result["energy"] = {
+        "reconstruction": "hybrid-diagonal",
+        "mean_absolute_error_hartree": float(np.mean(np.abs(energy_error))),
+        "max_absolute_error_hartree": float(np.max(np.abs(energy_error))),
+        "mean_absolute_error_millihartree": float(
+            1000.0 * np.mean(np.abs(energy_error))
+        ),
+        "max_absolute_error_millihartree": float(
+            1000.0 * np.max(np.abs(energy_error))
+        ),
+        "fci_rdm_energy_sanity_max_abs_hartree": float(np.max(np.abs(
+            E_from_fci_rdm - E_fci
+        ))),
+    }
+    return prediction, result
+
+
+def postprocess_full_index_cumulant_payload(
+        payload, n_data, rdm2_no_data, X, y, metadata, outdir):
+    """Evaluate, certify, reconstruct, and plot a completed search result."""
+    result = payload.get("expression")
+    if result is None:
+        raise ValueError("payload has no frozen full-index expression")
+    geometry = np.asarray(metadata["geometry_index"], dtype=int)
+    train_geometries = np.asarray(
+        payload["split"]["train_geometries"], dtype=int
+    )
+    test_geometries = np.asarray(
+        payload["split"]["test_geometries"], dtype=int
+    )
+    rows = {
+        "train": np.flatnonzero(np.isin(geometry, train_geometries)),
+        "test": np.flatnonzero(np.isin(geometry, test_geometries)),
+        "full": np.arange(len(y), dtype=int),
+    }
+    if (
+        len(rows["train"]) != int(payload["split"]["train_rows"])
+        or len(rows["test"]) != int(payload["split"]["test_rows"])
+    ):
+        raise ValueError(
+            "saved geometry split does not reproduce its recorded row counts"
+        )
+    roles = np.asarray(payload["orbital_roles"]["values"], dtype=float)
+    tolerance = float(payload.get("support_tolerance", 1e-8))
+    postprocessing = {}
+    for variant in ("raw", "clean"):
+        prediction, variant_result = _postprocess_variant(
+            variant, result[variant]["expression"], X, y, metadata, rows,
+            n_data, rdm2_no_data, roles, payload["geometry_mode"],
+            payload["basis"], outdir, payload["split_seed"], tolerance,
+        )
+        postprocessing[variant] = variant_result
+        result[variant]["train"] = variant_result["metrics"]["train"]
+        result[variant]["test"] = variant_result["metrics"]["test"]
+        result[variant]["full"] = variant_result["metrics"]["full"]
+    payload["postprocessing"] = postprocessing
+    return payload
+
+
+def run_full_index_h2_cumulant_discovery(
+        molecule=None, test_fraction=None, split_seed=None,
+        run_postprocessing=True):
+    """Run one label-free PySR tree over every permitted H2 tensor row."""
+    if molecule is None:
+        molecule = cfg.MOLECULE
+    if test_fraction is None:
+        test_fraction = float(getattr(cfg, "FULL_INDEX_TEST_FRACTION", 0.2))
+    if split_seed is None:
+        configured_seed = getattr(cfg, "RANDOM_STATE", None)
+        split_seed = 0 if configured_seed is None else int(configured_seed)
+
+    n_data, rdm2_no_data, norb = load_regression_data(molecule=molecule)
+    geometry_split = geometry_train_test_rows(
+        np.arange(len(n_data), dtype=int),
+        test_fraction=float(test_fraction), seed=int(split_seed),
+    )
+    role_threshold = float(getattr(cfg, "FULL_INDEX_ROLE_THRESHOLD", 1.0))
+    roles, training_mean = derive_h2_orbital_roles(
+        n_data, geometry_split["train_geometries"], threshold=role_threshold
+    )
+    X, y, names, metadata = build_full_index_h2_cumulant_dataset(
+        n_data, rdm2_no_data, roles
+    )
+    if names != list(FULL_INDEX_FEATURE_NAMES):
+        raise AssertionError("full-index feature names changed unexpectedly")
+    train_rows = np.flatnonzero(np.isin(
+        metadata["geometry_index"], geometry_split["train_geometries"]
+    ))
+    test_rows = np.flatnonzero(np.isin(
+        metadata["geometry_index"], geometry_split["test_geometries"]
+    ))
+    signatures = metadata["equality_signature"]
+    unique_signatures, signature_counts = np.unique(
+        metadata["signature_by_index"], return_counts=True
+    )
+    if len(unique_signatures) != 14:
+        raise ValueError(
+            f"Expected all 14 non-all-equal equality partitions; found "
+            f"{len(unique_signatures)}."
+        )
+    symmetry_ok, symmetry = check_rdm2_symmetry(rdm2_no_data)
+    if not symmetry_ok:
+        raise ValueError(f"loaded H2 2-RDM violates tensor symmetry: {symmetry}")
+
+    dataset = get_calculation_name(TEMPLATE, molecule=molecule)
+    outdir = os.path.join(
+        f"{dataset}_calculations", "index_discovery", "full_index_cumulant"
+    )
+    pysr_root = os.path.join(outdir, "pysr_runs")
+    started_at = datetime.now(timezone.utc)
+    run_id = started_at.strftime("full_index_%Y%m%d_%H%M%S_%f")
+    planned_run_directory = os.path.join(pysr_root, run_id)
+    pysr_settings, settings_overrides = _effective_pysr_settings()
+    support_tolerance = max(
+        1e-10, float(getattr(cfg, "RDM2_SYM_TOL", 1e-8))
+    )
+    role_by_geometry = np.where(n_data >= role_threshold, 1.0, -1.0)
+    payload = {
+        "schema_version": 1,
+        "experiment": "label_free_full_index_H2_cumulant_rediscovery",
+        "dataset": dataset,
+        "geometry_mode": str(molecule),
+        "basis": str(cfg.BASIS),
+        "status": "running",
+        "started_at_utc": started_at.isoformat(),
+        "finished_at_utc": None,
+        "elapsed_seconds": None,
+        "split_seed": int(split_seed),
+        "normalization": {
+            "occupation": "n_a=occupation_spin_summed[a]/2 in [0,1]",
+            "target": "Delta=(Gamma-Gamma0)/2",
+            "two_rdm_trace": "N(N-1)/2",
+        },
+        "scope": (
+            "one scalar expression over all ordered non-all-equal (i,j,k,l) "
+            "rows; each row is predicted independently"
+        ),
+        "p_equals_q_policy": (
+            "all-equal slots are skipped and retained externally during hybrid "
+            "reconstruction; explicit (1-delta) guards are unidentifiable"
+        ),
+        "feature_names": names,
+        "forbidden_prefabricated_inputs": [
+            "J/K/L labels", "J/K/L masks", "same_pair", "pair sgn",
+            "z=n_p*n_q", "r=sgn*sqrt(n_p*n_q)", "hole occupations",
+            "raw ordinal orbital indices", "canonical p<q pairs",
+        ],
+        "orbital_roles": {
+            "values": roles.astype(int).tolist(),
+            "source": "training occupations only",
+            "definition": (
+                "individual s_a=+1 when training-mean spin-summed occupation "
+                ">= threshold, else -1; PySR is not given s_i*s_j"
+            ),
+            "threshold": role_threshold,
+            "training_mean_occupations_spin_summed": training_mean.tolist(),
+            "classification_stable_over_full_scan": bool(np.all(
+                role_by_geometry == roles[None, :]
+            )),
+            "phase_information_warning": (
+                "occupations alone do not determine natural-amplitude phases; "
+                "the individual role is a supplied gauge/phase descriptor"
+            ),
+        },
+        "n_geometry": int(len(n_data)),
+        "norb": int(norb),
+        "data_fingerprint_sha256": _data_fingerprint(
+            n_data, rdm2_no_data
+        ),
+        "rows_per_geometry": int(len(metadata["index_table"])),
+        "rows": int(len(X)),
+        "equality_patterns": {
+            signature: int(count)
+            for signature, count in zip(unique_signatures, signature_counts)
+        },
+        "weighting": {
+            "source": "equality topology only; target values are not inspected",
+            "formula": "N_rows/(N_patterns*N_rows_in_pattern)",
+            "patterns": int(len(unique_signatures)),
+            "training_weight_mean": float(np.mean(
+                topology_balanced_weights(signatures[train_rows])
+            )),
+        },
+        "split": {
+            "policy": "whole-geometry random split",
+            "test_fraction": float(test_fraction),
+            "train_geometries": geometry_split["train_geometries"].tolist(),
+            "test_geometries": geometry_split["test_geometries"].tolist(),
+            "train_rows": int(len(train_rows)),
+            "test_rows": int(len(test_rows)),
+        },
+        "target_preflight": {
+            "analytical_formula_used": False,
+            "tensor_symmetry": {
+                "pair_swap_max_abs": float(symmetry["pair_swap"]),
+                "pair_exchange_max_abs": float(symmetry["pair_exchange"]),
+            },
+            "electron_count_max_abs_error_from_two": float(np.max(np.abs(
+                n_data.sum(axis=1) - 2.0
+            ))),
+        },
+        "pysr_settings_source": "config.py plus FULL_INDEX_* settings",
+        "pysr_settings": pysr_settings,
+        "experiment_settings_overrides": settings_overrides,
+        "planned_pysr_run_directory": planned_run_directory,
+        "live_hall_of_fame": os.path.join(
+            planned_run_directory, "hall_of_fame.csv"
+        ),
+        "support_tolerance": support_tolerance,
+        "expression": None,
+        "partial_expression": None,
+        "postprocessing": None,
+    }
+    _write_results(outdir, payload)
+
+    print("Full-index H2 rediscovery: one ordinary scalar PySR expression")
+    print(f"  rows: {len(X)} ({len(metadata['index_table'])} per geometry)")
+    print(f"  features: {', '.join(names)}")
+    print(f"  equality patterns: {len(unique_signatures)}")
+    print(f"  orbital roles supplied individually: {roles.astype(int).tolist()}")
+    print(f"  live equations: {payload['live_hall_of_fame']}")
+    print(
+        "  final equation: "
+        f"{os.path.join(outdir, 'full_index_cumulant_equation.log')}"
+    )
+
+    sink = {}
+    model = None
+    started = time.perf_counter()
+    try:
+        with _capture_search_sigterm():
+            model = _fit_symbolic_regression(
+                X[train_rows], y[train_rows],
+                variable_names=names,
+                binary_operators=pysr_settings["binary_operators"],
+                unary_operators=pysr_settings["unary_operators"],
+                weights=topology_balanced_weights(signatures[train_rows]),
+                sink=sink,
+                print_settings=True,
+                output_directory=pysr_root,
+                run_id=run_id,
+                deterministic=pysr_settings["random_state"] is not None,
+                maxsize=pysr_settings["maxsize"],
+                progress=pysr_settings["progress"],
+                settings_overrides=settings_overrides,
+            )
+        elapsed = time.perf_counter() - started
+        best = _best_model_record(model)
+        raw = best["raw"]
+        clean = str(_snap_equation(raw))
+        raw_prediction = evaluate_index_expression(
+            raw, X, FULL_INDEX_FEATURE_NAMES
+        )
+        clean_prediction = evaluate_index_expression(
+            clean, X, FULL_INDEX_FEATURE_NAMES
+        )
+        model_prediction = np.asarray(model.predict(X), dtype=float).reshape(-1)
+        run_directory = _model_run_directory(model)
+        pareto_path, hall_path, pareto_records = _save_pareto_front(
+            model, outdir, run_directory
+        )
+        row_sets = {
+            "train": train_rows,
+            "test": test_rows,
+            "full": np.arange(len(y), dtype=int),
+        }
+        payload["expression"] = {
+            "raw": {
+                "expression": raw,
+                **{
+                    split_name: _metric_bundle(
+                        raw_prediction, y, signatures, split_rows
+                    )
+                    for split_name, split_rows in row_sets.items()
+                },
+            },
+            "clean": {
+                "expression": clean,
+                **{
+                    split_name: _metric_bundle(
+                        clean_prediction, y, signatures, split_rows
+                    )
+                    for split_name, split_rows in row_sets.items()
+                },
+            },
+            "selected_candidate": best,
+            "model_predict_vs_raw_expression_max_abs": float(np.max(np.abs(
+                model_prediction - raw_prediction
+            ))),
+            "pysr_run_directory": run_directory,
+            "pysr_hall_of_fame": hall_path,
+            "pysr_pareto_csv": pareto_path,
+            "pareto_front": pareto_records,
+        }
+        payload["elapsed_seconds"] = float(elapsed)
+        payload["status"] = "search_complete"
+        payload["finished_at_utc"] = datetime.now(timezone.utc).isoformat()
+        _write_results(outdir, payload)
+
+        if run_postprocessing:
+            payload = postprocess_full_index_cumulant_payload(
+                payload, n_data, rdm2_no_data, X, y, metadata, outdir
+            )
+        payload["status"] = "complete"
+        payload["finished_at_utc"] = datetime.now(timezone.utc).isoformat()
+    except BaseException as exc:
+        elapsed = time.perf_counter() - started
+        fitted_model = model if model is not None else sink.get("model")
+        partial = _recover_best_equation(fitted_model)
+        if partial is not None:
+            payload["partial_expression"] = str(partial)
+            run_directory = _model_run_directory(fitted_model)
+            pareto_path, hall_path, pareto_records = _save_pareto_front(
+                fitted_model, outdir, run_directory
+            )
+            payload["partial_search_artifacts"] = {
+                "pysr_run_directory": run_directory,
+                "pysr_hall_of_fame": hall_path,
+                "pysr_pareto_csv": pareto_path,
+                "pareto_front": pareto_records,
+            }
+        payload["elapsed_seconds"] = float(elapsed)
+        payload["status"] = (
+            "interrupted" if isinstance(exc, KeyboardInterrupt)
+            else (
+                "postprocessing_error"
+                if payload.get("expression") is not None else "error"
+            )
+        )
+        payload["error"] = f"{type(exc).__name__}: {exc}"
+        payload["finished_at_utc"] = datetime.now(timezone.utc).isoformat()
+        _write_results(outdir, payload)
+        raise
+
+    json_path, equation_path, timing_path = _write_results(outdir, payload)
+    print(f"  [full-index raw]   {payload['expression']['raw']['expression']}")
+    print(f"  [full-index clean] {payload['expression']['clean']['expression']}")
+    raw_test = payload["expression"]["raw"]["test"]["unweighted"]
+    print(
+        "  held-out raw MAE/NRMSE: "
+        f"{raw_test['mae']:.3e}/{raw_test['normalized_rmse']:.3e}"
+    )
+    print(f"  elapsed: {payload['elapsed_seconds']:.1f} s")
+    for variant, result in (payload.get("postprocessing") or {}).items():
+        energy = result.get("energy", {})
+        if "mean_absolute_error_millihartree" in energy:
+            print(
+                f"  {variant} mean/max |energy error|: "
+                f"{energy['mean_absolute_error_millihartree']:.3e}/"
+                f"{energy['max_absolute_error_millihartree']:.3e} mHa"
+            )
+        for plot_name, plot_path in result.get("plots", {}).items():
+            print(f"  {variant} {plot_name} plot: {plot_path}")
+    print(f"Wrote {json_path}")
+    print(f"Wrote {equation_path}")
+    print(f"Wrote {timing_path}")
+    return payload
+
+
+def rerun_full_index_cumulant_postprocessing(molecule=None):
+    """Regenerate certifications/tensors/plots from a saved expression."""
+    if molecule is None:
+        molecule = cfg.MOLECULE
+    dataset = get_calculation_name(TEMPLATE, molecule=molecule)
+    outdir = os.path.join(
+        f"{dataset}_calculations", "index_discovery", "full_index_cumulant"
+    )
+    artifact = os.path.join(outdir, "full_index_cumulant_results.json")
+    with open(artifact) as handle:
+        payload = json.load(handle)
+    if payload.get("expression") is None:
+        raise ValueError("saved artifact has no completed expression")
+    if str(payload.get("geometry_mode")) != str(molecule):
+        raise ValueError("saved geometry mode does not match the requested mode")
+    n_data, rdm2_no_data, norb = load_regression_data(molecule=molecule)
+    if int(payload.get("norb", -1)) != int(norb):
+        raise ValueError("saved orbital count does not match the current dataset")
+    if int(payload.get("n_geometry", -1)) != len(n_data):
+        raise ValueError("saved geometry count does not match the current dataset")
+    current_fingerprint = _data_fingerprint(n_data, rdm2_no_data)
+    saved_fingerprint = payload.get("data_fingerprint_sha256")
+    if saved_fingerprint != current_fingerprint:
+        raise ValueError(
+            "current H2 occupations/2-RDMs differ from the dataset used for "
+            "this saved expression; refusing to replay serialized splits"
+        )
+    roles = np.asarray(payload["orbital_roles"]["values"], dtype=float)
+    X, y, names, metadata = build_full_index_h2_cumulant_dataset(
+        n_data, rdm2_no_data, roles
+    )
+    if names != payload["feature_names"]:
+        raise ValueError("saved feature schema does not match the current code")
+    if int(payload.get("rows", -1)) != len(X):
+        raise ValueError("saved row count does not match the current dataset")
+    payload["status"] = "postprocessing"
+    payload.pop("error", None)
+    _write_results(outdir, payload)
+    try:
+        payload = postprocess_full_index_cumulant_payload(
+            payload, n_data, rdm2_no_data, X, y, metadata, outdir
+        )
+    except BaseException as exc:
+        payload["status"] = "postprocessing_error"
+        payload["error"] = f"{type(exc).__name__}: {exc}"
+        _write_results(outdir, payload)
+        raise
+    payload["status"] = "complete"
+    payload["postprocessing_rerun_at_utc"] = (
+        datetime.now(timezone.utc).isoformat()
+    )
+    _write_results(outdir, payload)
+    return payload

@@ -508,13 +508,43 @@ def _fit_symbolic_regression(X, Y, loss_function=None, variable_names=None,
                              unary_operators=None, weights=None, sink=None,
                              print_settings=True, output_directory=None,
                              run_id=None, deterministic=False, maxsize=None,
-                             progress=None, expression_spec=None):
+                             progress=None, expression_spec=None,
+                             settings_overrides=None):
     # Import lazily so diagnostics and expression post-processing do not start
     # Julia when no symbolic-regression fit is requested.
     from pysr import PySRRegressor
 
     print("Fitting PySR model...")
     settings = _get_pysr_settings()
+    if settings_overrides is not None:
+        if not isinstance(settings_overrides, dict):
+            raise TypeError("settings_overrides must be a dict or None")
+        allowed = {
+            "model_selection", "elementwise_loss", "early_stop_condition",
+        }
+        unknown = sorted(set(settings_overrides) - allowed)
+        if unknown:
+            raise ValueError(
+                "unsupported PySR settings override(s): " + ", ".join(unknown)
+            )
+        settings.update(settings_overrides)
+        if (
+            not isinstance(settings["model_selection"], str)
+            or not settings["model_selection"]
+        ):
+            raise TypeError("model_selection override must be a non-empty string")
+        if (
+            not isinstance(settings["elementwise_loss"], str)
+            or not settings["elementwise_loss"]
+        ):
+            raise TypeError("elementwise_loss override must be a non-empty string")
+        early_stop = settings["early_stop_condition"]
+        if early_stop is not None and (
+            not isinstance(early_stop, str) or not early_stop
+        ):
+            raise TypeError(
+                "early_stop_condition override must be None or a non-empty string"
+            )
     if binary_operators is not None:
         settings["binary_operators"] = list(binary_operators)
     if unary_operators is not None:
@@ -574,6 +604,7 @@ def _fit_symbolic_regression(X, Y, loss_function=None, variable_names=None,
                 kwargs["random_state"] = 0
             print("  PySR deterministic serial override: True")
         else:
+            kwargs["parallelism"] = "multiprocessing"
             kwargs["procs"] = settings["procs"]
     else:
         run_root = os.path.join(_trajectory_outdir(), "pysr_runs")

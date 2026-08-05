@@ -2,14 +2,14 @@
 POINTS = 100
 R_MIN = 0.5
 R_MAX = 5.0
-BASIS = "sto-3g"
+BASIS = "6-31G"
 
 # Geometry selection
 # Supported values for MOLECULE:
 #   H2, LiH, He2, Be2, H4_linear, H6_linear, H8_linear,
 #   H4_rectangular, H4_square_to_2H2, H4_2H2,
 #   H8_cube, H20_cube, H2O, NH3
-MOLECULE = "H4_linear"
+MOLECULE = "H2"
 
 # Geometry-specific parameters (R is used as the bond length/scale)
 # H4_rectangular: original fixed-aspect path. R is the short side and the long
@@ -84,3 +84,18 @@ WARMUP_MAXSIZE_BY = 0.2 * 0.001
 # Fixed integer seed -> reproducible run (forces serial + deterministic, ignoring PROCS).
 # None uses parallel workers and is not reproducible.
 RANDOM_STATE = 0
+
+# Full-index H2 cumulant rediscovery
+#
+# This is one unrestricted scalar PySR tree over indexed occupations,
+# individual orbital phase roles, and the six primitive Kronecker deltas.  The
+# remaining PySR controls (timeout, populations, iterations, precision, etc.)
+# come from the general settings above.
+FULL_INDEX_TEST_FRACTION = 0.2
+FULL_INDEX_ROLE_THRESHOLD = 1.0
+FULL_INDEX_MAXSIZE = 40
+FULL_INDEX_MODEL_SELECTION = "accuracy"
+FULL_INDEX_ELEMENTWISE_LOSS = "L2DistLoss()"
+FULL_INDEX_EARLY_STOP_CONDITION = None
+FULL_INDEX_BINARY_OPERATORS = ["+", "-", "*"]
+FULL_INDEX_UNARY_OPERATORS = ["sqrt"]
