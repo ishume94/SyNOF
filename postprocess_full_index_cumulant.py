@@ -1,4 +1,4 @@
-"""Regenerate full-index H2 tensors, certifications, and plots."""
+"""Regenerate full-index molecular tensors, certifications, and plots."""
 
 import argparse
 
@@ -10,7 +10,7 @@ from synof.full_index_cumulant_discovery import (
 def main():
     parser = argparse.ArgumentParser(
         description=(
-            "Re-evaluate the saved full-index H2 expression and regenerate "
+            "Re-evaluate the saved full-index expression and regenerate "
             "hybrid-diagonal tensors, diagnostics, and plots."
         )
     )

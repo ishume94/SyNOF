@@ -1,4 +1,4 @@
-"""Label-free, full-index symbolic rediscovery of the H2 cumulant.
+"""Label-free, full-index symbolic discovery of molecular cumulants.
 
 The experiment deliberately gives one ordinary scalar PySR tree only local
 occupation values, individual orbital phase roles, and the six primitive
@@ -51,17 +51,20 @@ FULL_INDEX_FEATURE_NAMES = (
     "d_ij", "d_ik", "d_il", "d_jk", "d_jl", "d_kl",
 )
 
-# These are used only after a learned expression has been frozen.  Neither
-# expression is supplied to PySR, the weights, or model selection.
-H2_OFFDIAGONAL_REFERENCE = (
+# These two-electron references are used only after a learned expression has
+# been frozen.  Neither expression is supplied to PySR, the weights, or model
+# selection.  The H2 names remain as compatibility aliases below.
+TWO_ELECTRON_OFFDIAGONAL_REFERENCE = (
     "-2*n_i*n_k*d_ij*d_kl + n_i*n_j*d_il*d_jk "
     "+ s_i*s_j*sqrt(n_i*n_j)*d_ik*d_jl"
 )
-H2_GUARDED_REFERENCE = (
+TWO_ELECTRON_GUARDED_REFERENCE = (
     "-2*n_i*n_k*d_ij*d_kl*(1-d_ik) "
     "+ n_i*n_j*d_il*d_jk*(1-d_ij) "
     "+ s_i*s_j*sqrt(n_i*n_j)*d_ik*d_jl*(1-d_ij)"
 )
+H2_OFFDIAGONAL_REFERENCE = TWO_ELECTRON_OFFDIAGONAL_REFERENCE
+H2_GUARDED_REFERENCE = TWO_ELECTRON_GUARDED_REFERENCE
 POSTFIT_TOPOLOGY_INTERPRETATION = {
     "0011": "J: (i,i,k,k)",
     "0110": "K: (i,j,j,i)",
@@ -125,12 +128,46 @@ def equality_signature(indices):
     return "".join(labels)
 
 
-def derive_h2_orbital_roles(n_data, training_geometries, threshold=1.0):
+def infer_constant_electron_count(n_data, tolerance=1e-6):
+    """Infer the electron count of a closed-shell occupation scan."""
+    n_data = np.asarray(n_data, dtype=float)
+    if n_data.ndim != 2 or not len(n_data):
+        raise ValueError(
+            "n_data must have shape (n_geometries,norb) with at least one row"
+        )
+    if not np.all(np.isfinite(n_data)):
+        raise ValueError("occupations must be finite")
+    electron_counts = n_data.sum(axis=1)
+    reference = int(np.rint(np.mean(electron_counts)))
+    maximum_error = float(np.max(np.abs(electron_counts - reference)))
+    if reference <= 0 or maximum_error > float(tolerance):
+        raise ValueError(
+            "The full-index dataset must have one positive integer electron "
+            f"count; sums range from {electron_counts.min():.8f} to "
+            f"{electron_counts.max():.8f}."
+        )
+    if reference > 2 * n_data.shape[1]:
+        raise ValueError(
+            f"electron count {reference} exceeds the spatial-orbital capacity "
+            f"{2 * n_data.shape[1]}"
+        )
+    if reference % 2:
+        raise ValueError(
+            "Full-index cumulant discovery currently uses a spin-restricted "
+            f"closed-shell reference and therefore requires even N; found "
+            f"N={reference}."
+        )
+    return reference, electron_counts
+
+
+def derive_orbital_roles(n_data, training_geometries, threshold=1.0):
     """Derive individual strong/weak phase roles from training occupations.
 
-    ``s_a=+1`` marks the single strongly occupied natural orbital and ``-1``
-    marks the weak orbitals.  Returning individual roles, rather than their
-    pair product, leaves PySR to discover the required sign multiplication.
+    ``s_a=+1`` marks orbitals whose training-mean spin-summed occupation is at
+    least ``threshold`` and ``-1`` marks the remaining orbitals.  No number of
+    strong orbitals is imposed, so the descriptor is usable for any electron
+    count.  Returning individual roles, rather than their pair product, leaves
+    PySR to discover any required sign multiplication.
     """
     n_data = np.asarray(n_data, dtype=float)
     if n_data.ndim != 2:
@@ -143,26 +180,40 @@ def derive_h2_orbital_roles(n_data, training_geometries, threshold=1.0):
     if not np.isfinite(threshold):
         raise ValueError("role threshold must be finite")
 
+    infer_constant_electron_count(n_data)
     mean_occupations = n_data[train].mean(axis=0)
     roles = np.where(mean_occupations >= float(threshold), 1.0, -1.0)
-    n_strong = int(np.count_nonzero(roles > 0.0))
-    if n_strong != 1:
-        raise ValueError(
-            "The H2 phase-role convention requires exactly one strongly "
-            f"occupied orbital in the training split; found {n_strong}."
-        )
     return roles, mean_occupations
 
 
+def derive_h2_orbital_roles(n_data, training_geometries, threshold=1.0):
+    """Backward-compatible alias for :func:`derive_orbital_roles`."""
+    return derive_orbital_roles(
+        n_data, training_geometries, threshold=threshold
+    )
+
+
 def _offdiagonal_index_table(norb):
-    if not isinstance(norb, (int, np.integer)) or int(norb) < 4:
+    if not isinstance(norb, (int, np.integer)) or int(norb) < 2:
         raise ValueError(
-            "Full H2 index rediscovery requires at least four orbitals so all "
-            "14 non-all-equal equality partitions are represented."
+            "Full-index discovery requires at least two spatial orbitals."
         )
     indices = _index_tuples(int(norb))
     all_equal = np.all(indices == indices[:, :1], axis=1)
-    return indices[~all_equal]
+    indices = indices[~all_equal]
+    expected_signatures = 7 if int(norb) == 2 else (
+        13 if int(norb) == 3 else 14
+    )
+    observed_signatures = len({
+        equality_signature(index) for index in indices
+    })
+    if observed_signatures != expected_signatures:
+        raise RuntimeError(
+            "full-index enumeration produced "
+            f"{observed_signatures} equality patterns for norb={norb}; "
+            f"expected {expected_signatures}"
+        )
+    return indices
 
 
 def build_full_index_features(n_per_spin, orbital_roles, indices):
@@ -198,9 +249,9 @@ def build_full_index_features(n_per_spin, orbital_roles, indices):
     )
 
 
-def build_full_index_h2_cumulant_dataset(
+def build_full_index_cumulant_dataset(
         n_data, rdm2_no_data, orbital_roles):
-    """Pool every ordered non-all-equal H2 cumulant element into one dataset."""
+    """Pool every ordered non-all-equal cumulant element into one dataset."""
     n_data = np.asarray(n_data, dtype=float)
     rdm2_no_data = np.asarray(rdm2_no_data, dtype=float)
     if n_data.ndim != 2:
@@ -213,13 +264,7 @@ def build_full_index_h2_cumulant_dataset(
         )
     if not np.all(np.isfinite(n_data)) or not np.all(np.isfinite(rdm2_no_data)):
         raise ValueError("occupations and 2-RDM targets must be finite")
-    electron_counts = n_data.sum(axis=1)
-    if np.max(np.abs(electron_counts - 2.0)) > 1e-6:
-        raise ValueError(
-            "Full-index H2 rediscovery requires a two-electron dataset; "
-            f"electron counts range from {electron_counts.min():.8f} to "
-            f"{electron_counts.max():.8f}."
-        )
+    infer_constant_electron_count(n_data)
 
     n = 0.5 * n_data
     if np.min(n) < -1e-10 or np.max(n) > 1.0 + 1e-10:
@@ -244,6 +289,14 @@ def build_full_index_h2_cumulant_dataset(
         "signature_by_index": signatures_by_index,
     }
     return X, y, list(FULL_INDEX_FEATURE_NAMES), metadata
+
+
+def build_full_index_h2_cumulant_dataset(
+        n_data, rdm2_no_data, orbital_roles):
+    """Backward-compatible alias for the generic full-index dataset builder."""
+    return build_full_index_cumulant_dataset(
+        n_data, rdm2_no_data, orbital_roles
+    )
 
 
 def topology_balanced_weights(signatures):
@@ -524,9 +577,9 @@ def _symbolic_difference(expression, reference):
 
 def _postfit_reference_certification(
         expression, X, y, metadata, rows, orbital_roles, seed):
-    """Consult the known H2 law only after ``expression`` is frozen."""
+    """Consult the known two-electron law after ``expression`` is frozen."""
     reference = evaluate_index_expression(
-        H2_OFFDIAGONAL_REFERENCE, X, FULL_INDEX_FEATURE_NAMES
+        TWO_ELECTRON_OFFDIAGONAL_REFERENCE, X, FULL_INDEX_FEATURE_NAMES
     )
     learned = evaluate_index_expression(
         expression, X, FULL_INDEX_FEATURE_NAMES
@@ -539,7 +592,8 @@ def _postfit_reference_certification(
         synthetic_n, orbital_roles, indices
     )
     synthetic_reference = evaluate_index_expression(
-        H2_OFFDIAGONAL_REFERENCE, synthetic_X, FULL_INDEX_FEATURE_NAMES
+        TWO_ELECTRON_OFFDIAGONAL_REFERENCE, synthetic_X,
+        FULL_INDEX_FEATURE_NAMES
     )
     synthetic_learned = evaluate_index_expression(
         expression, synthetic_X, FULL_INDEX_FEATURE_NAMES
@@ -549,8 +603,11 @@ def _postfit_reference_certification(
             "the analytical law was evaluated only after the PySR expression "
             "was selected and frozen"
         ),
-        "reference_expression": H2_OFFDIAGONAL_REFERENCE,
-        "guarded_not_identifiable_expression": H2_GUARDED_REFERENCE,
+        "applicable": True,
+        "reference_expression": TWO_ELECTRON_OFFDIAGONAL_REFERENCE,
+        "guarded_not_identifiable_expression": (
+            TWO_ELECTRON_GUARDED_REFERENCE
+        ),
         "physical_target_vs_reference": _metric_bundle(
             reference, y, metadata["equality_signature"], rows["full"]
         ),
@@ -572,12 +629,29 @@ def _postfit_reference_certification(
             ),
         },
         "symbolic_comparison": _symbolic_difference(
-            expression, H2_OFFDIAGONAL_REFERENCE
+            expression, TWO_ELECTRON_OFFDIAGONAL_REFERENCE
         ),
         "topology_interpretation_added_postfit": (
             POSTFIT_TOPOLOGY_INTERPRETATION
         ),
     }
+
+
+def _conditional_postfit_reference_certification(
+        expression, X, y, metadata, rows, orbital_roles, seed, n_data):
+    """Apply the analytical benchmark only to its two-electron domain."""
+    electron_count, _ = infer_constant_electron_count(n_data)
+    if electron_count != 2:
+        return {
+            "applicable": False,
+            "reason": (
+                "the available analytical benchmark is a two-electron law; "
+                f"the loaded dataset has N={electron_count}"
+            ),
+        }
+    return _postfit_reference_certification(
+        expression, X, y, metadata, rows, orbital_roles, seed
+    )
 
 
 def _effective_pysr_settings():
@@ -601,10 +675,9 @@ def _effective_pysr_settings():
     settings["unary_operators"] = list(getattr(
         cfg, "FULL_INDEX_UNARY_OPERATORS", ["sqrt"]
     ))
-    if settings["maxsize"] < 30:
+    if settings["maxsize"] < 1:
         raise ValueError(
-            "FULL_INDEX_MAXSIZE must be at least 30; the exact unguarded H2 "
-            "tree is already about size 30."
+            "FULL_INDEX_MAXSIZE must be a positive integer"
         )
     if settings["select_k_features"] is not None:
         raise ValueError(
@@ -781,7 +854,8 @@ def _plot_topology_predictions(
     plt.close(fig)
 
 
-def _plot_energy(R, E_reference, E_prediction, path, variant):
+def _plot_energy(
+        R, E_reference, E_prediction, path, variant, molecule):
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
@@ -798,7 +872,7 @@ def _plot_energy(R, E_reference, E_prediction, path, variant):
     axes[0].plot(R, E_prediction, "C0--", label=f"full-index {variant}")
     axes[0].set_ylabel("Energy (Hartree)")
     axes[0].legend()
-    axes[0].set_title("H2 hybrid-diagonal 2-RDM energy")
+    axes[0].set_title(f"{molecule} hybrid-diagonal 2-RDM energy")
     axes[1].plot(R, 1000.0 * (E_prediction - E_reference), "C3-")
     axes[1].axhline(0.0, color="k", linewidth=0.7)
     axes[1].set_xlabel("R (Angstrom)")
@@ -856,8 +930,8 @@ def _postprocess_variant(
             expression, n_data, orbital_roles, metadata,
             np.unique(metadata["geometry_index"][rows["test"]]),
         ),
-        "postfit_reference": _postfit_reference_certification(
-            expression, X, y, metadata, rows, orbital_roles, seed
+        "postfit_reference": _conditional_postfit_reference_certification(
+            expression, X, y, metadata, rows, orbital_roles, seed, n_data
         ),
         "hybrid_tensor_diagnostics": _tensor_diagnostics(
             gamma_prediction, rdm2_no_data, n_data, tolerance
@@ -885,7 +959,9 @@ def _postprocess_variant(
         raise ValueError("energy reconstruction produced non-finite values")
     energy_error = E_prediction - E_fci
     energy_path = os.path.join(plots_dir, f"energy_{variant}.png")
-    _plot_energy(R, E_fci, E_prediction, energy_path, variant)
+    _plot_energy(
+        R, E_fci, E_prediction, energy_path, variant, molecule
+    )
     result["plots"]["energy"] = energy_path
     result["energy"] = {
         "reconstruction": "hybrid-diagonal",
@@ -946,10 +1022,10 @@ def postprocess_full_index_cumulant_payload(
     return payload
 
 
-def run_full_index_h2_cumulant_discovery(
+def run_full_index_cumulant_discovery(
         molecule=None, test_fraction=None, split_seed=None,
         run_postprocessing=True):
-    """Run one label-free PySR tree over every permitted H2 tensor row."""
+    """Fit one PySR tree to a closed-shell molecular cumulant dataset."""
     if molecule is None:
         molecule = cfg.MOLECULE
     if test_fraction is None:
@@ -964,10 +1040,11 @@ def run_full_index_h2_cumulant_discovery(
         test_fraction=float(test_fraction), seed=int(split_seed),
     )
     role_threshold = float(getattr(cfg, "FULL_INDEX_ROLE_THRESHOLD", 1.0))
-    roles, training_mean = derive_h2_orbital_roles(
+    electron_count, electron_counts = infer_constant_electron_count(n_data)
+    roles, training_mean = derive_orbital_roles(
         n_data, geometry_split["train_geometries"], threshold=role_threshold
     )
-    X, y, names, metadata = build_full_index_h2_cumulant_dataset(
+    X, y, names, metadata = build_full_index_cumulant_dataset(
         n_data, rdm2_no_data, roles
     )
     if names != list(FULL_INDEX_FEATURE_NAMES):
@@ -982,14 +1059,11 @@ def run_full_index_h2_cumulant_discovery(
     unique_signatures, signature_counts = np.unique(
         metadata["signature_by_index"], return_counts=True
     )
-    if len(unique_signatures) != 14:
-        raise ValueError(
-            f"Expected all 14 non-all-equal equality partitions; found "
-            f"{len(unique_signatures)}."
-        )
     symmetry_ok, symmetry = check_rdm2_symmetry(rdm2_no_data)
     if not symmetry_ok:
-        raise ValueError(f"loaded H2 2-RDM violates tensor symmetry: {symmetry}")
+        raise ValueError(
+            f"loaded {molecule} 2-RDM violates tensor symmetry: {symmetry}"
+        )
 
     dataset = get_calculation_name(TEMPLATE, molecule=molecule)
     outdir = os.path.join(
@@ -1005,8 +1079,8 @@ def run_full_index_h2_cumulant_discovery(
     )
     role_by_geometry = np.where(n_data >= role_threshold, 1.0, -1.0)
     payload = {
-        "schema_version": 1,
-        "experiment": "label_free_full_index_H2_cumulant_rediscovery",
+        "schema_version": 2,
+        "experiment": "label_free_full_index_cumulant_discovery",
         "dataset": dataset,
         "geometry_mode": str(molecule),
         "basis": str(cfg.BASIS),
@@ -1021,8 +1095,9 @@ def run_full_index_h2_cumulant_discovery(
             "two_rdm_trace": "N(N-1)/2",
         },
         "scope": (
-            "one scalar expression over all ordered non-all-equal (i,j,k,l) "
-            "rows; each row is predicted independently"
+            "one scalar expression for a spin-restricted closed-shell system "
+            "over all ordered non-all-equal (i,j,k,l) rows; each row is "
+            "predicted independently"
         ),
         "p_equals_q_policy": (
             "all-equal slots are skipped and retained externally during hybrid "
@@ -1042,6 +1117,10 @@ def run_full_index_h2_cumulant_discovery(
                 ">= threshold, else -1; PySR is not given s_i*s_j"
             ),
             "threshold": role_threshold,
+            "strong_orbital_count": int(np.count_nonzero(roles > 0.0)),
+            "closed_shell_pair_count": (
+                int(electron_count // 2) if electron_count % 2 == 0 else None
+            ),
             "training_mean_occupations_spin_summed": training_mean.tolist(),
             "classification_stable_over_full_scan": bool(np.all(
                 role_by_geometry == roles[None, :]
@@ -1051,6 +1130,7 @@ def run_full_index_h2_cumulant_discovery(
                 "the individual role is a supplied gauge/phase descriptor"
             ),
         },
+        "electron_count": int(electron_count),
         "n_geometry": int(len(n_data)),
         "norb": int(norb),
         "data_fingerprint_sha256": _data_fingerprint(
@@ -1062,6 +1142,9 @@ def run_full_index_h2_cumulant_discovery(
             signature: int(count)
             for signature, count in zip(unique_signatures, signature_counts)
         },
+        "complete_14_partition_coverage": bool(
+            len(unique_signatures) == 14
+        ),
         "weighting": {
             "source": "equality topology only; target values are not inspected",
             "formula": "N_rows/(N_patterns*N_rows_in_pattern)",
@@ -1080,13 +1163,14 @@ def run_full_index_h2_cumulant_discovery(
         },
         "target_preflight": {
             "analytical_formula_used": False,
+            "electron_count": int(electron_count),
+            "electron_count_max_abs_error": float(np.max(np.abs(
+                electron_counts - electron_count
+            ))),
             "tensor_symmetry": {
                 "pair_swap_max_abs": float(symmetry["pair_swap"]),
                 "pair_exchange_max_abs": float(symmetry["pair_exchange"]),
             },
-            "electron_count_max_abs_error_from_two": float(np.max(np.abs(
-                n_data.sum(axis=1) - 2.0
-            ))),
         },
         "pysr_settings_source": "config.py plus FULL_INDEX_* settings",
         "pysr_settings": pysr_settings,
@@ -1102,7 +1186,10 @@ def run_full_index_h2_cumulant_discovery(
     }
     _write_results(outdir, payload)
 
-    print("Full-index H2 rediscovery: one ordinary scalar PySR expression")
+    print(
+        f"Full-index {molecule} discovery: one ordinary scalar PySR expression"
+    )
+    print(f"  electrons: {electron_count}")
     print(f"  rows: {len(X)} ({len(metadata['index_table'])} per geometry)")
     print(f"  features: {', '.join(names)}")
     print(f"  equality patterns: {len(unique_signatures)}")
@@ -1246,6 +1333,18 @@ def run_full_index_h2_cumulant_discovery(
     return payload
 
 
+def run_full_index_h2_cumulant_discovery(
+        molecule=None, test_fraction=None, split_seed=None,
+        run_postprocessing=True):
+    """Backward-compatible alias for the generic full-index runner."""
+    return run_full_index_cumulant_discovery(
+        molecule=molecule,
+        test_fraction=test_fraction,
+        split_seed=split_seed,
+        run_postprocessing=run_postprocessing,
+    )
+
+
 def rerun_full_index_cumulant_postprocessing(molecule=None):
     """Regenerate certifications/tensors/plots from a saved expression."""
     if molecule is None:
@@ -1270,11 +1369,11 @@ def rerun_full_index_cumulant_postprocessing(molecule=None):
     saved_fingerprint = payload.get("data_fingerprint_sha256")
     if saved_fingerprint != current_fingerprint:
         raise ValueError(
-            "current H2 occupations/2-RDMs differ from the dataset used for "
+            "current occupations/2-RDMs differ from the dataset used for "
             "this saved expression; refusing to replay serialized splits"
         )
     roles = np.asarray(payload["orbital_roles"]["values"], dtype=float)
-    X, y, names, metadata = build_full_index_h2_cumulant_dataset(
+    X, y, names, metadata = build_full_index_cumulant_dataset(
         n_data, rdm2_no_data, roles
     )
     if names != payload["feature_names"]:
