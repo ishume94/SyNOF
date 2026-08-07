@@ -10,9 +10,10 @@ from synof.full_index_cumulant_discovery import (
 def main():
     parser = argparse.ArgumentParser(
         description=(
-            "Fit one unrestricted PySR expression to all ordered, "
-            "non-all-equal molecular cumulant elements using occupations, "
-            "individual orbital roles, and primitive Kronecker equalities."
+            "Fit one unrestricted PySR expression to all ordered "
+            "molecular cumulant elements, including all-equal rows, using "
+            "occupations, individual orbital roles, and primitive Kronecker "
+            "equalities."
         )
     )
     parser.add_argument(

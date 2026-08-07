@@ -6,9 +6,9 @@ Kronecker equalities of ``(i,j,k,l)``.  It does not provide J/K/L selectors,
 block masks, canonical pairs, ``same_pair``, a pair-product sign, holes, or
 preassembled occupation products.
 
-Every ordered non-all-equal tensor tuple is fitted independently.  The
-all-equal ``p=q`` cumulant remains outside this learned component, matching the
-block-recovery convention used elsewhere in the repository.
+Every ordered tensor tuple is fitted independently, including the all-equal
+``i=j=k=l`` cumulant.  The reconstructed tensor therefore contains no retained
+FCI elements.
 """
 
 from datetime import datetime, timezone
@@ -54,18 +54,28 @@ FULL_INDEX_FEATURE_NAMES = (
 # These two-electron references are used only after a learned expression has
 # been frozen.  Neither expression is supplied to PySR, the weights, or model
 # selection.  The H2 names remain as compatibility aliases below.
-TWO_ELECTRON_OFFDIAGONAL_REFERENCE = (
+TWO_ELECTRON_FULL_REFERENCE = (
     "-2*n_i*n_k*d_ij*d_kl + n_i*n_j*d_il*d_jk "
     "+ s_i*s_j*sqrt(n_i*n_j)*d_ik*d_jl"
 )
-TWO_ELECTRON_GUARDED_REFERENCE = (
+TWO_ELECTRON_OFFDIAGONAL_GUARDED_REFERENCE = (
     "-2*n_i*n_k*d_ij*d_kl*(1-d_ik) "
     "+ n_i*n_j*d_il*d_jk*(1-d_ij) "
     "+ s_i*s_j*sqrt(n_i*n_j)*d_ik*d_jl*(1-d_ij)"
 )
-H2_OFFDIAGONAL_REFERENCE = TWO_ELECTRON_OFFDIAGONAL_REFERENCE
-H2_GUARDED_REFERENCE = TWO_ELECTRON_GUARDED_REFERENCE
+TWO_ELECTRON_EXPLICIT_FULL_REFERENCE = (
+    f"({TWO_ELECTRON_OFFDIAGONAL_GUARDED_REFERENCE}) "
+    "+ d_ij*d_ik*d_il*n_i*(1-n_i)"
+)
+# Compatibility aliases for scripts written before the all-equal signature was
+# added.  The unguarded law is exact on the complete two-electron tensor: at
+# i=j=k=l it reduces to n_i*(1-n_i).
+TWO_ELECTRON_OFFDIAGONAL_REFERENCE = TWO_ELECTRON_FULL_REFERENCE
+TWO_ELECTRON_GUARDED_REFERENCE = TWO_ELECTRON_OFFDIAGONAL_GUARDED_REFERENCE
+H2_OFFDIAGONAL_REFERENCE = TWO_ELECTRON_FULL_REFERENCE
+H2_GUARDED_REFERENCE = TWO_ELECTRON_OFFDIAGONAL_GUARDED_REFERENCE
 POSTFIT_TOPOLOGY_INTERPRETATION = {
+    "0000": "shared all-equal diagonal: (i,i,i,i)",
     "0011": "J: (i,i,k,k)",
     "0110": "K: (i,j,j,i)",
     "0101": "L: (i,j,i,j)",
@@ -193,17 +203,22 @@ def derive_h2_orbital_roles(n_data, training_geometries, threshold=1.0):
     )
 
 
-def _offdiagonal_index_table(norb):
+def _expected_equality_signature_count(norb):
+    """Number of four-index equality partitions realizable by ``norb``."""
+    if int(norb) == 2:
+        return 8
+    if int(norb) == 3:
+        return 14
+    return 15
+
+
+def _full_index_table(norb):
     if not isinstance(norb, (int, np.integer)) or int(norb) < 2:
         raise ValueError(
             "Full-index discovery requires at least two spatial orbitals."
         )
     indices = _index_tuples(int(norb))
-    all_equal = np.all(indices == indices[:, :1], axis=1)
-    indices = indices[~all_equal]
-    expected_signatures = 7 if int(norb) == 2 else (
-        13 if int(norb) == 3 else 14
-    )
+    expected_signatures = _expected_equality_signature_count(norb)
     observed_signatures = len({
         equality_signature(index) for index in indices
     })
@@ -251,7 +266,7 @@ def build_full_index_features(n_per_spin, orbital_roles, indices):
 
 def build_full_index_cumulant_dataset(
         n_data, rdm2_no_data, orbital_roles):
-    """Pool every ordered non-all-equal cumulant element into one dataset."""
+    """Pool every ordered cumulant element, including all-equal tuples."""
     n_data = np.asarray(n_data, dtype=float)
     rdm2_no_data = np.asarray(rdm2_no_data, dtype=float)
     if n_data.ndim != 2:
@@ -269,7 +284,7 @@ def build_full_index_cumulant_dataset(
     n = 0.5 * n_data
     if np.min(n) < -1e-10 or np.max(n) > 1.0 + 1e-10:
         raise ValueError("per-spin occupations must lie in [0,1]")
-    indices = _offdiagonal_index_table(norb)
+    indices = _full_index_table(norb)
     X = build_full_index_features(n, orbital_roles, indices)
     delta_tensor = 0.5 * (rdm2_no_data - hf_rdm2(n_data))
     target_by_geometry = delta_tensor[
@@ -407,7 +422,7 @@ def _topology_support_audit(
     }
 
 
-def scatter_offdiagonal_predictions(
+def scatter_full_index_predictions(
         prediction, metadata, n_geometry, norb, fill_value=0.0):
     """Scatter independently evaluated rows; no tensor-equivalent copying."""
     prediction = np.asarray(prediction, dtype=float)
@@ -426,78 +441,274 @@ def scatter_offdiagonal_predictions(
     return tensor
 
 
-def reconstruct_hybrid_gamma(
-        prediction, metadata, n_data, rdm2_no_data):
-    """Use learned rows everywhere except the externally retained diagonal."""
+def reconstruct_full_gamma(prediction, metadata, n_data):
+    """Reconstruct Gamma entirely from predicted full-index cumulant rows."""
     n_data = np.asarray(n_data, dtype=float)
-    rdm2_no_data = np.asarray(rdm2_no_data, dtype=float)
     n_geometry, norb = n_data.shape
-    delta_target = 0.5 * (rdm2_no_data - hf_rdm2(n_data))
-    delta_prediction = delta_target.copy()
-    geometry = np.asarray(metadata["geometry_index"], dtype=int)
-    tensor_index = np.asarray(metadata["tensor_index"], dtype=int)
-    delta_prediction[
-        geometry,
-        tensor_index[:, 0], tensor_index[:, 1],
-        tensor_index[:, 2], tensor_index[:, 3],
-    ] = prediction
+    delta_prediction = scatter_full_index_predictions(
+        prediction, metadata, n_geometry, norb, fill_value=np.nan
+    )
+    if not np.all(np.isfinite(delta_prediction)):
+        raise ValueError(
+            "full-index predictions must cover every tensor slot with a "
+            "finite value"
+        )
     gamma_prediction = hf_rdm2(n_data) + 2.0 * delta_prediction
     if gamma_prediction.shape != (n_geometry, norb, norb, norb, norb):
-        raise AssertionError("hybrid reconstruction produced the wrong shape")
+        raise AssertionError("full-index reconstruction produced the wrong shape")
     return delta_prediction, gamma_prediction
 
 
-def _tensor_diagnostics(gamma_prediction, gamma_target, n_data, tolerance):
-    D = 0.5 * np.asarray(gamma_prediction, dtype=float)
-    D_target = 0.5 * np.asarray(gamma_target, dtype=float)
+def _p_matrix_diagnostics(D, tolerance):
+    """Return per-geometry positivity diagnostics for pair-normalized D."""
+    D = np.asarray(D, dtype=float)
+    if D.ndim != 5 or len(set(D.shape[1:])) != 1:
+        raise ValueError(
+            "D must have shape (n_geometry,norb,norb,norb,norb)"
+        )
+    n_geometry, norb = D.shape[:2]
+    matrices = D.transpose(0, 1, 3, 2, 4).reshape(
+        n_geometry, norb * norb, norb * norb
+    )
+    antihermiticity = np.max(
+        np.abs(matrices - matrices.swapaxes(1, 2)), axis=(1, 2)
+    )
+    hermitian = 0.5 * (matrices + matrices.swapaxes(1, 2))
+    minimum_eigenvalue = np.linalg.eigvalsh(hermitian)[:, 0]
+    return {
+        "minimum_eigenvalue": minimum_eigenvalue,
+        "maximum_antihermiticity": antihermiticity,
+        "positive": (
+            (minimum_eigenvalue >= -float(tolerance))
+            & (antihermiticity <= float(tolerance))
+        ),
+    }
+
+
+def _tensor_diagnostic_series(
+        gamma_prediction, gamma_target, n_data, positivity_tolerance):
+    """Compute the per-geometry arrays used by every tensor diagnostic plot."""
+    gamma_prediction = np.asarray(gamma_prediction, dtype=float)
+    gamma_target = np.asarray(gamma_target, dtype=float)
+    n_data = np.asarray(n_data, dtype=float)
+    if gamma_prediction.shape != gamma_target.shape:
+        raise ValueError("predicted and target Gamma tensors must have equal shape")
+    if gamma_prediction.ndim != 5 or len(set(gamma_prediction.shape[1:])) != 1:
+        raise ValueError(
+            "Gamma tensors must have shape "
+            "(n_geometry,norb,norb,norb,norb)"
+        )
+    if n_data.shape != gamma_prediction.shape[:2]:
+        raise ValueError(
+            "occupations must have shape (n_geometry,norb) matching Gamma"
+        )
+
+    D = 0.5 * gamma_prediction
+    D_target = 0.5 * gamma_target
     electron_counts = np.asarray(n_data, dtype=float).sum(axis=1)
     trace_target = 0.5 * electron_counts * (electron_counts - 1.0)
     trace = np.einsum("giijj->g", D)
+    target_trace = np.einsum("giijj->g", D_target)
     contraction = np.einsum("gpqrr->gpq", D)
-    n = 0.5 * np.asarray(n_data, dtype=float)
+    target_contraction = np.einsum("gpqrr->gpq", D_target)
+    n = 0.5 * n_data
     contraction_target = (
         (electron_counts[:, None, None] - 1.0)
         * n[:, :, None]
         * np.eye(n.shape[1])[None, :, :]
     )
-    symmetry_ok, symmetry = check_rdm2_symmetry(gamma_prediction)
+    hf = hf_rdm2(n_data)
+    delta_prediction = 0.5 * (gamma_prediction - hf)
+    delta_target = 0.5 * (gamma_target - hf)
+
+    pair_swap_error = np.max(np.abs(
+        gamma_prediction - gamma_prediction.transpose(0, 2, 1, 4, 3)
+    ), axis=(1, 2, 3, 4))
+    pair_exchange_error = np.max(np.abs(
+        gamma_prediction - gamma_prediction.transpose(0, 3, 4, 1, 2)
+    ), axis=(1, 2, 3, 4))
+
+    from synof.block_diagnostics import block_positivity_diagnostics
+
     return {
-        "pair_normalized_trace": {
-            "normalization": "N(N-1)/2",
-            "max_abs_error": float(np.max(np.abs(trace - trace_target))),
-            "mean_abs_error": float(np.mean(np.abs(trace - trace_target))),
-            "failures": int(np.count_nonzero(
-                np.abs(trace - trace_target) > tolerance
+        "electron_count": electron_counts,
+        "trace": {
+            "target": trace_target,
+            "prediction": trace,
+            "fci": target_trace,
+            "prediction_abs_error": np.abs(trace - trace_target),
+            "fci_abs_error": np.abs(target_trace - trace_target),
+        },
+        "contraction": {
+            "prediction_max_abs_error": np.max(
+                np.abs(contraction - contraction_target), axis=(1, 2)
+            ),
+            "fci_max_abs_error": np.max(
+                np.abs(target_contraction - contraction_target), axis=(1, 2)
+            ),
+        },
+        "frobenius": {
+            "gamma": np.sqrt(np.sum(
+                (gamma_prediction - gamma_target) ** 2,
+                axis=(1, 2, 3, 4),
+            )),
+            "delta": np.sqrt(np.sum(
+                (delta_prediction - delta_target) ** 2,
+                axis=(1, 2, 3, 4),
             )),
         },
-        "pair_normalized_contraction": {
-            "max_abs_error": float(np.max(np.abs(
-                contraction - contraction_target
-            ))),
+        "symmetry": {
+            "pair_swap_max_abs": pair_swap_error,
+            "pair_exchange_max_abs": pair_exchange_error,
         },
-        "tensor_symmetry": {
-            "passed": bool(symmetry_ok),
-            "pair_swap_max_abs": float(symmetry["pair_swap"]),
-            "pair_exchange_max_abs": float(symmetry["pair_exchange"]),
+        "p_positivity": {
+            "prediction": _p_matrix_diagnostics(D, positivity_tolerance),
+            "fci": _p_matrix_diagnostics(D_target, positivity_tolerance),
         },
-        "gamma_frobenius": {
-            "mean": float(np.mean(np.sqrt(np.sum(
-                (gamma_prediction - gamma_target) ** 2,
-                axis=(1, 2, 3, 4),
-            )))),
-            "max": float(np.max(np.sqrt(np.sum(
-                (gamma_prediction - gamma_target) ** 2,
-                axis=(1, 2, 3, 4),
-            )))),
+        "block_positivity": {
+            "prediction": block_positivity_diagnostics(
+                D, positivity_tolerance
+            ),
+            "fci": block_positivity_diagnostics(
+                D_target, positivity_tolerance
+            ),
         },
-        "target_pair_normalized_trace_max_abs_error": float(np.max(np.abs(
-            np.einsum("giijj->g", D_target) - trace_target
-        ))),
+        "delta_prediction": delta_prediction,
+        "delta_target": delta_target,
     }
 
 
+def _block_positivity_summary(diagnostics):
+    return {
+        "J_entrywise_failures": int(np.count_nonzero(
+            ~diagnostics["J_entrywise_positive"]
+        )),
+        "J_worst_element": float(np.min(diagnostics["J_min_element"])),
+        "JK_sector_failures": int(np.count_nonzero(
+            ~diagnostics["JK_sector_positive"]
+        )),
+        "JK_worst_min_eigenvalue": float(np.min(
+            diagnostics["JK_sector_min_eig"]
+        )),
+        "L_failures": int(np.count_nonzero(
+            ~diagnostics["L_positive"]
+        )),
+        "L_worst_min_eigenvalue": float(np.min(
+            diagnostics["L_min_eig"]
+        )),
+        "all_physical_block_failures": int(np.count_nonzero(
+            ~diagnostics["physical_blocks_positive"]
+        )),
+        "standalone_J_worst_min_eigenvalue_diagnostic_only": float(np.min(
+            diagnostics["standalone_J_min_eig"]
+        )),
+        "standalone_K_worst_min_eigenvalue_diagnostic_only": float(np.min(
+            diagnostics["standalone_K_min_eig"]
+        )),
+    }
+
+
+def _tensor_diagnostic_summary(
+        series, constraint_tolerance, positivity_tolerance):
+    trace_error = series["trace"]["prediction_abs_error"]
+    contraction_error = series["contraction"][
+        "prediction_max_abs_error"
+    ]
+    p_prediction = series["p_positivity"]["prediction"]
+    p_fci = series["p_positivity"]["fci"]
+    gamma_frobenius = series["frobenius"]["gamma"]
+    delta_frobenius = series["frobenius"]["delta"]
+    return {
+        "pair_normalized_trace": {
+            "normalization": "N(N-1)/2",
+            "max_abs_error": float(np.max(trace_error)),
+            "mean_abs_error": float(np.mean(trace_error)),
+            "failures": int(np.count_nonzero(
+                trace_error > float(constraint_tolerance)
+            )),
+        },
+        "pair_normalized_contraction": {
+            "max_abs_error": float(np.max(contraction_error)),
+            "failures": int(np.count_nonzero(
+                contraction_error > float(constraint_tolerance)
+            )),
+        },
+        "tensor_symmetry": {
+            "passed": bool(
+                np.max(series["symmetry"]["pair_swap_max_abs"])
+                <= float(constraint_tolerance)
+                and np.max(series["symmetry"]["pair_exchange_max_abs"])
+                <= float(constraint_tolerance)
+            ),
+            "pair_swap_max_abs": float(np.max(
+                series["symmetry"]["pair_swap_max_abs"]
+            )),
+            "pair_exchange_max_abs": float(np.max(
+                series["symmetry"]["pair_exchange_max_abs"]
+            )),
+        },
+        "gamma_frobenius": {
+            "mean": float(np.mean(gamma_frobenius)),
+            "max": float(np.max(gamma_frobenius)),
+        },
+        "delta_frobenius": {
+            "mean": float(np.mean(delta_frobenius)),
+            "max": float(np.max(delta_frobenius)),
+        },
+        "target_pair_normalized_trace_max_abs_error": float(np.max(
+            series["trace"]["fci_abs_error"]
+        )),
+        "target_pair_normalized_contraction_max_abs_error": float(np.max(
+            series["contraction"]["fci_max_abs_error"]
+        )),
+        "P_positivity": {
+            "tolerance": float(positivity_tolerance),
+            "prediction": {
+                "failures": int(np.count_nonzero(~p_prediction["positive"])),
+                "worst_min_eigenvalue": float(np.min(
+                    p_prediction["minimum_eigenvalue"]
+                )),
+                "worst_antihermiticity": float(np.max(
+                    p_prediction["maximum_antihermiticity"]
+                )),
+            },
+            "fci": {
+                "failures": int(np.count_nonzero(~p_fci["positive"])),
+                "worst_min_eigenvalue": float(np.min(
+                    p_fci["minimum_eigenvalue"]
+                )),
+                "worst_antihermiticity": float(np.max(
+                    p_fci["maximum_antihermiticity"]
+                )),
+            },
+        },
+        "physical_JKL_block_positivity": {
+            "tolerance": float(positivity_tolerance),
+            "prediction": _block_positivity_summary(
+                series["block_positivity"]["prediction"]
+            ),
+            "fci": _block_positivity_summary(
+                series["block_positivity"]["fci"]
+            ),
+        },
+    }
+
+
+def _tensor_diagnostics(
+        gamma_prediction, gamma_target, n_data, tolerance,
+        positivity_tolerance=None):
+    if positivity_tolerance is None:
+        positivity_tolerance = tolerance
+    series = _tensor_diagnostic_series(
+        gamma_prediction, gamma_target, n_data, positivity_tolerance
+    )
+    return _tensor_diagnostic_summary(
+        series, tolerance, positivity_tolerance
+    )
+
+
 def _prediction_symmetry_audit(prediction, metadata, n_geometry, norb):
-    tensor = scatter_offdiagonal_predictions(
+    tensor = scatter_full_index_predictions(
         prediction, metadata, n_geometry, norb, fill_value=0.0
     )
     return {
@@ -528,7 +739,7 @@ def _permutation_equivariance_audit(
     original = evaluate_index_expression(
         expression, original_X, FULL_INDEX_FEATURE_NAMES
     )
-    original_tensor = scatter_offdiagonal_predictions(
+    original_tensor = scatter_full_index_predictions(
         original, metadata, len(n_data), norb, fill_value=0.0
     )
     maximum = 0.0
@@ -579,7 +790,7 @@ def _postfit_reference_certification(
         expression, X, y, metadata, rows, orbital_roles, seed):
     """Consult the known two-electron law after ``expression`` is frozen."""
     reference = evaluate_index_expression(
-        TWO_ELECTRON_OFFDIAGONAL_REFERENCE, X, FULL_INDEX_FEATURE_NAMES
+        TWO_ELECTRON_FULL_REFERENCE, X, FULL_INDEX_FEATURE_NAMES
     )
     learned = evaluate_index_expression(
         expression, X, FULL_INDEX_FEATURE_NAMES
@@ -592,7 +803,7 @@ def _postfit_reference_certification(
         synthetic_n, orbital_roles, indices
     )
     synthetic_reference = evaluate_index_expression(
-        TWO_ELECTRON_OFFDIAGONAL_REFERENCE, synthetic_X,
+        TWO_ELECTRON_FULL_REFERENCE, synthetic_X,
         FULL_INDEX_FEATURE_NAMES
     )
     synthetic_learned = evaluate_index_expression(
@@ -604,9 +815,9 @@ def _postfit_reference_certification(
             "was selected and frozen"
         ),
         "applicable": True,
-        "reference_expression": TWO_ELECTRON_OFFDIAGONAL_REFERENCE,
-        "guarded_not_identifiable_expression": (
-            TWO_ELECTRON_GUARDED_REFERENCE
+        "reference_expression": TWO_ELECTRON_FULL_REFERENCE,
+        "equivalent_explicit_diagonal_expression": (
+            TWO_ELECTRON_EXPLICIT_FULL_REFERENCE
         ),
         "physical_target_vs_reference": _metric_bundle(
             reference, y, metadata["equality_signature"], rows["full"]
@@ -629,7 +840,7 @@ def _postfit_reference_certification(
             ),
         },
         "symbolic_comparison": _symbolic_difference(
-            expression, TWO_ELECTRON_OFFDIAGONAL_REFERENCE
+            expression, TWO_ELECTRON_FULL_REFERENCE
         ),
         "topology_interpretation_added_postfit": (
             POSTFIT_TOPOLOGY_INTERPRETATION
@@ -725,6 +936,18 @@ def _write_results(outdir, payload):
                     f"{variant}_test_max_abs_error = "
                     f"{metrics['max_abs_error']}\n"
                 )
+                diagonal_metrics = result[variant]["test"][
+                    "by_equality_signature"
+                ].get("0000")
+                if diagonal_metrics is not None:
+                    handle.write(
+                        f"{variant}_test_all_equal_mae = "
+                        f"{diagonal_metrics['mae']}\n"
+                        f"{variant}_test_all_equal_normalized_rmse = "
+                        f"{diagonal_metrics['normalized_rmse']}\n"
+                        f"{variant}_test_all_equal_max_abs_error = "
+                        f"{diagonal_metrics['max_abs_error']}\n"
+                    )
                 postprocessing = payload.get("postprocessing") or {}
                 energy = postprocessing.get(variant, {}).get("energy", {})
                 if "mean_absolute_error_hartree" in energy:
@@ -738,6 +961,25 @@ def _write_results(outdir, payload):
                 for plot_name, plot_path in plots.items():
                     handle.write(
                         f"{variant}_{plot_name}_plot = {plot_path}\n"
+                    )
+                directories = postprocessing.get(variant, {}).get(
+                    "plot_directories", {}
+                )
+                for directory_name, record in directories.items():
+                    handle.write(
+                        f"{variant}_{directory_name}_directory = "
+                        f"{record['path']}\n"
+                        f"{variant}_{directory_name}_plot_count = "
+                        f"{record['plots']}\n"
+                    )
+                diagnostic_files = postprocessing.get(variant, {}).get(
+                    "diagnostic_files", {}
+                )
+                for diagnostic_name, diagnostic_path in (
+                        diagnostic_files.items()):
+                    handle.write(
+                        f"{variant}_{diagnostic_name}_file = "
+                        f"{diagnostic_path}\n"
                     )
         partial = payload.get("partial_expression")
         if partial is not None:
@@ -872,7 +1114,7 @@ def _plot_energy(
     axes[0].plot(R, E_prediction, "C0--", label=f"full-index {variant}")
     axes[0].set_ylabel("Energy (Hartree)")
     axes[0].legend()
-    axes[0].set_title(f"{molecule} hybrid-diagonal 2-RDM energy")
+    axes[0].set_title(f"{molecule} fully learned 2-RDM energy")
     axes[1].plot(R, 1000.0 * (E_prediction - E_reference), "C3-")
     axes[1].axhline(0.0, color="k", linewidth=0.7)
     axes[1].set_xlabel("R (Angstrom)")
@@ -882,18 +1124,534 @@ def _plot_energy(
     plt.close(fig)
 
 
+def _plotting_pyplot():
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    return plt
+
+
+def _diagnostic_floor(tolerance):
+    return max(10.0 * np.finfo(float).eps, float(tolerance) * 1e-6)
+
+
+def _plot_trace(R, series, path, tolerance, variant):
+    plt = _plotting_pyplot()
+    order = np.argsort(R)
+    trace = series["trace"]
+    floor = _diagnostic_floor(tolerance)
+    fig, axes = plt.subplots(
+        2, 1, sharex=True, figsize=(7.2, 6.8),
+        gridspec_kw={"height_ratios": [2.0, 1.0]},
+    )
+    axes[0].plot(R[order], trace["target"][order], "k-", lw=2.5,
+                 label=r"$N(N-1)/2$")
+    axes[0].plot(R[order], trace["fci"][order], "C1:", lw=2,
+                 label="FCI D")
+    axes[0].plot(R[order], trace["prediction"][order], "C0--", lw=2,
+                 label=f"full-index {variant}")
+    axes[0].set_ylabel(r"$\sum_{ij}D_{iijj}$")
+    axes[0].legend()
+    axes[0].set_title("Pair-normalized 2-RDM trace")
+    axes[0].ticklabel_format(axis="y", style="plain", useOffset=False)
+    trace_values = np.concatenate((
+        trace["target"], trace["fci"], trace["prediction"]
+    ))
+    trace_span = float(np.ptp(trace_values))
+    trace_center = float(np.mean(trace["target"]))
+    if trace_span < max(1e-10, 1e-8 * max(abs(trace_center), 1.0)):
+        padding = max(1e-8, 1e-6 * max(abs(trace_center), 1.0))
+        axes[0].set_ylim(trace_center - padding, trace_center + padding)
+    axes[1].plot(
+        R[order], np.maximum(trace["prediction_abs_error"][order], floor),
+        "C0-", label="prediction",
+    )
+    axes[1].plot(
+        R[order], np.maximum(trace["fci_abs_error"][order], floor),
+        "C1:", label="FCI",
+    )
+    axes[1].axhline(tolerance, color="k", ls="--", lw=0.8,
+                    label="tolerance")
+    axes[1].set_yscale("log")
+    axes[1].set_xlabel("R (Angstrom)")
+    axes[1].set_ylabel("absolute error")
+    axes[1].legend()
+    fig.tight_layout()
+    fig.savefig(path, dpi=240)
+    plt.close(fig)
+
+
+def _plot_contraction(R, series, path, tolerance, variant):
+    plt = _plotting_pyplot()
+    order = np.argsort(R)
+    contraction = series["contraction"]
+    floor = _diagnostic_floor(tolerance)
+    fig, axis = plt.subplots(figsize=(7.2, 4.8))
+    axis.plot(
+        R[order], np.maximum(
+            contraction["prediction_max_abs_error"][order], floor
+        ),
+        "C0-", lw=2, label=f"full-index {variant}",
+    )
+    axis.plot(
+        R[order], np.maximum(
+            contraction["fci_max_abs_error"][order], floor
+        ),
+        "C1:", lw=2, label="FCI",
+    )
+    axis.axhline(tolerance, color="k", ls="--", lw=0.8,
+                 label="tolerance")
+    axis.set_yscale("log")
+    axis.set_xlabel("R (Angstrom)")
+    axis.set_ylabel("maximum contraction error")
+    axis.set_title(r"$\sum_rD_{pqrr}=(N-1)n_p\delta_{pq}$")
+    axis.legend()
+    fig.tight_layout()
+    fig.savefig(path, dpi=240)
+    plt.close(fig)
+
+
+def _plot_constraints(R, series, path, tolerance):
+    plt = _plotting_pyplot()
+    order = np.argsort(R)
+    floor = _diagnostic_floor(tolerance)
+    fig, axes = plt.subplots(2, 1, sharex=True, figsize=(7.0, 6.2))
+    for axis, predicted, fci, label in (
+        (
+            axes[0], series["trace"]["prediction_abs_error"],
+            series["trace"]["fci_abs_error"], "trace error",
+        ),
+        (
+            axes[1],
+            series["contraction"]["prediction_max_abs_error"],
+            series["contraction"]["fci_max_abs_error"],
+            "maximum contraction error",
+        ),
+    ):
+        axis.plot(R[order], np.maximum(predicted[order], floor),
+                  "C0-", label="prediction")
+        axis.plot(R[order], np.maximum(fci[order], floor),
+                  "C1:", label="FCI")
+        axis.axhline(tolerance, color="k", ls="--", lw=0.8,
+                     label="tolerance")
+        axis.set_yscale("log")
+        axis.set_ylabel(label)
+        axis.legend()
+    axes[-1].set_xlabel("R (Angstrom)")
+    fig.tight_layout()
+    fig.savefig(path, dpi=240)
+    plt.close(fig)
+
+
+def _plot_frobenius(R, series, path):
+    plt = _plotting_pyplot()
+    order = np.argsort(R)
+    fig, axis = plt.subplots(figsize=(7.2, 4.8))
+    axis.plot(R[order], series["frobenius"]["gamma"][order],
+              lw=2, label=r"$\|\Gamma_{FCI}-\Gamma_{pred}\|_F$")
+    axis.plot(R[order], series["frobenius"]["delta"][order],
+              "--", lw=2, label=r"$\|\Delta_{FCI}-\Delta_{pred}\|_F$")
+    axis.set_xlabel("R (Angstrom)")
+    axis.set_ylabel("Frobenius error")
+    axis.legend()
+    fig.tight_layout()
+    fig.savefig(path, dpi=240)
+    plt.close(fig)
+
+
+def _plot_symmetry(R, series, path, tolerance):
+    plt = _plotting_pyplot()
+    order = np.argsort(R)
+    floor = _diagnostic_floor(tolerance)
+    fig, axis = plt.subplots(figsize=(7.2, 4.8))
+    axis.plot(
+        R[order], np.maximum(
+            series["symmetry"]["pair_swap_max_abs"][order], floor
+        ), label="simultaneous pair swap",
+    )
+    axis.plot(
+        R[order], np.maximum(
+            series["symmetry"]["pair_exchange_max_abs"][order], floor
+        ), "--", label="pair exchange",
+    )
+    axis.axhline(tolerance, color="k", ls=":", lw=0.8,
+                 label="tolerance")
+    axis.set_yscale("log")
+    axis.set_xlabel("R (Angstrom)")
+    axis.set_ylabel("maximum symmetry error")
+    axis.legend()
+    fig.tight_layout()
+    fig.savefig(path, dpi=240)
+    plt.close(fig)
+
+
+def _plot_p_positivity(R, series, path, tolerance):
+    plt = _plotting_pyplot()
+    order = np.argsort(R)
+    pred = series["p_positivity"]["prediction"]
+    fci = series["p_positivity"]["fci"]
+    floor = _diagnostic_floor(tolerance)
+    fig, axes = plt.subplots(2, 1, sharex=True, figsize=(7.2, 6.3))
+    axes[0].axhline(0.0, color="k", lw=0.8)
+    axes[0].axhline(-tolerance, color="0.5", ls=":", lw=0.8,
+                    label="-tolerance")
+    axes[0].plot(R[order], fci["minimum_eigenvalue"][order],
+                 "C1:", lw=2, label="FCI")
+    axes[0].plot(R[order], pred["minimum_eigenvalue"][order],
+                 "C0-", lw=2, label="prediction")
+    axes[0].set_ylabel(r"$\lambda_{min}(P)$")
+    axes[0].legend()
+    axes[1].plot(
+        R[order], np.maximum(
+            fci["maximum_antihermiticity"][order], floor
+        ), "C1:", lw=2, label="FCI",
+    )
+    axes[1].plot(
+        R[order], np.maximum(
+            pred["maximum_antihermiticity"][order], floor
+        ), "C0-", lw=2, label="prediction",
+    )
+    axes[1].axhline(tolerance, color="k", ls="--", lw=0.8,
+                    label="tolerance")
+    axes[1].set_yscale("log")
+    axes[1].set_ylabel("anti-Hermiticity")
+    axes[1].set_xlabel("R (Angstrom)")
+    axes[1].legend()
+    fig.tight_layout()
+    fig.savefig(path, dpi=240)
+    plt.close(fig)
+
+
+def _plot_energy_p_positivity(
+        R, E_prediction, series, path, molecule, variant):
+    plt = _plotting_pyplot()
+    positive = series["p_positivity"]["prediction"]["positive"]
+    fig, axis = plt.subplots(figsize=(7.2, 4.8))
+    axis.scatter(R[positive], E_prediction[positive], c="C2", s=24,
+                 label="P positive")
+    axis.scatter(R[~positive], E_prediction[~positive], c="C3", s=24,
+                 marker="x", label="fails P positivity")
+    axis.set_xlabel("R (Angstrom)")
+    axis.set_ylabel("Energy (Hartree)")
+    axis.set_title(f"{molecule} full-index {variant}: P positivity")
+    axis.legend()
+    fig.tight_layout()
+    fig.savefig(path, dpi=240)
+    plt.close(fig)
+
+
+def _plot_block_positivity(R, series, path, tolerance):
+    plt = _plotting_pyplot()
+    order = np.argsort(R)
+    pred = series["block_positivity"]["prediction"]
+    fci = series["block_positivity"]["fci"]
+    rows = (
+        ("J_min_element", r"$\min J_{pq}$"),
+        ("JK_sector_min_eig", r"$\lambda_{min}(JK\ sector)$"),
+        ("L_min_eig", r"$\lambda_{min}(L)$"),
+    )
+    fig, axes = plt.subplots(3, 1, sharex=True, figsize=(7.2, 8.0))
+    for axis, (key, label) in zip(axes, rows):
+        axis.axhline(0.0, color="k", lw=0.8)
+        axis.axhline(-tolerance, color="0.5", ls=":", lw=0.8,
+                     label="-tolerance")
+        axis.plot(R[order], fci[key][order], "C1:", lw=2, label="FCI")
+        axis.plot(R[order], pred[key][order], "C0-", lw=2,
+                  label="prediction")
+        axis.set_ylabel(label)
+        axis.legend()
+    axes[-1].set_xlabel("R (Angstrom)")
+    fig.tight_layout()
+    fig.savefig(path, dpi=240)
+    plt.close(fig)
+
+
+def _plot_energy_sanity(R, E_fci, E_from_fci_rdm, path):
+    plt = _plotting_pyplot()
+    order = np.argsort(R)
+    fig, axes = plt.subplots(
+        2, 1, sharex=True, figsize=(7.2, 6.5),
+        gridspec_kw={"height_ratios": [2.0, 1.0]},
+    )
+    axes[0].plot(R[order], E_fci[order], "k-", lw=2.5,
+                 label="FCI energy")
+    axes[0].plot(R[order], E_from_fci_rdm[order], "C1--", lw=2,
+                 label="energy from FCI RDMs")
+    axes[0].set_ylabel("Energy (Hartree)")
+    axes[0].legend()
+    error = np.abs(E_from_fci_rdm - E_fci)
+    axes[1].plot(
+        R[order], np.maximum(error[order], 10.0 * np.finfo(float).eps),
+        "C1-",
+    )
+    axes[1].set_yscale("log")
+    axes[1].set_xlabel("R (Angstrom)")
+    axes[1].set_ylabel("absolute error (Ha)")
+    fig.tight_layout()
+    fig.savefig(path, dpi=240)
+    plt.close(fig)
+
+
+def _plot_energy_errors(
+        R, E_fci, E_from_fci_rdm, E_prediction, path):
+    plt = _plotting_pyplot()
+    order = np.argsort(R)
+    floor = 10.0 * np.finfo(float).eps
+    fig, axis = plt.subplots(figsize=(7.2, 4.8))
+    axis.plot(
+        R[order], np.maximum(
+            np.abs(E_prediction - E_fci)[order], floor
+        ), label=r"$|E_{pred}-E_{FCI}|$",
+    )
+    axis.plot(
+        R[order], np.maximum(
+            np.abs(E_from_fci_rdm - E_fci)[order], floor
+        ), "--", label=r"$|E[\Gamma_{FCI}]-E_{FCI}|$",
+    )
+    axis.plot(
+        R[order], np.maximum(
+            np.abs(E_prediction - E_from_fci_rdm)[order], floor
+        ), ":", label=r"$|E_{pred}-E[\Gamma_{FCI}]|$",
+    )
+    axis.set_yscale("log")
+    axis.set_xlabel("R (Angstrom)")
+    axis.set_ylabel("absolute energy error (Hartree)")
+    axis.legend()
+    fig.tight_layout()
+    fig.savefig(path, dpi=240)
+    plt.close(fig)
+
+
+def _plot_tensor_elements(
+        R, prediction, target, elements_dir, symbol, variant):
+    """Plot every tensor element and return a machine-readable error table."""
+    plt = _plotting_pyplot()
+    prediction = np.asarray(prediction, dtype=float)
+    target = np.asarray(target, dtype=float)
+    if prediction.shape != target.shape or prediction.ndim != 5:
+        raise ValueError("element plots require equal rank-5 tensor batches")
+    if len(R) != len(prediction):
+        raise ValueError("R grid does not match tensor batch")
+    os.makedirs(elements_dir, exist_ok=True)
+    order = np.argsort(R)
+    prefix = str(symbol).lstrip("\\")
+    if prefix not in {"Gamma", "Delta"}:
+        raise ValueError("element plot symbol must be Gamma or Delta")
+    display_symbol = "\\" + prefix
+    summary_path = os.path.join(elements_dir, "element_errors.tsv")
+    records = []
+    for indices in np.ndindex(prediction.shape[1:]):
+        predicted_values = prediction[(slice(None),) + indices]
+        target_values = target[(slice(None),) + indices]
+        error = predicted_values - target_values
+        source = "learned full-index expression"
+        fig, axes = plt.subplots(
+            2, 1, sharex=True, figsize=(7.0, 5.8),
+            gridspec_kw={"height_ratios": [2.2, 1.0]},
+        )
+        axes[0].plot(R[order], target_values[order], "k-", lw=2.5,
+                     label="FCI")
+        axes[0].plot(R[order], predicted_values[order], "C0--", lw=2,
+                     label=f"full-index {variant}")
+        label = "".join(map(str, indices))
+        axes[0].set_ylabel(fr"${display_symbol}_{{{label}}}$")
+        axes[0].set_title(f"{prefix}[{','.join(map(str, indices))}] — {source}")
+        axes[0].legend()
+        plotted_values = np.concatenate((target_values, predicted_values))
+        if np.max(np.abs(plotted_values)) < 1e-12:
+            axes[0].set_ylim(-1e-12, 1e-12)
+        axes[1].axhline(0.0, color="k", lw=0.7)
+        axes[1].plot(R[order], error[order], "C3-")
+        axes[1].set_xlabel("R (Angstrom)")
+        axes[1].set_ylabel("prediction - FCI")
+        fig.tight_layout()
+        filename = f"{prefix}_{'_'.join(map(str, indices))}.png"
+        fig.savefig(os.path.join(elements_dir, filename), dpi=160)
+        plt.close(fig)
+        records.append((
+            indices,
+            float(np.mean(np.abs(error))),
+            float(np.max(np.abs(error))),
+            source,
+        ))
+    with open(summary_path, "w") as handle:
+        handle.write("i\tj\tk\tl\tmean_abs_error\tmax_abs_error\tsource\n")
+        for indices, mean_error, max_error, source in records:
+            handle.write(
+                "\t".join(map(str, indices))
+                + f"\t{mean_error:.12e}\t{max_error:.12e}\t{source}\n"
+            )
+    return len(records), summary_path
+
+
+def _copy_diagonal_element_plots(source_dir, destination_dir, norb, prefix):
+    os.makedirs(destination_dir, exist_ok=True)
+    paths = []
+    for p in range(norb):
+        filename = f"{prefix}_{p}_{p}_{p}_{p}.png"
+        source = os.path.join(source_dir, filename)
+        destination = os.path.join(destination_dir, filename)
+        shutil.copy2(source, destination)
+        paths.append(destination)
+    return paths
+
+
+def _write_tensor_diagnostics_log(
+        path, R, series, E_fci, E_from_fci_rdm, E_prediction):
+    order = np.argsort(R)
+    trace = series["trace"]
+    contraction = series["contraction"]
+    symmetry = series["symmetry"]
+    p = series["p_positivity"]["prediction"]
+    blocks = series["block_positivity"]["prediction"]
+    with open(path, "w") as handle:
+        handle.write(
+            "# Pair-normalized D=Gamma/2; trace target N(N-1)/2.\n"
+        )
+        handle.write(
+            "R\tN\ttrace_target\ttrace_pred\ttrace_fci\t"
+            "trace_abs_error\ttrace_fci_abs_error\t"
+            "contraction_max_error\tcontraction_fci_max_error\t"
+            "pair_swap_error\tpair_exchange_error\t"
+            "P_min_eigenvalue\tP_max_antihermiticity\tP_positive\t"
+            "J_min_element\tJK_sector_min_eigenvalue\tL_min_eigenvalue\t"
+            "physical_JKL_positive\tgamma_frobenius\tdelta_frobenius\t"
+            "energy_abs_error\tfci_rdm_energy_abs_error\t"
+            "pred_vs_fci_rdm_energy_abs_error\n"
+        )
+        for index in order:
+            values = (
+                R[index], series["electron_count"][index],
+                trace["target"][index], trace["prediction"][index],
+                trace["fci"][index], trace["prediction_abs_error"][index],
+                trace["fci_abs_error"][index],
+                contraction["prediction_max_abs_error"][index],
+                contraction["fci_max_abs_error"][index],
+                symmetry["pair_swap_max_abs"][index],
+                symmetry["pair_exchange_max_abs"][index],
+                p["minimum_eigenvalue"][index],
+                p["maximum_antihermiticity"][index],
+                int(p["positive"][index]),
+                blocks["J_min_element"][index],
+                blocks["JK_sector_min_eig"][index],
+                blocks["L_min_eig"][index],
+                int(blocks["physical_blocks_positive"][index]),
+                series["frobenius"]["gamma"][index],
+                series["frobenius"]["delta"][index],
+                abs(E_prediction[index] - E_fci[index]),
+                abs(E_from_fci_rdm[index] - E_fci[index]),
+                abs(E_prediction[index] - E_from_fci_rdm[index]),
+            )
+            handle.write("\t".join(f"{value:.12e}" for value in values) + "\n")
+
+
+def _generate_full_tensor_plot_suite(
+        R, E_fci, E_from_fci_rdm, E_prediction, gamma_prediction,
+        gamma_target, series, variant, molecule, outdir, constraint_tolerance,
+        positivity_tolerance, plot_all_elements, plot_cumulant_elements):
+    """Create the original diagnostics plus full-index cumulant diagnostics."""
+    variant_dir = os.path.join(outdir, "plots", variant)
+    os.makedirs(variant_dir, exist_ok=True)
+    plots = {}
+    plot_specs = (
+        ("trace", _plot_trace, (R, series),
+         (constraint_tolerance, variant)),
+        ("contraction", _plot_contraction, (R, series),
+         (constraint_tolerance, variant)),
+        ("constraints", _plot_constraints, (R, series),
+         (constraint_tolerance,)),
+        ("frobenius", _plot_frobenius, (R, series), ()),
+        ("symmetry", _plot_symmetry, (R, series),
+         (constraint_tolerance,)),
+        ("P_positivity", _plot_p_positivity, (R, series),
+         (positivity_tolerance,)),
+        ("JKL_block_positivity", _plot_block_positivity, (R, series),
+         (positivity_tolerance,)),
+    )
+    for name, plotter, leading, trailing in plot_specs:
+        path = os.path.join(variant_dir, f"{name}.png")
+        plotter(*leading, path, *trailing)
+        plots[name] = path
+
+    energy_sanity_path = os.path.join(variant_dir, "energy_sanity.png")
+    _plot_energy_sanity(
+        R, E_fci, E_from_fci_rdm, energy_sanity_path
+    )
+    plots["energy_sanity"] = energy_sanity_path
+    energy_errors_path = os.path.join(variant_dir, "energy_errors.png")
+    _plot_energy_errors(
+        R, E_fci, E_from_fci_rdm, E_prediction, energy_errors_path
+    )
+    plots["energy_errors"] = energy_errors_path
+    energy_positivity_path = os.path.join(
+        variant_dir, "energy_P_positivity.png"
+    )
+    _plot_energy_p_positivity(
+        R, E_prediction, series, energy_positivity_path,
+        molecule, variant,
+    )
+    plots["energy_P_positivity"] = energy_positivity_path
+
+    diagnostic_path = os.path.join(variant_dir, "tensor_diagnostics.tsv")
+    _write_tensor_diagnostics_log(
+        diagnostic_path, R, series, E_fci, E_from_fci_rdm, E_prediction
+    )
+    diagnostic_files = {"tensor_diagnostics": diagnostic_path}
+    plot_directories = {}
+
+    if plot_all_elements:
+        gamma_dir = os.path.join(variant_dir, "rdm_elements")
+        gamma_count, gamma_errors = _plot_tensor_elements(
+            R, gamma_prediction, gamma_target, gamma_dir,
+            "\\Gamma", variant,
+        )
+        gamma_diagonal_dir = os.path.join(
+            variant_dir, "rdm_diagonal_elements"
+        )
+        _copy_diagonal_element_plots(
+            gamma_dir, gamma_diagonal_dir, gamma_prediction.shape[1], "Gamma"
+        )
+        plot_directories["rdm_elements"] = {
+            "path": gamma_dir,
+            "plots": gamma_count,
+        }
+        plot_directories["rdm_diagonal_elements"] = {
+            "path": gamma_diagonal_dir,
+            "plots": int(gamma_prediction.shape[1]),
+        }
+        diagnostic_files["rdm_element_errors"] = gamma_errors
+
+    if plot_cumulant_elements:
+        delta_dir = os.path.join(variant_dir, "cumulant_elements")
+        delta_count, delta_errors = _plot_tensor_elements(
+            R, series["delta_prediction"], series["delta_target"],
+            delta_dir, "\\Delta", variant,
+        )
+        plot_directories["cumulant_elements"] = {
+            "path": delta_dir,
+            "plots": delta_count,
+        }
+        diagnostic_files["cumulant_element_errors"] = delta_errors
+
+    return plots, plot_directories, diagnostic_files
+
+
 def _postprocess_variant(
         variant, expression, X, y, metadata, rows, n_data, rdm2_no_data,
-        orbital_roles, molecule, basis, outdir, seed, tolerance):
+        orbital_roles, molecule, basis, outdir, seed, tolerance,
+        positivity_tolerance, plot_all_elements, plot_cumulant_elements):
     prediction = evaluate_index_expression(
         expression, X, FULL_INDEX_FEATURE_NAMES
     )
     n_geometry, norb = n_data.shape
-    delta_prediction, gamma_prediction = reconstruct_hybrid_gamma(
-        prediction, metadata, n_data, rdm2_no_data
+    delta_prediction, gamma_prediction = reconstruct_full_gamma(
+        prediction, metadata, n_data
+    )
+    diagnostic_series = _tensor_diagnostic_series(
+        gamma_prediction, rdm2_no_data, n_data, positivity_tolerance
     )
     delta_path = os.path.join(outdir, f"Delta_pred_{variant}.npy")
-    gamma_path = os.path.join(outdir, f"Gamma_pred_hybrid_{variant}.npy")
+    gamma_path = os.path.join(outdir, f"Gamma_pred_{variant}.npy")
     np.save(delta_path, delta_prediction)
     np.save(gamma_path, gamma_prediction)
 
@@ -911,7 +1669,7 @@ def _postprocess_variant(
         "expression": str(expression),
         "prediction_files": {
             "delta": delta_path,
-            "gamma_hybrid_diagonal": gamma_path,
+            "gamma": gamma_path,
         },
         "metrics": {
             split_name: _metric_bundle(
@@ -933,8 +1691,8 @@ def _postprocess_variant(
         "postfit_reference": _conditional_postfit_reference_certification(
             expression, X, y, metadata, rows, orbital_roles, seed, n_data
         ),
-        "hybrid_tensor_diagnostics": _tensor_diagnostics(
-            gamma_prediction, rdm2_no_data, n_data, tolerance
+        "tensor_diagnostics": _tensor_diagnostic_summary(
+            diagnostic_series, tolerance, positivity_tolerance
         ),
         "plots": {"topology_predictions": topology_plot},
     }
@@ -963,8 +1721,19 @@ def _postprocess_variant(
         R, E_fci, E_prediction, energy_path, variant, molecule
     )
     result["plots"]["energy"] = energy_path
+    additional_plots, plot_directories, diagnostic_files = (
+        _generate_full_tensor_plot_suite(
+            R, E_fci, E_from_fci_rdm, E_prediction, gamma_prediction,
+            rdm2_no_data, diagnostic_series, variant, molecule, outdir,
+            tolerance, positivity_tolerance, plot_all_elements,
+            plot_cumulant_elements,
+        )
+    )
+    result["plots"].update(additional_plots)
+    result["plot_directories"] = plot_directories
+    result["diagnostic_files"] = diagnostic_files
     result["energy"] = {
-        "reconstruction": "hybrid-diagonal",
+        "reconstruction": "fully-learned-full-index",
         "mean_absolute_error_hartree": float(np.mean(np.abs(energy_error))),
         "max_absolute_error_hartree": float(np.max(np.abs(energy_error))),
         "mean_absolute_error_millihartree": float(
@@ -975,6 +1744,12 @@ def _postprocess_variant(
         ),
         "fci_rdm_energy_sanity_max_abs_hartree": float(np.max(np.abs(
             E_from_fci_rdm - E_fci
+        ))),
+        "predicted_vs_fci_rdm_mean_abs_hartree": float(np.mean(np.abs(
+            E_prediction - E_from_fci_rdm
+        ))),
+        "predicted_vs_fci_rdm_max_abs_hartree": float(np.max(np.abs(
+            E_prediction - E_from_fci_rdm
         ))),
     }
     return prediction, result
@@ -1007,12 +1782,30 @@ def postprocess_full_index_cumulant_payload(
         )
     roles = np.asarray(payload["orbital_roles"]["values"], dtype=float)
     tolerance = float(payload.get("support_tolerance", 1e-8))
+    positivity_tolerance = float(payload.get(
+        "positivity_tolerance", getattr(cfg, "RDM2_SDP_TOL", 1e-8)
+    ))
+    plot_settings = payload.setdefault("plot_settings", {
+        "all_2rdm_elements": bool(getattr(
+            cfg, "FULL_INDEX_PLOT_ALL_ELEMENTS", True
+        )),
+        "all_cumulant_elements": bool(getattr(
+            cfg, "FULL_INDEX_PLOT_CUMULANT_ELEMENTS", True
+        )),
+    })
+    plot_all_elements = bool(plot_settings.get("all_2rdm_elements", True))
+    plot_cumulant_elements = bool(
+        plot_settings.get("all_cumulant_elements", True)
+    )
+    payload["positivity_tolerance"] = positivity_tolerance
     postprocessing = {}
     for variant in ("raw", "clean"):
         prediction, variant_result = _postprocess_variant(
             variant, result[variant]["expression"], X, y, metadata, rows,
             n_data, rdm2_no_data, roles, payload["geometry_mode"],
             payload["basis"], outdir, payload["split_seed"], tolerance,
+            positivity_tolerance, plot_all_elements,
+            plot_cumulant_elements,
         )
         postprocessing[variant] = variant_result
         result[variant]["train"] = variant_result["metrics"]["train"]
@@ -1059,6 +1852,7 @@ def run_full_index_cumulant_discovery(
     unique_signatures, signature_counts = np.unique(
         metadata["signature_by_index"], return_counts=True
     )
+    expected_signature_count = _expected_equality_signature_count(norb)
     symmetry_ok, symmetry = check_rdm2_symmetry(rdm2_no_data)
     if not symmetry_ok:
         raise ValueError(
@@ -1079,7 +1873,7 @@ def run_full_index_cumulant_discovery(
     )
     role_by_geometry = np.where(n_data >= role_threshold, 1.0, -1.0)
     payload = {
-        "schema_version": 2,
+        "schema_version": 3,
         "experiment": "label_free_full_index_cumulant_discovery",
         "dataset": dataset,
         "geometry_mode": str(molecule),
@@ -1096,12 +1890,13 @@ def run_full_index_cumulant_discovery(
         },
         "scope": (
             "one scalar expression for a spin-restricted closed-shell system "
-            "over all ordered non-all-equal (i,j,k,l) rows; each row is "
-            "predicted independently"
+            "over all ordered (i,j,k,l) rows, including i=j=k=l; each row "
+            "is predicted independently"
         ),
         "p_equals_q_policy": (
-            "all-equal slots are skipped and retained externally during hybrid "
-            "reconstruction; explicit (1-delta) guards are unidentifiable"
+            "all-equal slots are included as equality signature 0000 and are "
+            "learned by the same PySR expression; no FCI tensor elements are "
+            "retained during reconstruction"
         ),
         "feature_names": names,
         "forbidden_prefabricated_inputs": [
@@ -1142,9 +1937,13 @@ def run_full_index_cumulant_discovery(
             signature: int(count)
             for signature, count in zip(unique_signatures, signature_counts)
         },
-        "complete_14_partition_coverage": bool(
-            len(unique_signatures) == 14
-        ),
+        "equality_pattern_coverage": {
+            "observed": int(len(unique_signatures)),
+            "expected": int(expected_signature_count),
+            "complete": bool(
+                len(unique_signatures) == expected_signature_count
+            ),
+        },
         "weighting": {
             "source": "equality topology only; target values are not inspected",
             "formula": "N_rows/(N_patterns*N_rows_in_pattern)",
@@ -1180,6 +1979,17 @@ def run_full_index_cumulant_discovery(
             planned_run_directory, "hall_of_fame.csv"
         ),
         "support_tolerance": support_tolerance,
+        "positivity_tolerance": float(getattr(
+            cfg, "RDM2_SDP_TOL", support_tolerance
+        )),
+        "plot_settings": {
+            "all_2rdm_elements": bool(getattr(
+                cfg, "FULL_INDEX_PLOT_ALL_ELEMENTS", True
+            )),
+            "all_cumulant_elements": bool(getattr(
+                cfg, "FULL_INDEX_PLOT_CUMULANT_ELEMENTS", True
+            )),
+        },
         "expression": None,
         "partial_expression": None,
         "postprocessing": None,
@@ -1316,6 +2126,16 @@ def run_full_index_cumulant_discovery(
         "  held-out raw MAE/NRMSE: "
         f"{raw_test['mae']:.3e}/{raw_test['normalized_rmse']:.3e}"
     )
+    for variant in ("raw", "clean"):
+        diagonal = payload["expression"][variant]["test"][
+            "by_equality_signature"
+        ].get("0000")
+        if diagonal is not None:
+            print(
+                f"  held-out {variant} all-equal MAE/NRMSE: "
+                f"{diagonal['mae']:.3e}/"
+                f"{diagonal['normalized_rmse']:.3e}"
+            )
     print(f"  elapsed: {payload['elapsed_seconds']:.1f} s")
     for variant, result in (payload.get("postprocessing") or {}).items():
         energy = result.get("energy", {})
@@ -1327,6 +2147,17 @@ def run_full_index_cumulant_discovery(
             )
         for plot_name, plot_path in result.get("plots", {}).items():
             print(f"  {variant} {plot_name} plot: {plot_path}")
+        for directory_name, record in result.get(
+                "plot_directories", {}).items():
+            print(
+                f"  {variant} {directory_name}: {record['path']} "
+                f"({record['plots']} plots)"
+            )
+        for diagnostic_name, diagnostic_path in result.get(
+                "diagnostic_files", {}).items():
+            print(
+                f"  {variant} {diagnostic_name}: {diagnostic_path}"
+            )
     print(f"Wrote {json_path}")
     print(f"Wrote {equation_path}")
     print(f"Wrote {timing_path}")
@@ -1358,6 +2189,11 @@ def rerun_full_index_cumulant_postprocessing(molecule=None):
         payload = json.load(handle)
     if payload.get("expression") is None:
         raise ValueError("saved artifact has no completed expression")
+    if int(payload.get("schema_version", 0)) < 3:
+        raise ValueError(
+            "saved full-index artifact predates learned all-equal rows; rerun "
+            "the symbolic search before using full-tensor postprocessing"
+        )
     if str(payload.get("geometry_mode")) != str(molecule):
         raise ValueError("saved geometry mode does not match the requested mode")
     n_data, rdm2_no_data, norb = load_regression_data(molecule=molecule)

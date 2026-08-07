@@ -11,7 +11,7 @@ def main():
     parser = argparse.ArgumentParser(
         description=(
             "Re-evaluate the saved full-index expression and regenerate "
-            "hybrid-diagonal tensors, diagnostics, and plots."
+            "fully learned tensors, diagnostics, and plots."
         )
     )
     parser.add_argument(
@@ -19,7 +19,24 @@ def main():
         help="geometry mode; default: MOLECULE from config.py",
     )
     args = parser.parse_args()
-    rerun_full_index_cumulant_postprocessing(molecule=args.molecule)
+    payload = rerun_full_index_cumulant_postprocessing(
+        molecule=args.molecule
+    )
+    print(
+        f"Full-index postprocessing complete for "
+        f"{payload['geometry_mode']}:"
+    )
+    for variant, result in payload["postprocessing"].items():
+        print(f"  {variant}:")
+        for name, path in result.get("plots", {}).items():
+            print(f"    {name}: {path}")
+        for name, record in result.get("plot_directories", {}).items():
+            print(
+                f"    {name}: {record['path']} "
+                f"({record['plots']} plots)"
+            )
+        for name, path in result.get("diagnostic_files", {}).items():
+            print(f"    {name}: {path}")
 
 
 if __name__ == "__main__":

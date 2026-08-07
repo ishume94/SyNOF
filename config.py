@@ -2,7 +2,7 @@
 POINTS = 100
 R_MIN = 0.5
 R_MAX = 5.0
-BASIS = "STO-3G"
+BASIS = "6-31G"
 
 # Geometry selection
 # Supported values for MOLECULE:
@@ -51,7 +51,7 @@ RDM2_SDP_TOL = 1e-4
 # Unary operators used in `unary_operators` for PySRRegressor
 CUSTOM_OPERATORS = ["sqrt"]
 # Wall-time budget passed to PySR as timeout_in_seconds
-TIMEOUT_HOURS = 0.5
+TIMEOUT_HOURS = 25
 # Number of Julia worker processes
 PROCS = 2
 
@@ -77,9 +77,9 @@ MAXDEPTH = 20
 POPULATIONS = 200
 POPULATION_SIZE = 30
 NITERATIONS = 1000
-EARLY_STOP_CONDITION = "f(loss, complexity) = (loss < 10e-6)"
+EARLY_STOP_CONDITION = "f(loss, complexity) = (loss < 1e-6)"
 # Warmup until 2% finished
-WARMUP_MAXSIZE_BY = 0.2 * 0.001
+WARMUP_MAXSIZE_BY = 0.02
 
 # Fixed integer seed -> reproducible run (forces serial + deterministic, ignoring PROCS).
 # None uses parallel workers and is not reproducible.
@@ -96,6 +96,6 @@ FULL_INDEX_ROLE_THRESHOLD = 1.0
 FULL_INDEX_MAXSIZE = 40
 FULL_INDEX_MODEL_SELECTION = "accuracy"
 FULL_INDEX_ELEMENTWISE_LOSS = "L2DistLoss()"
-FULL_INDEX_EARLY_STOP_CONDITION = "f(loss, complexity) = (loss < 1e-6)"
+FULL_INDEX_EARLY_STOP_CONDITION = "f(loss, complexity) = (loss < 1e-15)"
 FULL_INDEX_BINARY_OPERATORS = ["+", "-", "*"]
 FULL_INDEX_UNARY_OPERATORS = ["sqrt"]
