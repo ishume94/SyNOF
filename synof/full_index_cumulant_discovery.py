@@ -1,10 +1,10 @@
 """Label-free, full-index symbolic discovery of molecular cumulants.
 
-The experiment deliberately gives one ordinary scalar PySR tree only local
-occupation values, individual orbital phase roles, and the six primitive
-Kronecker equalities of ``(i,j,k,l)``.  It does not provide J/K/L selectors,
-block masks, canonical pairs, ``same_pair``, a pair-product sign, holes, or
-preassembled occupation products.
+The experiment deliberately gives one ordinary scalar PySR tree local
+occupation values, individual holes, individual signed natural amplitudes,
+individual orbital phase roles, and the six primitive Kronecker equalities of
+``(i,j,k,l)``.  It does not provide J/K/L selectors, block masks, canonical
+pairs, ``same_pair``, pair products, or preassembled occupation products.
 
 Every ordered tensor tuple is fitted independently, including the all-equal
 ``i=j=k=l`` cumulant.  The reconstructed tensor therefore contains no retained
@@ -49,6 +49,21 @@ FULL_INDEX_FEATURE_NAMES = (
     "n_i", "n_j", "n_k", "n_l",
     "s_i", "s_j", "s_k", "s_l",
     "d_ij", "d_ik", "d_il", "d_jk", "d_jl", "d_kl",
+    "h_i", "h_j", "h_k", "h_l",
+    "c_i", "c_j", "c_k", "c_l",
+)
+FULL_INDEX_OCCUPATION_COLUMNS = slice(0, 4)
+FULL_INDEX_ROLE_COLUMNS = slice(4, 8)
+FULL_INDEX_DELTA_COLUMNS = slice(8, 14)
+FULL_INDEX_HOLE_COLUMNS = slice(14, 18)
+FULL_INDEX_AMPLITUDE_COLUMNS = slice(18, 22)
+FULL_INDEX_WEIGHT_CONTEXT_NAMES = (
+    "d_ij", "d_ik", "d_il", "d_jk", "d_jl", "d_kl",
+    "s_i", "s_j", "s_k", "s_l",
+)
+FULL_INDEX_WEIGHT_CONTEXT_COLUMNS = (
+    8, 9, 10, 11, 12, 13,
+    4, 5, 6, 7,
 )
 
 # These two-electron references are used only after a learned expression has
@@ -57,6 +72,10 @@ FULL_INDEX_FEATURE_NAMES = (
 TWO_ELECTRON_FULL_REFERENCE = (
     "-2*n_i*n_k*d_ij*d_kl + n_i*n_j*d_il*d_jk "
     "+ s_i*s_j*sqrt(n_i*n_j)*d_ik*d_jl"
+)
+TWO_ELECTRON_SIGNED_AMPLITUDE_REFERENCE = (
+    "-2*n_i*n_k*d_ij*d_kl + n_i*n_j*d_il*d_jk "
+    "+ c_i*c_j*d_ik*d_jl"
 )
 TWO_ELECTRON_OFFDIAGONAL_GUARDED_REFERENCE = (
     "-2*n_i*n_k*d_ij*d_kl*(1-d_ik) "
@@ -80,6 +99,23 @@ POSTFIT_TOPOLOGY_INTERPRETATION = {
     "0110": "K: (i,j,j,i)",
     "0101": "L: (i,j,i,j)",
 }
+
+
+def _full_index_output_subdirectory():
+    """Return one safe calculation-local directory name from config."""
+    value = str(getattr(
+        cfg, "FULL_INDEX_OUTPUT_SUBDIR", "full_index_cumulant"
+    )).strip()
+    if (
+        not value
+        or value in {".", ".."}
+        or os.path.isabs(value)
+        or os.path.basename(value) != value
+    ):
+        raise ValueError(
+            "FULL_INDEX_OUTPUT_SUBDIR must be one non-empty directory name"
+        )
+    return value
 
 
 class _SearchTerminated(KeyboardInterrupt):
@@ -232,12 +268,19 @@ def _full_index_table(norb):
 
 
 def build_full_index_features(n_per_spin, orbital_roles, indices):
-    """Build local occupation/role/delta rows in geometry-major order."""
+    """Build local one-orbital and primitive-delta rows geometry-major."""
     n_per_spin = np.asarray(n_per_spin, dtype=float)
     orbital_roles = np.asarray(orbital_roles, dtype=float)
     indices = np.asarray(indices, dtype=int)
     if n_per_spin.ndim != 2:
         raise ValueError("n_per_spin must have shape (n_geometries,norb)")
+    if not np.all(np.isfinite(n_per_spin)):
+        raise ValueError("n_per_spin must be finite")
+    if np.min(n_per_spin) < -1e-10 or np.max(n_per_spin) > 1.0 + 1e-10:
+        raise ValueError("n_per_spin must lie in [0,1]")
+    # Numerical NO occupations can overshoot a boundary by roundoff.  Use one
+    # clipped value consistently for n, h, and c so c_a**2=n_a remains exact.
+    n_per_spin = np.clip(n_per_spin, 0.0, 1.0)
     n_geometry, norb = n_per_spin.shape
     if orbital_roles.shape != (norb,):
         raise ValueError(
@@ -259,7 +302,11 @@ def build_full_index_features(n_per_spin, orbital_roles, indices):
     delta_rows = np.broadcast_to(
         deltas[None, :, :], (n_geometry, n_index, 6)
     )
-    return np.concatenate((occupations, roles, delta_rows), axis=2).reshape(
+    holes = 1.0 - occupations
+    amplitudes = roles * np.sqrt(occupations)
+    return np.concatenate(
+        (occupations, roles, delta_rows, holes, amplitudes), axis=2
+    ).reshape(
         n_geometry * n_index, len(FULL_INDEX_FEATURE_NAMES)
     )
 
@@ -324,6 +371,366 @@ def topology_balanced_weights(signatures):
     )
     weights = len(signatures) / (len(labels) * counts[inverse].astype(float))
     return weights
+
+
+def _full_index_context_statistics(
+        X, y, zero_rms_relative, rms_floor_relative,
+        global_scale_mode="row"):
+    """Validate full-index rows and summarize their discrete contexts."""
+    X = np.asarray(X, dtype=float)
+    y = np.asarray(y, dtype=float)
+    if X.ndim != 2 or X.shape[1] != len(FULL_INDEX_FEATURE_NAMES):
+        raise ValueError(
+            "X must have shape "
+            f"(n_rows,{len(FULL_INDEX_FEATURE_NAMES)}) in the full-index "
+            "feature schema"
+        )
+    if y.ndim != 1 or len(y) != len(X) or not len(y):
+        raise ValueError("y must be a non-empty 1-D array matching X")
+    if not np.all(np.isfinite(X)) or not np.all(np.isfinite(y)):
+        raise ValueError("weighting inputs must be finite")
+    for name, value in {
+        "zero_rms_relative": zero_rms_relative,
+        "rms_floor_relative": rms_floor_relative,
+    }.items():
+        if (
+            isinstance(value, (bool, np.bool_))
+            or not np.isfinite(value)
+            or float(value) <= 0.0
+        ):
+            raise ValueError(f"{name} must be finite and > 0")
+    if global_scale_mode not in {"row", "context"}:
+        raise ValueError("global_scale_mode must be 'row' or 'context'")
+
+    roles = X[:, FULL_INDEX_ROLE_COLUMNS]
+    deltas = X[:, FULL_INDEX_DELTA_COLUMNS]
+    if not np.all(np.isin(roles, (-1.0, 1.0))):
+        raise ValueError("context role columns must contain only -1 and +1")
+    if not np.all(np.isin(deltas, (0.0, 1.0))):
+        raise ValueError("context delta columns must contain only 0 and 1")
+    context = X[:, FULL_INDEX_WEIGHT_CONTEXT_COLUMNS]
+    _, inverse, counts = np.unique(
+        context, axis=0, return_inverse=True, return_counts=True
+    )
+    target_scale = float(np.max(np.abs(y)))
+    if target_scale == 0.0:
+        scaled_y = np.zeros_like(y)
+    else:
+        scaled_y = y / target_scale
+    class_mean_square_scaled = np.bincount(
+        inverse, weights=scaled_y * scaled_y, minlength=len(counts)
+    ) / counts.astype(float)
+    class_rms_scaled = np.sqrt(class_mean_square_scaled)
+    if global_scale_mode == "row":
+        global_rms_scaled = float(np.sqrt(np.mean(scaled_y * scaled_y)))
+    else:
+        global_rms_scaled = float(np.sqrt(np.mean(
+            class_mean_square_scaled
+        )))
+    class_rms = class_rms_scaled * target_scale
+    global_rms = global_rms_scaled * target_scale
+    if global_rms_scaled == 0.0:
+        class_relative_rms = np.zeros_like(class_rms_scaled)
+    else:
+        class_relative_rms = class_rms_scaled / global_rms_scaled
+    absolute_floor = float(rms_floor_relative) * global_rms
+    zero_threshold = float(zero_rms_relative) * global_rms
+    active = class_relative_rms > float(zero_rms_relative)
+    return {
+        "X": X,
+        "y": y,
+        "inverse": inverse,
+        "counts": counts,
+        "class_rms": class_rms,
+        "class_relative_rms": class_relative_rms,
+        "global_rms": global_rms,
+        "global_scale_mode": global_scale_mode,
+        "absolute_floor": absolute_floor,
+        "zero_threshold": zero_threshold,
+        "active": active,
+        "zero": ~active,
+    }
+
+
+def context_support_balanced_weights(
+        X, y, zero_context_mass=0.40, active_boost_mix=0.50,
+        zero_rms_relative=1e-8, rms_floor_relative=0.02,
+        max_boost=10.0):
+    """Balance discrete input contexts without letting zeros dominate.
+
+    Contexts use only the six primitive Kronecker deltas and four individual
+    orbital roles already supplied to PySR.  Training-target RMS values split
+    contexts into numerically zero and active groups.  A fixed loss budget is
+    assigned to each group.  Within the active group, uniform context balance
+    is mixed with a bounded inverse-RMS emphasis so weak nonzero sectors remain
+    visible without monopolizing the search.  No J/K/L label, assembled mask,
+    pair sign, test target, or analytical expression enters the weights.
+    """
+    if (
+        isinstance(zero_context_mass, (bool, np.bool_))
+        or not np.isfinite(zero_context_mass)
+        or not 0.0 < float(zero_context_mass) < 1.0
+    ):
+        raise ValueError("zero_context_mass must be finite and lie in (0,1)")
+    for name, value in {"active_boost_mix": active_boost_mix}.items():
+        if (
+            isinstance(value, (bool, np.bool_))
+            or not np.isfinite(value)
+            or not 0.0 <= float(value) <= 1.0
+        ):
+            raise ValueError(f"{name} must be finite and lie in [0,1]")
+    if (
+        isinstance(max_boost, (bool, np.bool_))
+        or not np.isfinite(max_boost)
+        or float(max_boost) < 1.0
+    ):
+        raise ValueError("max_boost must be finite and >= 1")
+
+    statistics = _full_index_context_statistics(
+        X, y, zero_rms_relative=zero_rms_relative,
+        rms_floor_relative=rms_floor_relative, global_scale_mode="row",
+    )
+    X = statistics["X"]
+    y = statistics["y"]
+    inverse = statistics["inverse"]
+    counts = statistics["counts"]
+    class_rms = statistics["class_rms"]
+    class_relative_rms = statistics["class_relative_rms"]
+    global_rms = statistics["global_rms"]
+    absolute_floor = statistics["absolute_floor"]
+    zero_threshold = statistics["zero_threshold"]
+    active = statistics["active"]
+    zero = statistics["zero"]
+    class_mass = np.zeros(len(counts), dtype=float)
+    class_boost = np.ones(len(counts), dtype=float)
+    weak_active = np.zeros(len(counts), dtype=bool)
+
+    if not np.any(active):
+        # A genuinely all-zero target has no active/zero budget distinction.
+        class_mass[:] = 1.0 / len(counts)
+    else:
+        active_budget = 1.0
+        if np.any(zero):
+            class_mass[zero] = float(zero_context_mass) / np.count_nonzero(zero)
+            active_budget -= float(zero_context_mass)
+
+        active_rms = class_rms[active]
+        relative_scale = np.maximum(
+            class_relative_rms[active], float(rms_floor_relative)
+        )
+        active_boost = np.clip(
+            1.0 / relative_scale, 1.0, float(max_boost)
+        )
+        class_boost[active] = active_boost
+        weak_active[active] = active_rms < absolute_floor
+        uniform_allocation = np.full(
+            len(active_boost), 1.0 / len(active_boost)
+        )
+        boosted_allocation = active_boost / np.sum(active_boost)
+        active_allocation = (
+            (1.0 - float(active_boost_mix)) * uniform_allocation
+            + float(active_boost_mix) * boosted_allocation
+        )
+        class_mass[active] = active_budget * active_allocation
+
+    raw_weights = class_mass[inverse] / counts[inverse].astype(float)
+    weights = raw_weights / float(np.mean(raw_weights))
+    if not np.all(np.isfinite(weights)) or np.any(weights <= 0.0):
+        raise ValueError("context weighting produced invalid row weights")
+    effective_rows = float(
+        np.sum(weights) ** 2 / np.sum(weights * weights)
+    )
+    positive_rms = class_rms[class_rms > 0.0]
+    summary = {
+        "mode": "context_support_balanced",
+        "source": (
+            "training rows only; contexts use primitive deltas and individual "
+            "orbital roles; training-target RMS separates numerical-zero and "
+            "active contexts and supplies a bounded active-only boost"
+        ),
+        "context_feature_names": list(FULL_INDEX_WEIGHT_CONTEXT_NAMES),
+        "formula": (
+            "fixed zero/active group budgets; active class mass mixes uniform "
+            "context balance with clip(global_RMS/max(class_RMS,floor),"
+            "1,max_boost); row weight=class_mass/N_c"
+        ),
+        "contexts": int(len(counts)),
+        "zero_contexts": int(np.count_nonzero(zero)),
+        "active_contexts": int(np.count_nonzero(active)),
+        "weak_active_contexts": int(np.count_nonzero(weak_active)),
+        "boosted_active_contexts": int(np.count_nonzero(
+            active & (class_boost > 1.0)
+        )),
+        "global_target_rms": global_rms,
+        "class_rms_min": float(np.min(class_rms)),
+        "class_rms_min_positive": (
+            float(np.min(positive_rms)) if len(positive_rms) else None
+        ),
+        "class_rms_max": float(np.max(class_rms)),
+        "zero_context_mass_requested": float(zero_context_mass),
+        "zero_context_mass_observed": float(np.sum(class_mass[zero])),
+        "active_context_mass_observed": float(np.sum(class_mass[active])),
+        "weak_active_context_mass_observed": float(np.sum(
+            class_mass[weak_active]
+        )),
+        "active_boost_mix": float(active_boost_mix),
+        "zero_rms_relative": float(zero_rms_relative),
+        "zero_rms_absolute": zero_threshold,
+        "rms_floor_relative": float(rms_floor_relative),
+        "rms_floor_absolute": absolute_floor,
+        "max_boost": float(max_boost),
+        "observed_max_boost": float(np.max(class_boost)),
+        "training_weight_min": float(np.min(weights)),
+        "training_weight_max": float(np.max(weights)),
+        "training_weight_mean": float(np.mean(weights)),
+        "effective_training_rows": effective_rows,
+        "zero_prediction_weighted_mse": float(np.average(
+            y * y, weights=weights
+        )),
+    }
+    return weights, summary
+
+
+def context_relative_l2_weights(
+        X, y, zero_context_loss_mix=0.40, zero_rms_relative=1e-8,
+        rms_floor_relative=0.02):
+    """Minimize context-relative L2 error without supplying block labels.
+
+    Discrete contexts are formed only from the six primitive Kronecker deltas
+    and four individual orbital roles already supplied to PySR.  The objective
+    is a mixture of dimensionless group losses.  Numerically active context
+    ``c`` contributes ``MSE_c / max(RMS_c, floor)**2``.  Numerical-zero
+    contexts contribute ``MSE_c / context_RMS**2`` and share a separate
+    mixture coefficient, preventing spurious support without dividing by zero.
+
+    Only training targets define the context RMS scales.  No J/K/L label,
+    assembled mask, pair sign, test target, or analytical expression is used.
+    """
+    if (
+        isinstance(zero_context_loss_mix, (bool, np.bool_))
+        or not np.isfinite(zero_context_loss_mix)
+        or not 0.0 < float(zero_context_loss_mix) < 1.0
+    ):
+        raise ValueError(
+            "zero_context_loss_mix must be finite and lie in (0,1)"
+        )
+    statistics = _full_index_context_statistics(
+        X, y, zero_rms_relative=zero_rms_relative,
+        rms_floor_relative=rms_floor_relative, global_scale_mode="context",
+    )
+    y = statistics["y"]
+    inverse = statistics["inverse"]
+    counts = statistics["counts"]
+    class_rms = statistics["class_rms"]
+    class_relative_rms = statistics["class_relative_rms"]
+    global_rms = statistics["global_rms"]
+    absolute_floor = statistics["absolute_floor"]
+    zero_threshold = statistics["zero_threshold"]
+    active = statistics["active"]
+    zero = statistics["zero"]
+
+    class_coefficient = np.zeros(len(counts), dtype=float)
+    weak_active = np.zeros(len(counts), dtype=bool)
+    inverse_relative_variance = np.zeros(len(counts), dtype=float)
+    if not np.any(active):
+        # A genuinely all-zero target has no active/zero budget distinction.
+        class_coefficient[:] = 1.0 / len(counts)
+    else:
+        active_mix = 1.0
+        if np.any(zero):
+            class_coefficient[zero] = (
+                float(zero_context_loss_mix) / np.count_nonzero(zero)
+            )
+            active_mix -= float(zero_context_loss_mix)
+
+        active_rms = class_rms[active]
+        active_scale = np.maximum(
+            class_relative_rms[active], float(rms_floor_relative)
+        )
+        relative_variance = active_scale * active_scale
+        inverse_relative_variance[active] = 1.0 / relative_variance
+        weak_active[active] = active_rms < absolute_floor
+        class_coefficient[active] = (
+            active_mix
+            / (np.count_nonzero(active) * relative_variance)
+        )
+
+    raw_weights = (
+        class_coefficient[inverse] / counts[inverse].astype(float)
+    )
+    weights = raw_weights / float(np.mean(raw_weights))
+    if not np.all(np.isfinite(weights)) or np.any(weights <= 0.0):
+        raise ValueError("context-relative weighting produced invalid weights")
+    effective_rows = float(
+        np.sum(weights) ** 2 / np.sum(weights * weights)
+    )
+    positive_rms = class_rms[class_rms > 0.0]
+    active_inverse_variance = inverse_relative_variance[active]
+    coefficient_total = float(np.sum(class_coefficient))
+    summary = {
+        "mode": "context_relative_l2",
+        "source": (
+            "training rows only; contexts use primitive deltas and individual "
+            "orbital roles; training-target context RMS supplies relative L2 "
+            "scales"
+        ),
+        "context_feature_names": list(FULL_INDEX_WEIGHT_CONTEXT_NAMES),
+        "formula": (
+            "dimensionless loss mixture: zero contexts use "
+            "MSE/equal-context_RMS^2; "
+            "active contexts use MSE/max(class_RMS,floor)^2; each group is "
+            "averaged uniformly over its contexts"
+        ),
+        "contexts": int(len(counts)),
+        "zero_contexts": int(np.count_nonzero(zero)),
+        "active_contexts": int(np.count_nonzero(active)),
+        "weak_active_contexts": int(np.count_nonzero(weak_active)),
+        "global_target_rms": global_rms,
+        "global_target_rms_averaging": "equal discrete contexts",
+        "class_rms_min": float(np.min(class_rms)),
+        "class_rms_min_positive": (
+            float(np.min(positive_rms)) if len(positive_rms) else None
+        ),
+        "class_rms_max": float(np.max(class_rms)),
+        "zero_context_loss_mix_requested": float(zero_context_loss_mix),
+        "zero_context_coefficient_sum": float(np.sum(
+            class_coefficient[zero]
+        )),
+        "active_context_coefficient_sum": float(np.sum(
+            class_coefficient[active]
+        )),
+        "weak_active_context_coefficient_sum": float(np.sum(
+            class_coefficient[weak_active]
+        )),
+        "zero_row_weight_fraction": (
+            float(np.sum(class_coefficient[zero]) / coefficient_total)
+            if coefficient_total else 0.0
+        ),
+        "active_row_weight_fraction": (
+            float(np.sum(class_coefficient[active]) / coefficient_total)
+            if coefficient_total else 0.0
+        ),
+        "zero_rms_relative": float(zero_rms_relative),
+        "zero_rms_absolute": zero_threshold,
+        "rms_floor_relative": float(rms_floor_relative),
+        "rms_floor_absolute": absolute_floor,
+        "active_inverse_relative_variance_min": (
+            float(np.min(active_inverse_variance))
+            if len(active_inverse_variance) else None
+        ),
+        "active_inverse_relative_variance_max": (
+            float(np.max(active_inverse_variance))
+            if len(active_inverse_variance) else None
+        ),
+        "training_weight_min": float(np.min(weights)),
+        "training_weight_max": float(np.max(weights)),
+        "training_weight_mean": float(np.mean(weights)),
+        "effective_training_rows": effective_rows,
+        "zero_prediction_weighted_mse": float(np.average(
+            y * y, weights=weights
+        )),
+    }
+    return weights, summary
 
 
 def _array_metrics(prediction, target, weights=None):
@@ -792,6 +1199,10 @@ def _postfit_reference_certification(
     reference = evaluate_index_expression(
         TWO_ELECTRON_FULL_REFERENCE, X, FULL_INDEX_FEATURE_NAMES
     )
+    signed_amplitude_reference = evaluate_index_expression(
+        TWO_ELECTRON_SIGNED_AMPLITUDE_REFERENCE,
+        X, FULL_INDEX_FEATURE_NAMES,
+    )
     learned = evaluate_index_expression(
         expression, X, FULL_INDEX_FEATURE_NAMES
     )
@@ -816,6 +1227,12 @@ def _postfit_reference_certification(
         ),
         "applicable": True,
         "reference_expression": TWO_ELECTRON_FULL_REFERENCE,
+        "signed_amplitude_reference_expression": (
+            TWO_ELECTRON_SIGNED_AMPLITUDE_REFERENCE
+        ),
+        "reference_reparameterization_max_abs_error": float(np.max(np.abs(
+            reference - signed_amplitude_reference
+        ))),
         "equivalent_explicit_diagonal_expression": (
             TWO_ELECTRON_EXPLICIT_FULL_REFERENCE
         ),
@@ -877,6 +1294,23 @@ def _effective_pysr_settings():
         "early_stop_condition": getattr(
             cfg, "FULL_INDEX_EARLY_STOP_CONDITION", None
         ),
+        "warmup_maxsize_by": float(getattr(
+            cfg, "FULL_INDEX_WARMUP_MAXSIZE_BY",
+            settings["warmup_maxsize_by"],
+        )),
+        "complexity_of_constants": getattr(
+            cfg, "FULL_INDEX_COMPLEXITY_OF_CONSTANTS",
+            settings.get("complexity_of_constants"),
+        ),
+        "random_state": getattr(
+            cfg, "FULL_INDEX_RANDOM_STATE", settings["random_state"]
+        ),
+        "batching": getattr(
+            cfg, "FULL_INDEX_BATCHING", settings["batching"]
+        ),
+        "batch_size": getattr(
+            cfg, "FULL_INDEX_BATCH_SIZE", settings["batch_size"]
+        ),
     }
     settings.update(overrides)
     settings["maxsize"] = int(getattr(cfg, "FULL_INDEX_MAXSIZE", 40))
@@ -890,6 +1324,50 @@ def _effective_pysr_settings():
         raise ValueError(
             "FULL_INDEX_MAXSIZE must be a positive integer"
         )
+    if not 0.0 <= settings["warmup_maxsize_by"] <= 1.0:
+        raise ValueError(
+            "FULL_INDEX_WARMUP_MAXSIZE_BY must lie in [0,1]"
+        )
+    constant_complexity = settings.get("complexity_of_constants")
+    if constant_complexity is not None and (
+        isinstance(constant_complexity, (bool, np.bool_))
+        or not isinstance(
+            constant_complexity,
+            (int, float, np.integer, np.floating),
+        )
+        or not np.isfinite(constant_complexity)
+        or constant_complexity <= 0
+    ):
+        raise ValueError(
+            "FULL_INDEX_COMPLEXITY_OF_CONSTANTS must be None or a finite "
+            "number > 0"
+        )
+    if constant_complexity is not None:
+        settings["complexity_of_constants"] = float(constant_complexity)
+        overrides["complexity_of_constants"] = float(constant_complexity)
+    random_state = settings.get("random_state")
+    if random_state is not None:
+        if (
+            isinstance(random_state, (bool, np.bool_))
+            or not isinstance(random_state, (int, np.integer))
+        ):
+            raise TypeError(
+                "FULL_INDEX_RANDOM_STATE must be None or an integer"
+            )
+        settings["random_state"] = int(random_state)
+        overrides["random_state"] = int(random_state)
+    if not isinstance(settings["batching"], (bool, np.bool_)):
+        raise TypeError("FULL_INDEX_BATCHING must be a boolean")
+    settings["batching"] = bool(settings["batching"])
+    overrides["batching"] = bool(settings["batching"])
+    if (
+        isinstance(settings["batch_size"], (bool, np.bool_))
+        or not isinstance(settings["batch_size"], (int, np.integer))
+        or int(settings["batch_size"]) <= 0
+    ):
+        raise ValueError("FULL_INDEX_BATCH_SIZE must be a positive integer")
+    settings["batch_size"] = int(settings["batch_size"])
+    overrides["batch_size"] = int(settings["batch_size"])
     if settings["select_k_features"] is not None:
         raise ValueError(
             "SELECT_K_FEATURES must be None for full rediscovery; automatic "
@@ -1849,6 +2327,61 @@ def run_full_index_cumulant_discovery(
         metadata["geometry_index"], geometry_split["test_geometries"]
     ))
     signatures = metadata["equality_signature"]
+    weighting_mode = str(getattr(
+        cfg, "FULL_INDEX_WEIGHTING", "topology_balanced"
+    ))
+    if weighting_mode == "context_relative_l2":
+        training_weights, weighting_summary = context_relative_l2_weights(
+            X[train_rows], y[train_rows],
+            zero_context_loss_mix=float(getattr(
+                cfg, "FULL_INDEX_RELATIVE_ZERO_LOSS_MIX", 0.40
+            )),
+            zero_rms_relative=float(getattr(
+                cfg, "FULL_INDEX_WEIGHT_ZERO_RMS_RELATIVE", 1e-8
+            )),
+            rms_floor_relative=float(getattr(
+                cfg, "FULL_INDEX_WEIGHT_RMS_FLOOR_RELATIVE", 0.02
+            )),
+        )
+    elif weighting_mode == "context_support_balanced":
+        training_weights, weighting_summary = context_support_balanced_weights(
+            X[train_rows], y[train_rows],
+            zero_context_mass=float(getattr(
+                cfg, "FULL_INDEX_WEIGHT_ZERO_CONTEXT_MASS", 0.40
+            )),
+            active_boost_mix=float(getattr(
+                cfg, "FULL_INDEX_WEIGHT_ACTIVE_BOOST_MIX", 0.50
+            )),
+            zero_rms_relative=float(getattr(
+                cfg, "FULL_INDEX_WEIGHT_ZERO_RMS_RELATIVE", 1e-8
+            )),
+            rms_floor_relative=float(getattr(
+                cfg, "FULL_INDEX_WEIGHT_RMS_FLOOR_RELATIVE", 0.02
+            )),
+            max_boost=float(getattr(
+                cfg, "FULL_INDEX_WEIGHT_MAX_BOOST", 10.0
+            )),
+        )
+    elif weighting_mode == "topology_balanced":
+        training_weights = topology_balanced_weights(
+            signatures[train_rows]
+        )
+        weighting_summary = {
+            "mode": "topology_balanced",
+            "source": (
+                "equality topology only; target values are not inspected"
+            ),
+            "formula": "N_rows/(N_patterns*N_rows_in_pattern)",
+            "patterns": int(len(np.unique(signatures[train_rows]))),
+            "training_weight_min": float(np.min(training_weights)),
+            "training_weight_max": float(np.max(training_weights)),
+            "training_weight_mean": float(np.mean(training_weights)),
+        }
+    else:
+        raise ValueError(
+            "FULL_INDEX_WEIGHTING must be 'context_relative_l2', "
+            "'context_support_balanced', or 'topology_balanced'"
+        )
     unique_signatures, signature_counts = np.unique(
         metadata["signature_by_index"], return_counts=True
     )
@@ -1861,7 +2394,8 @@ def run_full_index_cumulant_discovery(
 
     dataset = get_calculation_name(TEMPLATE, molecule=molecule)
     outdir = os.path.join(
-        f"{dataset}_calculations", "index_discovery", "full_index_cumulant"
+        f"{dataset}_calculations", "index_discovery",
+        _full_index_output_subdirectory(),
     )
     pysr_root = os.path.join(outdir, "pysr_runs")
     started_at = datetime.now(timezone.utc)
@@ -1873,9 +2407,10 @@ def run_full_index_cumulant_discovery(
     )
     role_by_geometry = np.where(n_data >= role_threshold, 1.0, -1.0)
     payload = {
-        "schema_version": 3,
-        "experiment": "label_free_full_index_cumulant_discovery",
+        "schema_version": 4,
+        "experiment": "full_index_cumulant_with_holes_and_amplitudes",
         "dataset": dataset,
+        "output_subdirectory": _full_index_output_subdirectory(),
         "geometry_mode": str(molecule),
         "basis": str(cfg.BASIS),
         "status": "running",
@@ -1885,6 +2420,8 @@ def run_full_index_cumulant_discovery(
         "split_seed": int(split_seed),
         "normalization": {
             "occupation": "n_a=occupation_spin_summed[a]/2 in [0,1]",
+            "hole": "h_a=1-n_a",
+            "signed_amplitude": "c_a=s_a*sqrt(n_a)",
             "target": "Delta=(Gamma-Gamma0)/2",
             "two_rdm_trace": "N(N-1)/2",
         },
@@ -1899,9 +2436,18 @@ def run_full_index_cumulant_discovery(
             "retained during reconstruction"
         ),
         "feature_names": names,
+        "derived_one_orbital_features": {
+            "holes": "h_a=1-n_a",
+            "signed_amplitudes": "c_a=s_a*sqrt(n_a)",
+            "pair_products_supplied": False,
+            "reason": (
+                "expose physically meaningful one-orbital coordinates while "
+                "leaving PySR to discover every pair product and index mask"
+            ),
+        },
         "forbidden_prefabricated_inputs": [
             "J/K/L labels", "J/K/L masks", "same_pair", "pair sgn",
-            "z=n_p*n_q", "r=sgn*sqrt(n_p*n_q)", "hole occupations",
+            "z=n_p*n_q", "r=sgn*sqrt(n_p*n_q)", "c_i*c_j",
             "raw ordinal orbital indices", "canonical p<q pairs",
         ],
         "orbital_roles": {
@@ -1944,14 +2490,7 @@ def run_full_index_cumulant_discovery(
                 len(unique_signatures) == expected_signature_count
             ),
         },
-        "weighting": {
-            "source": "equality topology only; target values are not inspected",
-            "formula": "N_rows/(N_patterns*N_rows_in_pattern)",
-            "patterns": int(len(unique_signatures)),
-            "training_weight_mean": float(np.mean(
-                topology_balanced_weights(signatures[train_rows])
-            )),
-        },
+        "weighting": weighting_summary,
         "split": {
             "policy": "whole-geometry random split",
             "test_fraction": float(test_fraction),
@@ -2004,6 +2543,12 @@ def run_full_index_cumulant_discovery(
     print(f"  features: {', '.join(names)}")
     print(f"  equality patterns: {len(unique_signatures)}")
     print(f"  orbital roles supplied individually: {roles.astype(int).tolist()}")
+    print(
+        "  training weighting: "
+        f"{weighting_summary['mode']} "
+        f"({weighting_summary.get('contexts', weighting_summary.get('patterns'))} "
+        "classes)"
+    )
     print(f"  live equations: {payload['live_hall_of_fame']}")
     print(
         "  final equation: "
@@ -2020,7 +2565,7 @@ def run_full_index_cumulant_discovery(
                 variable_names=names,
                 binary_operators=pysr_settings["binary_operators"],
                 unary_operators=pysr_settings["unary_operators"],
-                weights=topology_balanced_weights(signatures[train_rows]),
+                weights=training_weights,
                 sink=sink,
                 print_settings=True,
                 output_directory=pysr_root,
@@ -2182,17 +2727,19 @@ def rerun_full_index_cumulant_postprocessing(molecule=None):
         molecule = cfg.MOLECULE
     dataset = get_calculation_name(TEMPLATE, molecule=molecule)
     outdir = os.path.join(
-        f"{dataset}_calculations", "index_discovery", "full_index_cumulant"
+        f"{dataset}_calculations", "index_discovery",
+        _full_index_output_subdirectory(),
     )
     artifact = os.path.join(outdir, "full_index_cumulant_results.json")
     with open(artifact) as handle:
         payload = json.load(handle)
     if payload.get("expression") is None:
         raise ValueError("saved artifact has no completed expression")
-    if int(payload.get("schema_version", 0)) < 3:
+    if int(payload.get("schema_version", 0)) < 4:
         raise ValueError(
-            "saved full-index artifact predates learned all-equal rows; rerun "
-            "the symbolic search before using full-tensor postprocessing"
+            "saved full-index artifact predates the holes/signed-amplitudes "
+            "feature schema; rerun the symbolic search before using "
+            "full-tensor postprocessing"
         )
     if str(payload.get("geometry_mode")) != str(molecule):
         raise ValueError("saved geometry mode does not match the requested mode")

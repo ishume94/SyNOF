@@ -409,6 +409,13 @@ def _get_pysr_settings():
     )
     procs = int(getattr(cfg, "PROCS", getattr(cfg, "PYSR_PROCS", 192)))
     random_state = getattr(cfg, "RANDOM_STATE", getattr(cfg, "PYSR_RANDOM_STATE", None))
+    batching = getattr(cfg, "BATCHING", getattr(cfg, "PYSR_BATCHING", False))
+    batch_size = getattr(cfg, "BATCH_SIZE", getattr(cfg, "PYSR_BATCH_SIZE", 50))
+    complexity_of_constants = getattr(
+        cfg,
+        "COMPLEXITY_OF_CONSTANTS",
+        getattr(cfg, "PYSR_COMPLEXITY_OF_CONSTANTS", None),
+    )
 
     if not isinstance(model_selection, str) or not model_selection:
         raise TypeError("MODEL_SELECTION must be a non-empty string.")
@@ -450,6 +457,30 @@ def _get_pysr_settings():
         raise ValueError("WARMUP_MAXSIZE_BY must be >= 0.")
     if procs <= 0:
         raise ValueError("PROCS must be > 0.")
+    if not isinstance(batching, (bool, np.bool_)):
+        raise TypeError("BATCHING must be a boolean.")
+    if (
+        isinstance(batch_size, (bool, np.bool_))
+        or not isinstance(batch_size, (int, np.integer))
+        or int(batch_size) <= 0
+    ):
+        raise ValueError("BATCH_SIZE must be a positive integer.")
+    if complexity_of_constants is not None:
+        if (
+            isinstance(complexity_of_constants, (bool, np.bool_))
+            or not isinstance(
+                complexity_of_constants,
+                (int, float, np.integer, np.floating),
+            )
+        ):
+            raise TypeError(
+                "COMPLEXITY_OF_CONSTANTS must be None or a positive number."
+            )
+        if not np.isfinite(complexity_of_constants) or complexity_of_constants <= 0:
+            raise ValueError(
+                "COMPLEXITY_OF_CONSTANTS must be finite and > 0 when set."
+            )
+        complexity_of_constants = float(complexity_of_constants)
 
     timeout_seconds = int(round(timeout_hours * 3600.0))
 
@@ -475,6 +506,9 @@ def _get_pysr_settings():
         "warmup_maxsize_by": warmup_maxsize_by,
         "procs": procs,
         "random_state": random_state,
+        "batching": bool(batching),
+        "batch_size": int(batch_size),
+        "complexity_of_constants": complexity_of_constants,
     }
 
 
@@ -500,6 +534,15 @@ def _print_pysr_settings(settings):
     )
     print(f"  PySR early_stop_condition: {settings['early_stop_condition']}")
     print(f"  PySR warmup_maxsize_by: {settings['warmup_maxsize_by']}")
+    print(
+        "  PySR complexity_of_constants: "
+        f"{settings.get('complexity_of_constants')}"
+    )
+    print(f"  PySR random_state: {settings['random_state']}")
+    print(
+        "  PySR batching/batch_size: "
+        f"{settings['batching']}/{settings['batch_size']}"
+    )
     print(f"  PySR procs: {settings['procs']}")
 
 
@@ -521,6 +564,8 @@ def _fit_symbolic_regression(X, Y, loss_function=None, variable_names=None,
             raise TypeError("settings_overrides must be a dict or None")
         allowed = {
             "model_selection", "elementwise_loss", "early_stop_condition",
+            "warmup_maxsize_by", "complexity_of_constants", "random_state",
+            "batching", "batch_size",
         }
         unknown = sorted(set(settings_overrides) - allowed)
         if unknown:
@@ -545,6 +590,55 @@ def _fit_symbolic_regression(X, Y, loss_function=None, variable_names=None,
             raise TypeError(
                 "early_stop_condition override must be None or a non-empty string"
             )
+        warmup = settings["warmup_maxsize_by"]
+        if (
+            isinstance(warmup, (bool, np.bool_))
+            or not isinstance(warmup, (int, float, np.integer, np.floating))
+            or not np.isfinite(warmup)
+            or warmup < 0
+        ):
+            raise ValueError(
+                "warmup_maxsize_by override must be a finite number >= 0"
+            )
+        settings["warmup_maxsize_by"] = float(warmup)
+        constant_complexity = settings.get("complexity_of_constants")
+        if constant_complexity is not None:
+            if (
+                isinstance(constant_complexity, (bool, np.bool_))
+                or not isinstance(
+                    constant_complexity,
+                    (int, float, np.integer, np.floating),
+                )
+                or not np.isfinite(constant_complexity)
+                or constant_complexity <= 0
+            ):
+                raise ValueError(
+                    "complexity_of_constants override must be None or a "
+                    "finite number > 0"
+                )
+            settings["complexity_of_constants"] = float(constant_complexity)
+        random_state = settings.get("random_state")
+        if random_state is not None:
+            if (
+                isinstance(random_state, (bool, np.bool_))
+                or not isinstance(random_state, (int, np.integer))
+            ):
+                raise TypeError(
+                    "random_state override must be None or an integer"
+                )
+            settings["random_state"] = int(random_state)
+        batching = settings.get("batching")
+        if not isinstance(batching, (bool, np.bool_)):
+            raise TypeError("batching override must be a boolean")
+        settings["batching"] = bool(batching)
+        batch_size = settings.get("batch_size")
+        if (
+            isinstance(batch_size, (bool, np.bool_))
+            or not isinstance(batch_size, (int, np.integer))
+            or int(batch_size) <= 0
+        ):
+            raise ValueError("batch_size override must be a positive integer")
+        settings["batch_size"] = int(batch_size)
     if binary_operators is not None:
         settings["binary_operators"] = list(binary_operators)
     if unary_operators is not None:
@@ -583,10 +677,16 @@ def _fit_symbolic_regression(X, Y, loss_function=None, variable_names=None,
         niterations=settings["niterations"],
         timeout_in_seconds=settings["timeout_in_seconds"],
         early_stop_condition=settings["early_stop_condition"],
-        # Warmup until 2% finished:
+        # Gradually expose maxsize during the configured warmup.
         warmup_maxsize_by=settings["warmup_maxsize_by"],
         random_state=settings["random_state"],
+        batching=settings["batching"],
+        batch_size=settings["batch_size"],
     )
+    if settings.get("complexity_of_constants") is not None:
+        kwargs["complexity_of_constants"] = settings[
+            "complexity_of_constants"
+        ]
     if output_directory is not None:
         kwargs["output_directory"] = os.fspath(output_directory)
     if run_id is not None:

@@ -87,10 +87,12 @@ RANDOM_STATE = 0
 
 # Full-index H2 cumulant rediscovery
 #
-# This is one unrestricted scalar PySR tree over indexed occupations,
-# individual orbital phase roles, and the six primitive Kronecker deltas.  The
-# remaining PySR controls (timeout, populations, iterations, precision, etc.)
-# come from the general settings above.
+# This is one unrestricted scalar PySR tree over indexed occupations, holes,
+# signed natural amplitudes, individual orbital phase roles, and the six
+# primitive Kronecker deltas.  The remaining PySR controls (timeout,
+# populations, iterations, precision, etc.) come from the general settings
+# above.  Keep this augmented A/B run separate from the 14-feature baseline.
+FULL_INDEX_OUTPUT_SUBDIR = "full_index_cumulant_holes_cp"
 FULL_INDEX_TEST_FRACTION = 0.2
 FULL_INDEX_ROLE_THRESHOLD = 1.0
 FULL_INDEX_MAXSIZE = 40
@@ -99,3 +101,29 @@ FULL_INDEX_ELEMENTWISE_LOSS = "L2DistLoss()"
 FULL_INDEX_EARLY_STOP_CONDITION = "f(loss, complexity) = (loss < 1e-15)"
 FULL_INDEX_BINARY_OPERATORS = ["+", "-", "*"]
 FULL_INDEX_UNARY_OPERATORS = ["sqrt"]
+FULL_INDEX_WEIGHTING = "context_relative_l2"
+# Build discrete contexts from the six primitive deltas and four individual
+# orbital roles.  Mix 40% zero-context relative error with 60% active-context
+# relative error.  Each active context c contributes
+# MSE_c/max(RMS_c,floor)^2.  No J/K/L labels or assembled masks enter the
+# weights.
+FULL_INDEX_RELATIVE_ZERO_LOSS_MIX = 0.40
+FULL_INDEX_WEIGHT_ZERO_RMS_RELATIVE = 1e-8
+FULL_INDEX_WEIGHT_RMS_FLOOR_RELATIVE = 0.02
+# Legacy context_support_balanced settings, retained so its saved experiment
+# remains reproducible by changing only FULL_INDEX_WEIGHTING.
+FULL_INDEX_WEIGHT_ZERO_CONTEXT_MASS = 0.40
+FULL_INDEX_WEIGHT_ACTIVE_BOOST_MIX = 0.50
+FULL_INDEX_WEIGHT_MAX_BOOST = 10.0
+# Keep the exact one-constant law cheap while discouraging fitted-constant
+# shortcuts like the previous 6-31G expression.
+FULL_INDEX_COMPLEXITY_OF_CONSTANTS = 4
+# Spend the first 10% of the search growing the allowed tree size.
+FULL_INDEX_WARMUP_MAXSIZE_BY = 0.10
+FULL_INDEX_RANDOM_STATE = 0
+# Native PySR batches drive evolution, while Hall-of-Fame selection and the
+# 1e-15 early stop are still evaluated on all training rows.  A 4096-row batch
+# gives effectively certain coverage of all 51 H2/6-31G contexts each cycle;
+# PySR's default batch of 50 is far too small for this weighted problem.
+FULL_INDEX_BATCHING = True
+FULL_INDEX_BATCH_SIZE = 4096
