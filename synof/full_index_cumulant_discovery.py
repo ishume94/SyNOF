@@ -3,8 +3,10 @@
 The experiment deliberately gives one ordinary scalar PySR tree local
 occupation values, individual holes, individual signed natural amplitudes,
 individual orbital phase roles, and the six primitive Kronecker equalities of
-``(i,j,k,l)``.  It does not provide J/K/L selectors, block masks, canonical
-pairs, ``same_pair``, pair products, or preassembled occupation products.
+``(i,j,k,l)``.  An optional experiment appends three normalized Coulomb
+crossings rebuilt from the saved natural orbitals.  It does not provide J/K/L
+selectors, block masks, canonical pairs, ``same_pair``, pair products, or
+preassembled occupation products.
 
 Every ordered tensor tuple is fitted independently, including the all-equal
 ``i=j=k=l`` cumulant.  The reconstructed tensor therefore contains no retained
@@ -18,14 +20,17 @@ import hashlib
 import json
 import math
 import os
+import re
 import signal
 import shutil
 import time
 
 import numpy as np
 import sympy as sp
+from natsort import natsorted
 
 from synof import config as cfg
+from synof.calculations import _build_integrals_no, _parse_R_from_folder
 from synof.index_discovery import (
     _index_tuples,
     _kronecker_features,
@@ -51,6 +56,13 @@ FULL_INDEX_FEATURE_NAMES = (
     "d_ij", "d_ik", "d_il", "d_jk", "d_jl", "d_kl",
     "h_i", "h_j", "h_k", "h_l",
     "c_i", "c_j", "c_k", "c_l",
+)
+FULL_INDEX_COULOMB_DESCRIPTOR_NAMES = {
+    "self_coulomb": ("u_ij_kl", "u_ik_jl", "u_il_jk"),
+    "transition_cosine": ("z_ij_kl", "z_ik_jl", "z_il_jk"),
+}
+FULL_INDEX_COULOMB_DESCRIPTOR_MODES = (
+    "none", *FULL_INDEX_COULOMB_DESCRIPTOR_NAMES
 )
 FULL_INDEX_OCCUPATION_COLUMNS = slice(0, 4)
 FULL_INDEX_ROLE_COLUMNS = slice(4, 8)
@@ -101,6 +113,138 @@ POSTFIT_TOPOLOGY_INTERPRETATION = {
 }
 
 
+def _normalize_coulomb_descriptor_mode(mode):
+    """Validate and canonicalize the optional four-orbital descriptor mode."""
+    if mode is None:
+        return "none"
+    normalized = str(mode).strip().lower().replace("-", "_")
+    aliases = {
+        "off": "none",
+        "false": "none",
+        "u": "self_coulomb",
+        "self": "self_coulomb",
+        "z": "transition_cosine",
+        "cosine": "transition_cosine",
+    }
+    normalized = aliases.get(normalized, normalized)
+    if normalized not in FULL_INDEX_COULOMB_DESCRIPTOR_MODES:
+        choices = ", ".join(FULL_INDEX_COULOMB_DESCRIPTOR_MODES)
+        raise ValueError(
+            f"Unknown Coulomb descriptor mode {mode!r}; choose {choices}."
+        )
+    return normalized
+
+
+def _configured_coulomb_descriptor_mode():
+    return _normalize_coulomb_descriptor_mode(getattr(
+        cfg, "FULL_INDEX_COULOMB_DESCRIPTOR_MODE", "none"
+    ))
+
+
+def _full_index_feature_names(coulomb_descriptor_mode="none"):
+    mode = _normalize_coulomb_descriptor_mode(coulomb_descriptor_mode)
+    return FULL_INDEX_FEATURE_NAMES + FULL_INDEX_COULOMB_DESCRIPTOR_NAMES.get(
+        mode, ()
+    )
+
+
+def build_coulomb_descriptor_tensor(
+        eri_no, mode="self_coulomb", denominator_floor=1e-14):
+    """Build three phase-covariant four-orbital Coulomb descriptors.
+
+    ``eri_no`` uses the chemists' ordering ``(ab|cd)``.  ``self_coulomb``
+    divides every crossing by ``[(aa|aa)(bb|bb)(cc|cc)(dd|dd)]**(1/4)``.
+    ``transition_cosine`` uses the Coulomb-metric cosine for each pair of
+    transition densities.  The output has shape ``(norb,norb,norb,norb,3)``
+    with crossings ``(ij|kl)``, ``(ik|jl)``, and ``(il|jk)``.
+    """
+    mode = _normalize_coulomb_descriptor_mode(mode)
+    if mode == "none":
+        raise ValueError("mode='none' does not define Coulomb descriptors")
+    real_eri = np.real_if_close(eri_no)
+    if np.iscomplexobj(real_eri):
+        raise ValueError(
+            "complex NO integrals are not supported by this real-orbital "
+            "descriptor pipeline"
+        )
+    eri = np.asarray(real_eri, dtype=float)
+    if eri.ndim != 4 or len(set(eri.shape)) != 1 or eri.shape[0] == 0:
+        raise ValueError("eri_no must have shape (norb,norb,norb,norb)")
+    if not np.all(np.isfinite(eri)):
+        raise ValueError("eri_no must contain only finite values")
+    floor = float(denominator_floor)
+    if not np.isfinite(floor) or floor <= 0.0:
+        raise ValueError("denominator_floor must be positive and finite")
+
+    norb = eri.shape[0]
+    i, j, k, l = np.indices((norb, norb, norb, norb))
+    numerators = (
+        eri[i, j, k, l],
+        eri[i, k, j, l],
+        eri[i, l, j, k],
+    )
+    if mode == "self_coulomb":
+        orbital = np.arange(norb)
+        self_coulomb = eri[orbital, orbital, orbital, orbital]
+        scale = float(np.max(np.abs(self_coulomb)))
+        if scale == 0.0:
+            raise ValueError("all self-Coulomb norms are zero")
+        if np.any(self_coulomb <= floor * scale):
+            bad = np.flatnonzero(self_coulomb <= floor * scale).tolist()
+            raise ValueError(
+                "non-positive or numerically zero (pp|pp) values for "
+                f"natural orbitals {bad}"
+            )
+        fourth_roots = np.power(self_coulomb, 0.25)
+        denominator = (
+            fourth_roots[i] * fourth_roots[j]
+            * fourth_roots[k] * fourth_roots[l]
+        )
+        channels = [numerator / denominator for numerator in numerators]
+    else:
+        pair = np.arange(norb)
+        pair_norm = eri[
+            pair[:, None], pair[None, :],
+            pair[:, None], pair[None, :],
+        ]
+        pair_scale = float(np.max(np.abs(pair_norm)))
+        if pair_scale == 0.0:
+            raise ValueError("all Coulomb transition-density norms are zero")
+        pair_norm[np.abs(pair_norm) <= floor * pair_scale] = 0.0
+        if np.min(pair_norm) < -floor * pair_scale:
+            raise ValueError("Coulomb transition-density norm is negative")
+        pair_norm = np.maximum(pair_norm, 0.0)
+        denominators = (
+            np.sqrt(pair_norm[i, j] * pair_norm[k, l]),
+            np.sqrt(pair_norm[i, k] * pair_norm[j, l]),
+            np.sqrt(pair_norm[i, l] * pair_norm[j, k]),
+        )
+        channels = []
+        for numerator, denominator in zip(numerators, denominators):
+            tolerance = max(
+                10.0 * floor,
+                10.0 * np.finfo(float).eps,
+            ) * pair_scale
+            violation = np.abs(numerator) - denominator
+            if np.any(violation > tolerance):
+                maximum = float(np.max(violation))
+                raise ValueError(
+                    "NO ERIs violate the Coulomb Cauchy-Schwarz bound by "
+                    f"{maximum:.3e}"
+                )
+            value = np.zeros_like(numerator)
+            np.divide(
+                numerator, denominator, out=value,
+                where=denominator > floor * pair_scale,
+            )
+            channels.append(np.clip(value, -1.0, 1.0))
+
+    descriptors = np.stack(channels, axis=-1)
+    if not np.all(np.isfinite(descriptors)):
+        raise ValueError("Coulomb descriptors contain non-finite values")
+    return descriptors
+
+
 def _full_index_output_subdirectory():
     """Return one safe calculation-local directory name from config."""
     value = str(getattr(
@@ -142,15 +286,216 @@ def _capture_search_sigterm():
         signal.signal(signal.SIGTERM, previous)
 
 
-def _data_fingerprint(n_data, rdm2_no_data):
+def _data_fingerprint(*values):
     """Hash ordered regression inputs so saved splits cannot be replayed wrong."""
     digest = hashlib.sha256()
-    for value in (n_data, rdm2_no_data):
+    for value in values:
         array = np.ascontiguousarray(value)
         digest.update(str(array.shape).encode("ascii"))
         digest.update(array.dtype.str.encode("ascii"))
         digest.update(array.tobytes())
     return digest.hexdigest()
+
+
+def _full_index_data_fingerprint(
+        n_data, rdm2_no_data, descriptor_data, descriptor_summary):
+    """Fingerprint targets plus every source needed by descriptor replay."""
+    values = [n_data, rdm2_no_data]
+    if descriptor_data is not None:
+        source_fingerprint = descriptor_summary.get(
+            "source_fingerprint_sha256"
+        )
+        if not source_fingerprint:
+            raise ValueError(
+                "enabled Coulomb descriptors require a source fingerprint"
+            )
+        values.extend((
+            descriptor_data,
+            np.asarray(str(source_fingerprint)),
+        ))
+    return _data_fingerprint(*values)
+
+
+def _basis_key(value):
+    return re.sub(r"[^a-z0-9]", "", str(value).lower())
+
+
+def _declared_basis_in_geometry(folder):
+    """Read the basis literal saved in a generated geometry script, if any."""
+    pattern = re.compile(r"^\s*basis\s*=\s*['\"]([^'\"]+)['\"]")
+    for filename in natsorted(os.listdir(folder)):
+        if not filename.endswith(".py"):
+            continue
+        path = os.path.join(folder, filename)
+        with open(path, encoding="utf-8") as handle:
+            for line in handle:
+                match = pattern.match(line)
+                if match:
+                    return match.group(1)
+    return None
+
+
+def _aligned_coulomb_geometry_files(molecule):
+    """Return aligned occupation, 2-RDM, and NO-coefficient files."""
+    dataset = get_calculation_name(TEMPLATE, molecule=molecule)
+    base = f"{dataset}_calculations"
+    suffixes = {
+        "occupation": "_occ_spin_summed.npy",
+        "rdm2": "_rdm2_no.npy",
+        "C_no": "_C_no.npy",
+    }
+    by_kind = {kind: {} for kind in suffixes}
+    for root, _, files in os.walk(base):
+        for filename in files:
+            for kind, suffix in suffixes.items():
+                if not filename.endswith(suffix):
+                    continue
+                if root in by_kind[kind]:
+                    raise ValueError(
+                        f"multiple {kind} files found in geometry folder {root}"
+                    )
+                by_kind[kind][root] = os.path.join(root, filename)
+
+    folder_sets = {kind: set(paths) for kind, paths in by_kind.items()}
+    if not folder_sets["occupation"]:
+        raise FileNotFoundError(
+            f"No Coulomb-descriptor inputs found under {base!r}."
+        )
+    if not (
+        folder_sets["occupation"]
+        == folder_sets["rdm2"]
+        == folder_sets["C_no"]
+    ):
+        details = ", ".join(
+            f"{kind}={len(folders)}"
+            for kind, folders in folder_sets.items()
+        )
+        raise ValueError(
+            "occupation, 2-RDM, and C_no geometry folders do not align: "
+            + details
+        )
+    folders = natsorted(folder_sets["occupation"])
+    return base, dataset, folders, by_kind
+
+
+def load_coulomb_descriptor_scan(
+        n_data, rdm2_no_data, molecule, basis,
+        mode="self_coulomb", denominator_floor=1e-14):
+    """Rebuild NO-basis ERIs and descriptors aligned with regression rows."""
+    mode = _normalize_coulomb_descriptor_mode(mode)
+    if mode == "none":
+        return None, {
+            "mode": "none",
+            "enabled": False,
+            "feature_names": [],
+        }
+    base, dataset, folders, by_kind = _aligned_coulomb_geometry_files(
+        molecule
+    )
+    n_data = np.asarray(n_data)
+    rdm2_no_data = np.asarray(rdm2_no_data)
+    if len(folders) != len(n_data) or len(folders) != len(rdm2_no_data):
+        raise ValueError(
+            "C_no geometry ordering does not match the occupation/2-RDM "
+            "regression data"
+        )
+    for geometry, folder in enumerate(folders):
+        loaded_n = np.load(by_kind["occupation"][folder])
+        loaded_rdm2 = np.load(by_kind["rdm2"][folder])
+        if _data_fingerprint(
+                loaded_n, loaded_rdm2) != _data_fingerprint(
+                    n_data[geometry], rdm2_no_data[geometry]):
+            raise ValueError(
+                "C_no geometry ordering does not match the occupation/2-RDM "
+                f"regression data at geometry row {geometry}"
+            )
+
+    requested_basis = _basis_key(basis)
+    declared = {
+        value for value in (
+            _declared_basis_in_geometry(folder) for folder in folders
+        ) if value is not None
+    }
+    if declared and {
+            _basis_key(value) for value in declared} != {requested_basis}:
+        raise ValueError(
+            f"Configured basis {basis!r} does not match geometry data bases "
+            f"{sorted(declared)!r} under {base!r}."
+        )
+
+    norb = n_data.shape[1]
+    descriptors = []
+    source_digest = hashlib.sha256()
+    source_digest.update(_data_fingerprint(np.asarray([
+        str(dataset), str(molecule), str(basis), str(mode),
+    ])).encode("ascii"))
+    for folder in folders:
+        R = _parse_R_from_folder(os.path.basename(folder), dataset)
+        real_C_no = np.real_if_close(np.load(by_kind["C_no"][folder]))
+        if np.iscomplexobj(real_C_no):
+            raise ValueError(
+                f"{by_kind['C_no'][folder]} contains complex coefficients; "
+                "the descriptor pipeline currently supports real orbitals"
+            )
+        C_no = np.asarray(real_C_no, dtype=float)
+        if C_no.ndim != 2 or C_no.shape[1] != norb:
+            raise ValueError(
+                f"{by_kind['C_no'][folder]} has shape {C_no.shape}; "
+                f"expected (*,{norb})"
+            )
+        source_digest.update(_data_fingerprint(
+            np.asarray(os.path.basename(folder)),
+            np.asarray(R, dtype=float),
+            C_no,
+        ).encode("ascii"))
+        try:
+            _, _, eri_no = _build_integrals_no(
+                R, C_no, dataset, basis, molecule=molecule
+            )
+        except Exception as exc:
+            raise ValueError(
+                f"Could not rebuild {basis} NO integrals for {folder}; "
+                "check that config.py BASIS matches the saved calculation."
+            ) from exc
+        if eri_no.shape != (norb, norb, norb, norb):
+            raise ValueError(
+                f"NO ERI shape {eri_no.shape} does not match norb={norb}"
+            )
+        descriptors.append(build_coulomb_descriptor_tensor(
+            eri_no, mode=mode, denominator_floor=denominator_floor
+        ))
+    descriptor_data = np.asarray(descriptors, dtype=float)
+    if mode == "self_coulomb":
+        formula = (
+            "u_ab_cd=(ab|cd)/"
+            "[(aa|aa)(bb|bb)(cc|cc)(dd|dd)]^(1/4)"
+        )
+    else:
+        formula = (
+            "z_ab_cd=(ab|cd)/sqrt[(ab|ab)(cd|cd)]"
+        )
+    return descriptor_data, {
+        "enabled": True,
+        "mode": mode,
+        "feature_names": list(FULL_INDEX_COULOMB_DESCRIPTOR_NAMES[mode]),
+        "definition": (
+            "three normalized NO Coulomb crossings: (ij|kl), (ik|jl), "
+            "and (il|jk)"
+        ),
+        "formula": formula,
+        "phase_behavior": (
+            "covariant under real natural-orbital sign changes with factor "
+            "eta_i*eta_j*eta_k*eta_l, where eta is the orbital gauge flip"
+        ),
+        "source": "saved C_no plus rebuilt electron-repulsion integrals",
+        "source_fingerprint_sha256": source_digest.hexdigest(),
+        "uses_fci_target_information": False,
+        "data_root": base,
+        "basis_declared_by_geometry_scripts": sorted(declared),
+        "denominator_floor": float(denominator_floor),
+        "minimum": float(np.min(descriptor_data)),
+        "maximum": float(np.max(descriptor_data)),
+    }
 
 
 def _json_number(value):
@@ -267,8 +612,19 @@ def _full_index_table(norb):
     return indices
 
 
-def build_full_index_features(n_per_spin, orbital_roles, indices):
-    """Build local one-orbital and primitive-delta rows geometry-major."""
+def build_full_index_features(
+        n_per_spin, orbital_roles, indices,
+        coulomb_descriptor_rows=None, coulomb_descriptor_mode="none"):
+    """Build geometry-major scalar rows for full-index discovery.
+
+    The original 22 columns always retain their order.  When enabled, the
+    three normalized Coulomb crossings are appended after ``c_l`` so an A/B
+    comparison changes no pre-existing input coordinate.
+    """
+    descriptor_mode = _normalize_coulomb_descriptor_mode(
+        coulomb_descriptor_mode
+    )
+    feature_names = _full_index_feature_names(descriptor_mode)
     n_per_spin = np.asarray(n_per_spin, dtype=float)
     orbital_roles = np.asarray(orbital_roles, dtype=float)
     indices = np.asarray(indices, dtype=int)
@@ -304,16 +660,46 @@ def build_full_index_features(n_per_spin, orbital_roles, indices):
     )
     holes = 1.0 - occupations
     amplitudes = roles * np.sqrt(occupations)
-    return np.concatenate(
-        (occupations, roles, delta_rows, holes, amplitudes), axis=2
-    ).reshape(
-        n_geometry * n_index, len(FULL_INDEX_FEATURE_NAMES)
+    feature_blocks = [occupations, roles, delta_rows, holes, amplitudes]
+    if descriptor_mode == "none":
+        if coulomb_descriptor_rows is not None:
+            raise ValueError(
+                "coulomb_descriptor_rows were supplied while descriptor "
+                "mode is 'none'"
+            )
+    else:
+        descriptors = np.asarray(coulomb_descriptor_rows, dtype=float)
+        expected = (n_geometry, n_index, 3)
+        if descriptors.shape != expected:
+            raise ValueError(
+                "coulomb_descriptor_rows has shape "
+                f"{descriptors.shape}; expected {expected}"
+            )
+        if not np.all(np.isfinite(descriptors)):
+            raise ValueError("Coulomb descriptor rows must be finite")
+        feature_blocks.append(descriptors)
+    return np.concatenate(feature_blocks, axis=2).reshape(
+        n_geometry * n_index, len(feature_names)
     )
 
 
+def _coulomb_descriptor_rows(descriptor_data, indices):
+    """Gather geometry-major descriptor rows for one full index table."""
+    descriptor_data = np.asarray(descriptor_data, dtype=float)
+    indices = np.asarray(indices, dtype=int)
+    return descriptor_data[
+        :, indices[:, 0], indices[:, 1],
+        indices[:, 2], indices[:, 3], :,
+    ]
+
+
 def build_full_index_cumulant_dataset(
-        n_data, rdm2_no_data, orbital_roles):
+        n_data, rdm2_no_data, orbital_roles,
+        coulomb_descriptor_data=None, coulomb_descriptor_mode="none"):
     """Pool every ordered cumulant element, including all-equal tuples."""
+    descriptor_mode = _normalize_coulomb_descriptor_mode(
+        coulomb_descriptor_mode
+    )
     n_data = np.asarray(n_data, dtype=float)
     rdm2_no_data = np.asarray(rdm2_no_data, dtype=float)
     if n_data.ndim != 2:
@@ -328,11 +714,39 @@ def build_full_index_cumulant_dataset(
         raise ValueError("occupations and 2-RDM targets must be finite")
     infer_constant_electron_count(n_data)
 
+    if descriptor_mode == "none":
+        if coulomb_descriptor_data is not None:
+            raise ValueError(
+                "coulomb_descriptor_data were supplied while descriptor "
+                "mode is 'none'"
+            )
+        descriptor_rows = None
+    else:
+        descriptor_data = np.asarray(coulomb_descriptor_data, dtype=float)
+        descriptor_shape = (
+            n_geometry, norb, norb, norb, norb, 3
+        )
+        if descriptor_data.shape != descriptor_shape:
+            raise ValueError(
+                "coulomb_descriptor_data has shape "
+                f"{descriptor_data.shape}; expected {descriptor_shape}"
+            )
+        if not np.all(np.isfinite(descriptor_data)):
+            raise ValueError("Coulomb descriptor data must be finite")
+
     n = 0.5 * n_data
     if np.min(n) < -1e-10 or np.max(n) > 1.0 + 1e-10:
         raise ValueError("per-spin occupations must lie in [0,1]")
     indices = _full_index_table(norb)
-    X = build_full_index_features(n, orbital_roles, indices)
+    if descriptor_mode != "none":
+        descriptor_rows = _coulomb_descriptor_rows(
+            descriptor_data, indices
+        )
+    X = build_full_index_features(
+        n, orbital_roles, indices,
+        coulomb_descriptor_rows=descriptor_rows,
+        coulomb_descriptor_mode=descriptor_mode,
+    )
     delta_tensor = 0.5 * (rdm2_no_data - hf_rdm2(n_data))
     target_by_geometry = delta_tensor[
         :, indices[:, 0], indices[:, 1], indices[:, 2], indices[:, 3]
@@ -350,14 +764,19 @@ def build_full_index_cumulant_dataset(
         "index_deltas": _kronecker_features(indices),
         "signature_by_index": signatures_by_index,
     }
-    return X, y, list(FULL_INDEX_FEATURE_NAMES), metadata
+    if descriptor_mode != "none":
+        metadata.update({
+            "coulomb_descriptor_mode": descriptor_mode,
+            "coulomb_descriptor_data": descriptor_data,
+        })
+    return X, y, list(_full_index_feature_names(descriptor_mode)), metadata
 
 
 def build_full_index_h2_cumulant_dataset(
-        n_data, rdm2_no_data, orbital_roles):
+        n_data, rdm2_no_data, orbital_roles, **kwargs):
     """Backward-compatible alias for the generic full-index dataset builder."""
     return build_full_index_cumulant_dataset(
-        n_data, rdm2_no_data, orbital_roles
+        n_data, rdm2_no_data, orbital_roles, **kwargs
     )
 
 
@@ -379,11 +798,15 @@ def _full_index_context_statistics(
     """Validate full-index rows and summarize their discrete contexts."""
     X = np.asarray(X, dtype=float)
     y = np.asarray(y, dtype=float)
-    if X.ndim != 2 or X.shape[1] != len(FULL_INDEX_FEATURE_NAMES):
+    supported_widths = {
+        len(_full_index_feature_names(mode))
+        for mode in FULL_INDEX_COULOMB_DESCRIPTOR_MODES
+    }
+    if X.ndim != 2 or X.shape[1] not in supported_widths:
         raise ValueError(
-            "X must have shape "
-            f"(n_rows,{len(FULL_INDEX_FEATURE_NAMES)}) in the full-index "
-            "feature schema"
+            "X must use a supported full-index feature width; expected "
+            f"one of {sorted(supported_widths)}, got "
+            f"{None if X.ndim != 2 else X.shape[1]}"
         )
     if y.ndim != 1 or len(y) != len(X) or not len(y):
         raise ValueError("y must be a non-empty 1-D array matching X")
@@ -1133,18 +1556,30 @@ def _prediction_symmetry_audit(prediction, metadata, n_geometry, norb):
 
 
 def _permutation_equivariance_audit(
-        expression, n_data, orbital_roles, metadata, test_geometries):
+        expression, n_data, orbital_roles, metadata, test_geometries,
+        feature_names):
     n_data = np.asarray(n_data, dtype=float)
     roles = np.asarray(orbital_roles, dtype=float)
     test = np.asarray(test_geometries, dtype=int)
     indices = np.asarray(metadata["index_table"], dtype=int)
     norb = n_data.shape[1]
+    descriptor_mode = metadata.get("coulomb_descriptor_mode", "none")
+    descriptor_data = metadata.get("coulomb_descriptor_data")
     max_permutations = math.factorial(norb) if norb <= 6 else 120
     permutation_rows = list(islice(permutations(range(norb)), max_permutations))
 
-    original_X = build_full_index_features(0.5 * n_data, roles, indices)
+    original_descriptor_rows = None
+    if descriptor_mode != "none":
+        original_descriptor_rows = _coulomb_descriptor_rows(
+            descriptor_data, indices
+        )
+    original_X = build_full_index_features(
+        0.5 * n_data, roles, indices,
+        coulomb_descriptor_rows=original_descriptor_rows,
+        coulomb_descriptor_mode=descriptor_mode,
+    )
     original = evaluate_index_expression(
-        expression, original_X, FULL_INDEX_FEATURE_NAMES
+        expression, original_X, feature_names
     )
     original_tensor = scatter_full_index_predictions(
         original, metadata, len(n_data), norb, fill_value=0.0
@@ -1152,11 +1587,23 @@ def _permutation_equivariance_audit(
     maximum = 0.0
     for permutation in permutation_rows:
         order = np.asarray(permutation, dtype=int)
+        permuted_descriptor_rows = None
+        if descriptor_mode != "none":
+            permuted_descriptor_data = np.asarray(descriptor_data)[test]
+            for axis in range(1, 5):
+                permuted_descriptor_data = np.take(
+                    permuted_descriptor_data, order, axis=axis
+                )
+            permuted_descriptor_rows = _coulomb_descriptor_rows(
+                permuted_descriptor_data, indices
+            )
         permuted_X = build_full_index_features(
-            0.5 * n_data[test][:, order], roles[order], indices
+            0.5 * n_data[test][:, order], roles[order], indices,
+            coulomb_descriptor_rows=permuted_descriptor_rows,
+            coulomb_descriptor_mode=descriptor_mode,
         )
         permuted_prediction = evaluate_index_expression(
-            expression, permuted_X, FULL_INDEX_FEATURE_NAMES
+            expression, permuted_X, feature_names
         ).reshape(len(test), len(indices))
         mapped = order[indices]
         expected = original_tensor[test][
@@ -1173,8 +1620,8 @@ def _permutation_equivariance_audit(
     }
 
 
-def _symbolic_difference(expression, reference):
-    symbols = {name: sp.Symbol(name) for name in FULL_INDEX_FEATURE_NAMES}
+def _symbolic_difference(expression, reference, feature_names):
+    symbols = {name: sp.Symbol(name) for name in feature_names}
     try:
         difference = sp.simplify(
             sp.sympify(str(expression), locals=symbols)
@@ -1194,31 +1641,42 @@ def _symbolic_difference(expression, reference):
 
 
 def _postfit_reference_certification(
-        expression, X, y, metadata, rows, orbital_roles, seed):
+        expression, X, y, metadata, rows, orbital_roles, seed,
+        feature_names):
     """Consult the known two-electron law after ``expression`` is frozen."""
     reference = evaluate_index_expression(
-        TWO_ELECTRON_FULL_REFERENCE, X, FULL_INDEX_FEATURE_NAMES
+        TWO_ELECTRON_FULL_REFERENCE, X, feature_names
     )
     signed_amplitude_reference = evaluate_index_expression(
         TWO_ELECTRON_SIGNED_AMPLITUDE_REFERENCE,
-        X, FULL_INDEX_FEATURE_NAMES,
+        X, feature_names,
     )
     learned = evaluate_index_expression(
-        expression, X, FULL_INDEX_FEATURE_NAMES
+        expression, X, feature_names
     )
     indices = np.asarray(metadata["index_table"], dtype=int)
     norb = len(orbital_roles)
     rng = np.random.default_rng(int(seed) + 104729)
     synthetic_n = rng.uniform(0.02, 0.98, size=(128, norb))
+    descriptor_mode = metadata.get("coulomb_descriptor_mode", "none")
+    synthetic_descriptor_rows = None
+    if descriptor_mode != "none":
+        descriptor_data = np.asarray(metadata["coulomb_descriptor_data"])
+        geometry_cycle = np.arange(len(synthetic_n)) % len(descriptor_data)
+        synthetic_descriptor_rows = _coulomb_descriptor_rows(
+            descriptor_data[geometry_cycle], indices
+        )
     synthetic_X = build_full_index_features(
-        synthetic_n, orbital_roles, indices
+        synthetic_n, orbital_roles, indices,
+        coulomb_descriptor_rows=synthetic_descriptor_rows,
+        coulomb_descriptor_mode=descriptor_mode,
     )
     synthetic_reference = evaluate_index_expression(
         TWO_ELECTRON_FULL_REFERENCE, synthetic_X,
-        FULL_INDEX_FEATURE_NAMES
+        feature_names
     )
     synthetic_learned = evaluate_index_expression(
-        expression, synthetic_X, FULL_INDEX_FEATURE_NAMES
+        expression, synthetic_X, feature_names
     )
     return {
         "timing_policy": (
@@ -1249,7 +1707,9 @@ def _postfit_reference_certification(
             "physical": False,
             "purpose": (
                 "post-fit algebraic stress test away from the H2 sum(n)=1 "
-                "manifold; it is not training data or a physical RDM set"
+                "manifold; when Coulomb inputs are enabled, observed "
+                "descriptor tensors are cycled across these occupation rows; "
+                "it is not training data or a physical RDM set"
             ),
             "samples": int(len(synthetic_n)),
             "metrics": _array_metrics(
@@ -1257,7 +1717,7 @@ def _postfit_reference_certification(
             ),
         },
         "symbolic_comparison": _symbolic_difference(
-            expression, TWO_ELECTRON_FULL_REFERENCE
+            expression, TWO_ELECTRON_FULL_REFERENCE, feature_names
         ),
         "topology_interpretation_added_postfit": (
             POSTFIT_TOPOLOGY_INTERPRETATION
@@ -1266,7 +1726,8 @@ def _postfit_reference_certification(
 
 
 def _conditional_postfit_reference_certification(
-        expression, X, y, metadata, rows, orbital_roles, seed, n_data):
+        expression, X, y, metadata, rows, orbital_roles, seed, n_data,
+        feature_names=None):
     """Apply the analytical benchmark only to its two-electron domain."""
     electron_count, _ = infer_constant_electron_count(n_data)
     if electron_count != 2:
@@ -1277,8 +1738,11 @@ def _conditional_postfit_reference_certification(
                 f"the loaded dataset has N={electron_count}"
             ),
         }
+    if feature_names is None:
+        feature_names = list(FULL_INDEX_FEATURE_NAMES)
     return _postfit_reference_certification(
-        expression, X, y, metadata, rows, orbital_roles, seed
+        expression, X, y, metadata, rows, orbital_roles, seed,
+        feature_names
     )
 
 
@@ -2115,11 +2579,12 @@ def _generate_full_tensor_plot_suite(
 
 
 def _postprocess_variant(
-        variant, expression, X, y, metadata, rows, n_data, rdm2_no_data,
-        orbital_roles, molecule, basis, outdir, seed, tolerance,
+        variant, expression, X, y, metadata, rows, feature_names,
+        n_data, rdm2_no_data, orbital_roles, molecule, basis, outdir,
+        seed, tolerance,
         positivity_tolerance, plot_all_elements, plot_cumulant_elements):
     prediction = evaluate_index_expression(
-        expression, X, FULL_INDEX_FEATURE_NAMES
+        expression, X, feature_names
     )
     n_geometry, norb = n_data.shape
     delta_prediction, gamma_prediction = reconstruct_full_gamma(
@@ -2165,9 +2630,11 @@ def _postprocess_variant(
         "orbital_relabeling_equivariance": _permutation_equivariance_audit(
             expression, n_data, orbital_roles, metadata,
             np.unique(metadata["geometry_index"][rows["test"]]),
+            feature_names,
         ),
         "postfit_reference": _conditional_postfit_reference_certification(
-            expression, X, y, metadata, rows, orbital_roles, seed, n_data
+            expression, X, y, metadata, rows, orbital_roles, seed, n_data,
+            feature_names,
         ),
         "tensor_diagnostics": _tensor_diagnostic_summary(
             diagnostic_series, tolerance, positivity_tolerance
@@ -2259,6 +2726,11 @@ def postprocess_full_index_cumulant_payload(
             "saved geometry split does not reproduce its recorded row counts"
         )
     roles = np.asarray(payload["orbital_roles"]["values"], dtype=float)
+    feature_names = list(payload["feature_names"])
+    if X.ndim != 2 or X.shape[1] != len(feature_names):
+        raise ValueError(
+            "postprocessing feature matrix does not match the saved schema"
+        )
     tolerance = float(payload.get("support_tolerance", 1e-8))
     positivity_tolerance = float(payload.get(
         "positivity_tolerance", getattr(cfg, "RDM2_SDP_TOL", 1e-8)
@@ -2280,8 +2752,9 @@ def postprocess_full_index_cumulant_payload(
     for variant in ("raw", "clean"):
         prediction, variant_result = _postprocess_variant(
             variant, result[variant]["expression"], X, y, metadata, rows,
-            n_data, rdm2_no_data, roles, payload["geometry_mode"],
-            payload["basis"], outdir, payload["split_seed"], tolerance,
+            feature_names, n_data, rdm2_no_data, roles,
+            payload["geometry_mode"], payload["basis"], outdir,
+            payload["split_seed"], tolerance,
             positivity_tolerance, plot_all_elements,
             plot_cumulant_elements,
         )
@@ -2306,6 +2779,14 @@ def run_full_index_cumulant_discovery(
         split_seed = 0 if configured_seed is None else int(configured_seed)
 
     n_data, rdm2_no_data, norb = load_regression_data(molecule=molecule)
+    descriptor_mode = _configured_coulomb_descriptor_mode()
+    descriptor_floor = float(getattr(
+        cfg, "FULL_INDEX_COULOMB_DENOMINATOR_FLOOR", 1e-14
+    ))
+    descriptor_data, descriptor_summary = load_coulomb_descriptor_scan(
+        n_data, rdm2_no_data, molecule, cfg.BASIS,
+        mode=descriptor_mode, denominator_floor=descriptor_floor,
+    )
     geometry_split = geometry_train_test_rows(
         np.arange(len(n_data), dtype=int),
         test_fraction=float(test_fraction), seed=int(split_seed),
@@ -2316,9 +2797,11 @@ def run_full_index_cumulant_discovery(
         n_data, geometry_split["train_geometries"], threshold=role_threshold
     )
     X, y, names, metadata = build_full_index_cumulant_dataset(
-        n_data, rdm2_no_data, roles
+        n_data, rdm2_no_data, roles,
+        coulomb_descriptor_data=descriptor_data,
+        coulomb_descriptor_mode=descriptor_mode,
     )
-    if names != list(FULL_INDEX_FEATURE_NAMES):
+    if names != list(_full_index_feature_names(descriptor_mode)):
         raise AssertionError("full-index feature names changed unexpectedly")
     train_rows = np.flatnonzero(np.isin(
         metadata["geometry_index"], geometry_split["train_geometries"]
@@ -2407,8 +2890,11 @@ def run_full_index_cumulant_discovery(
     )
     role_by_geometry = np.where(n_data >= role_threshold, 1.0, -1.0)
     payload = {
-        "schema_version": 4,
-        "experiment": "full_index_cumulant_with_holes_and_amplitudes",
+        "schema_version": 5,
+        "experiment": (
+            "full_index_cumulant_with_holes_amplitudes_and_optional_"
+            "coulomb_descriptors"
+        ),
         "dataset": dataset,
         "output_subdirectory": _full_index_output_subdirectory(),
         "geometry_mode": str(molecule),
@@ -2436,6 +2922,7 @@ def run_full_index_cumulant_discovery(
             "retained during reconstruction"
         ),
         "feature_names": names,
+        "coulomb_descriptors": descriptor_summary,
         "derived_one_orbital_features": {
             "holes": "h_a=1-n_a",
             "signed_amplitudes": "c_a=s_a*sqrt(n_a)",
@@ -2474,8 +2961,8 @@ def run_full_index_cumulant_discovery(
         "electron_count": int(electron_count),
         "n_geometry": int(len(n_data)),
         "norb": int(norb),
-        "data_fingerprint_sha256": _data_fingerprint(
-            n_data, rdm2_no_data
+        "data_fingerprint_sha256": _full_index_data_fingerprint(
+            n_data, rdm2_no_data, descriptor_data, descriptor_summary
         ),
         "rows_per_geometry": int(len(metadata["index_table"])),
         "rows": int(len(X)),
@@ -2541,6 +3028,13 @@ def run_full_index_cumulant_discovery(
     print(f"  electrons: {electron_count}")
     print(f"  rows: {len(X)} ({len(metadata['index_table'])} per geometry)")
     print(f"  features: {', '.join(names)}")
+    print(f"  Coulomb descriptors: {descriptor_mode}")
+    if descriptor_data is not None:
+        print(
+            "  Coulomb descriptor range: "
+            f"[{descriptor_summary['minimum']:.6g}, "
+            f"{descriptor_summary['maximum']:.6g}]"
+        )
     print(f"  equality patterns: {len(unique_signatures)}")
     print(f"  orbital roles supplied individually: {roles.astype(int).tolist()}")
     print(
@@ -2580,10 +3074,10 @@ def run_full_index_cumulant_discovery(
         raw = best["raw"]
         clean = str(_snap_equation(raw))
         raw_prediction = evaluate_index_expression(
-            raw, X, FULL_INDEX_FEATURE_NAMES
+            raw, X, names
         )
         clean_prediction = evaluate_index_expression(
-            clean, X, FULL_INDEX_FEATURE_NAMES
+            clean, X, names
         )
         model_prediction = np.asarray(model.predict(X), dtype=float).reshape(-1)
         run_directory = _model_run_directory(model)
@@ -2735,7 +3229,8 @@ def rerun_full_index_cumulant_postprocessing(molecule=None):
         payload = json.load(handle)
     if payload.get("expression") is None:
         raise ValueError("saved artifact has no completed expression")
-    if int(payload.get("schema_version", 0)) < 4:
+    schema_version = int(payload.get("schema_version", 0))
+    if schema_version < 4:
         raise ValueError(
             "saved full-index artifact predates the holes/signed-amplitudes "
             "feature schema; rerun the symbolic search before using "
@@ -2748,7 +3243,29 @@ def rerun_full_index_cumulant_postprocessing(molecule=None):
         raise ValueError("saved orbital count does not match the current dataset")
     if int(payload.get("n_geometry", -1)) != len(n_data):
         raise ValueError("saved geometry count does not match the current dataset")
-    current_fingerprint = _data_fingerprint(n_data, rdm2_no_data)
+    descriptor_record = payload.get("coulomb_descriptors", {})
+    descriptor_mode = _normalize_coulomb_descriptor_mode(
+        descriptor_record.get("mode", "none")
+    )
+    if schema_version < 5 and descriptor_mode != "none":
+        raise ValueError(
+            "saved artifact has Coulomb descriptors but predates their "
+            "replay schema"
+        )
+    descriptor_floor = float(descriptor_record.get(
+        "denominator_floor", 1e-14
+    ))
+    descriptor_data, rebuilt_descriptor_summary = (
+        load_coulomb_descriptor_scan(
+            n_data, rdm2_no_data, molecule, payload["basis"],
+            mode=descriptor_mode,
+            denominator_floor=descriptor_floor,
+        )
+    )
+    current_fingerprint = _full_index_data_fingerprint(
+        n_data, rdm2_no_data, descriptor_data,
+        rebuilt_descriptor_summary,
+    )
     saved_fingerprint = payload.get("data_fingerprint_sha256")
     if saved_fingerprint != current_fingerprint:
         raise ValueError(
@@ -2757,12 +3274,21 @@ def rerun_full_index_cumulant_postprocessing(molecule=None):
         )
     roles = np.asarray(payload["orbital_roles"]["values"], dtype=float)
     X, y, names, metadata = build_full_index_cumulant_dataset(
-        n_data, rdm2_no_data, roles
+        n_data, rdm2_no_data, roles,
+        coulomb_descriptor_data=descriptor_data,
+        coulomb_descriptor_mode=descriptor_mode,
     )
     if names != payload["feature_names"]:
         raise ValueError("saved feature schema does not match the current code")
     if int(payload.get("rows", -1)) != len(X):
         raise ValueError("saved row count does not match the current dataset")
+    if descriptor_mode != "none":
+        saved_descriptor_names = descriptor_record.get("feature_names")
+        if saved_descriptor_names != rebuilt_descriptor_summary["feature_names"]:
+            raise ValueError(
+                "saved Coulomb descriptor schema does not match the current "
+                "implementation"
+            )
     payload["status"] = "postprocessing"
     payload.pop("error", None)
     _write_results(outdir, payload)

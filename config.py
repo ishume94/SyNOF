@@ -2,7 +2,7 @@
 POINTS = 100
 R_MIN = 0.5
 R_MAX = 5.0
-BASIS = "6-31G"
+BASIS = "STO-3G"
 
 # Geometry selection
 # Supported values for MOLECULE:
@@ -89,10 +89,18 @@ RANDOM_STATE = 0
 #
 # This is one unrestricted scalar PySR tree over indexed occupations, holes,
 # signed natural amplitudes, individual orbital phase roles, and the six
-# primitive Kronecker deltas.  The remaining PySR controls (timeout,
-# populations, iterations, precision, etc.) come from the general settings
-# above.  Keep this augmented A/B run separate from the 14-feature baseline.
-FULL_INDEX_OUTPUT_SUBDIR = "full_index_cumulant_holes_cp"
+# primitive Kronecker deltas.  The optional Coulomb mode appends three
+# normalized NO-integral crossings after the original 22 inputs; it does not
+# replace or reorder any occupation/index feature.  The remaining PySR
+# controls (timeout, populations, iterations, precision, etc.) come from the
+# general settings above.  Keep the Coulomb experiment separate from the
+# occupation-only A/B result.
+FULL_INDEX_OUTPUT_SUBDIR = "full_index_cumulant_holes_cp_coulomb"
+# "none" keeps the original 22 inputs.  "self_coulomb" (recommended) adds
+# dimensionless crossings normalized by orbital self-Coulomb integrals.
+# "transition_cosine" instead uses Coulomb-metric transition-density cosines.
+FULL_INDEX_COULOMB_DESCRIPTOR_MODE = "self_coulomb"
+FULL_INDEX_COULOMB_DENOMINATOR_FLOOR = 1e-14
 FULL_INDEX_TEST_FRACTION = 0.2
 FULL_INDEX_ROLE_THRESHOLD = 1.0
 FULL_INDEX_MAXSIZE = 40
@@ -123,7 +131,7 @@ FULL_INDEX_WARMUP_MAXSIZE_BY = 0.10
 FULL_INDEX_RANDOM_STATE = 0
 # Native PySR batches drive evolution, while Hall-of-Fame selection and the
 # 1e-15 early stop are still evaluated on all training rows.  A 4096-row batch
-# gives effectively certain coverage of all 51 H2/6-31G contexts each cycle;
-# PySR's default batch of 50 is far too small for this weighted problem.
+# gives broad coverage of the discrete delta/role contexts each cycle; PySR's
+# default batch of 50 is too small for this weighted problem.
 FULL_INDEX_BATCHING = True
 FULL_INDEX_BATCH_SIZE = 4096

@@ -13,7 +13,8 @@ def main():
             "Fit one unrestricted PySR expression to all ordered "
             "molecular cumulant elements, including all-equal rows, using "
             "occupations, individual orbital roles, and primitive Kronecker "
-            "equalities."
+            "equalities. Optional normalized Coulomb crossings are selected "
+            "by FULL_INDEX_COULOMB_DESCRIPTOR_MODE in config.py."
         )
     )
     parser.add_argument(
