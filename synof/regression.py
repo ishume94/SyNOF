@@ -552,10 +552,21 @@ def _fit_symbolic_regression(X, Y, loss_function=None, variable_names=None,
                              print_settings=True, output_directory=None,
                              run_id=None, deterministic=False, maxsize=None,
                              progress=None, expression_spec=None,
-                             settings_overrides=None):
+                             settings_overrides=None,
+                             structural_loss_function_expression=None,
+                             complexity_mapping=None):
     # Import lazily so diagnostics and expression post-processing do not start
     # Julia when no symbolic-regression fit is requested.
     from pysr import PySRRegressor
+
+    if (
+        loss_function is not None
+        and structural_loss_function_expression is not None
+    ):
+        raise ValueError(
+            "loss_function and structural_loss_function_expression are "
+            "mutually exclusive"
+        )
 
     print("Fitting PySR model...")
     settings = _get_pysr_settings()
@@ -683,10 +694,20 @@ def _fit_symbolic_regression(X, Y, loss_function=None, variable_names=None,
         batching=settings["batching"],
         batch_size=settings["batch_size"],
     )
-    if settings.get("complexity_of_constants") is not None:
+    if (
+        complexity_mapping is None
+        and settings.get("complexity_of_constants") is not None
+    ):
         kwargs["complexity_of_constants"] = settings[
             "complexity_of_constants"
         ]
+    if complexity_mapping is not None:
+        if (
+            not isinstance(complexity_mapping, str)
+            or not complexity_mapping.strip()
+        ):
+            raise TypeError("complexity_mapping must be a non-empty Julia string")
+        kwargs["complexity_mapping"] = complexity_mapping
     if output_directory is not None:
         kwargs["output_directory"] = os.fspath(output_directory)
     if run_id is not None:
@@ -695,8 +716,23 @@ def _fit_symbolic_regression(X, Y, loss_function=None, variable_names=None,
         kwargs["expression_spec"] = expression_spec
 
     if loss_function is None:
-        # Normal production path: built-in elementwise loss + parallel workers.
-        kwargs["elementwise_loss"] = settings["elementwise_loss"]
+        # Normal production path: built-in elementwise loss, or a guarded full
+        # objective which preserves the requested production runtime settings.
+        if structural_loss_function_expression is None:
+            kwargs["elementwise_loss"] = settings["elementwise_loss"]
+        else:
+            if (
+                not isinstance(structural_loss_function_expression, str)
+                or not structural_loss_function_expression.strip()
+            ):
+                raise TypeError(
+                    "structural_loss_function_expression must be a non-empty "
+                    "Julia string"
+                )
+            kwargs["loss_function_expression"] = (
+                structural_loss_function_expression
+            )
+            print("  PySR structural loss guard: enabled")
         if deterministic:
             kwargs["parallelism"] = "serial"
             kwargs["deterministic"] = True

@@ -87,11 +87,11 @@ RANDOM_STATE = 0
 
 # Full-index H2 cumulant rediscovery
 #
-# This is one unrestricted scalar PySR tree over indexed occupations, holes,
-# signed natural amplitudes, individual orbital phase roles, and the six
-# primitive Kronecker deltas.  The remaining PySR controls (timeout,
-# populations, iterations, precision, etc.) come from the general settings
-# above.  Keep this augmented A/B run separate from the 14-feature baseline.
+# This is one scalar PySR tree over the symmetry-unique indexed cumulant rows,
+# using occupations, holes, signed natural amplitudes, individual orbital phase
+# roles, and the six primitive Kronecker deltas.  Predictions are copied over
+# the exact real spin-summed 2-RDM symmetry orbit to reconstruct the full
+# tensor.  The remaining PySR controls come from the general settings above.
 FULL_INDEX_OUTPUT_SUBDIR = "full_index_cumulant_holes_cp"
 FULL_INDEX_TEST_FRACTION = 0.2
 FULL_INDEX_ROLE_THRESHOLD = 1.0
@@ -100,6 +100,8 @@ FULL_INDEX_MODEL_SELECTION = "accuracy"
 FULL_INDEX_ELEMENTWISE_LOSS = "L2DistLoss()"
 FULL_INDEX_EARLY_STOP_CONDITION = "f(loss, complexity) = (loss < 1e-15)"
 FULL_INDEX_BINARY_OPERATORS = ["+", "-", "*"]
+# The full-index runner permits occupation roots such as sqrt(n_i*n_j), but
+# rejects every PySR tree in which a sqrt argument depends on d_ij,...,d_kl.
 FULL_INDEX_UNARY_OPERATORS = ["sqrt"]
 FULL_INDEX_WEIGHTING = "context_relative_l2"
 # Build discrete contexts from the six primitive deltas and four individual
