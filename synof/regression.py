@@ -219,13 +219,6 @@ def best_equation_strings(model):
 
 
 def _recover_best_equation(model):
-    """Reload a partially-fitted model's on-disk hall_of_fame and return its best
-    equation string, or None if the search was cut short before writing anything.
-
-    PySR streams hall_of_fame.csv to [output_directory_]/[run_id_] during the
-    search, so after an interrupt (timeout kill, Ctrl-C) model.refresh() can pull
-    the best-so-far even though model.fit() never returned.
-    """
     if model is None:
         return None
     try:
@@ -236,13 +229,6 @@ def _recover_best_equation(model):
 
 
 def load_regression_data(molecule=None, basis=None):
-    """Load occupations + NO-basis 2-RDMs for one molecule's R scan.
-
-    molecule: MOLECULE-style name (e.g. "H4_linear") to read a system other than
-    the configured one (its basis-specific calculation folder must exist);
-    None = the configured cfg.MOLECULE.
-    basis: basis-set dataset to read; None = configured cfg.BASIS.
-    """
     calc_base_dir = get_calculation_directory(
         TEMPLATE, molecule=molecule, basis=basis
     )
@@ -539,8 +525,6 @@ def _fit_symbolic_regression(X, Y, variable_names=None,
                              weight_insert_node=None,
                              crossover_probability=None,
                              fast_cycle=None, turbo=None):
-    # Import lazily so diagnostics and expression post-processing do not start
-    # Julia when no symbolic-regression fit is requested.
     from pysr import PySRRegressor
 
     print("Fitting PySR model...")
@@ -663,7 +647,6 @@ def _fit_symbolic_regression(X, Y, variable_names=None,
         niterations=settings["niterations"],
         timeout_in_seconds=settings["timeout_in_seconds"],
         early_stop_condition=settings["early_stop_condition"],
-        # Gradually expose maxsize during the configured warmup.
         warmup_maxsize_by=settings["warmup_maxsize_by"],
         random_state=settings["random_state"],
         batching=settings["batching"],
@@ -722,8 +705,6 @@ def _fit_symbolic_regression(X, Y, variable_names=None,
             raise TypeError(f"{name} must be a boolean or None")
         kwargs[name] = bool(value)
 
-    # Normal production path: built-in elementwise loss, or a guarded full
-    # objective which preserves the requested production runtime settings.
     if structural_loss_function_expression is None:
         kwargs["elementwise_loss"] = settings["elementwise_loss"]
     else:
@@ -764,10 +745,6 @@ def _fit_symbolic_regression(X, Y, variable_names=None,
 
 
 def hf_rdm2(n_data):
-    """Mean-field part of the spin-summed 2-RDM in the NO basis, built from the
-    FCI occupations. PySCF chemist ordering D[p,q,r,s] = <a_p+ a_r+ a_s a_q>:
-    HF[p,q,r,s] = n_p n_r (d_pq d_rs - d_ps d_qr / 2).
-    """
     d = np.eye(n_data.shape[1])
     coul = np.einsum("ap,ar,pq,rs->apqrs", n_data, n_data, d, d)
     exch = np.einsum("ap,ar,ps,qr->apqrs", n_data, n_data, d, d)
@@ -785,7 +762,6 @@ def _hf_term_string(p, q, r, s):
 
 
 def _compose_fallback(pqrs, delta_eq):
-    """Plain-string composition, used only when sympy cannot parse the law."""
     hf = _hf_term_string(*pqrs)
     d = str(delta_eq).strip()
     try:
@@ -812,8 +788,6 @@ def _hf_expr(p, q, r, s):
 
 
 def _index_set_groups(col_indices, active_mask):
-    """Group active output columns by the set of orbital indices they involve,
-    so each group is fitted with only its own occupations as features."""
     groups = {}
     for col, pqrs in enumerate(col_indices):
         if not active_mask[col]:
@@ -835,11 +809,6 @@ def _snap_constant(c, tol):
 
 
 def _snap_equation(eq_str, tol=1e-2):
-    """Snap the float constants in an SR equation to 0 / integers / small
-    fractions (denominator <= 16), e.g. n_p*n_q/(-0.50000475) -> -2*n_p*n_q.
-    Un-snappable constants are left as-is. Values may change, so the raw fit is
-    kept alongside. Returns the cleaned string (or the original if unparsable).
-    """
     try:
         expr = sp.sympify(eq_str)
     except Exception:
@@ -853,19 +822,6 @@ def _snap_equation(eq_str, tol=1e-2):
 
 
 def _clean_equation(delta_eq, pqrs, names, X, y_total):
-    """Compose Gamma = HF + Delta symbolically (pqrs=None: no HF term, clean
-    `delta_eq` on its own), then snap floating constants to simple exact values
-    (0, integers, fractions with denominator <= 16), drop negligible additive
-    terms and simplify. Every candidate is kept only if its
-    L1 loss on this element's own Gamma data stays within
-    base*1.25 + 1e-3*mean|Gamma| + 1e-6.
-
-    Collapsing to exactly 0 is judged on an ABSOLUTE criterion instead
-    (loss(0) <= 1e-6 + 1e-3*mean|Gamma|), so it only fires for elements that are
-    genuinely at noise level. Using the base-relative budget here would let a
-    badly fitted law be silently replaced by 0.
-    Returns (equation_string, predicted_values or None).
-    """
     syms = [sp.Symbol(nm) for nm in names]
     hf = sp.Integer(0) if pqrs is None else _hf_expr(*pqrs)
     try:
@@ -1026,14 +982,6 @@ def run_regression():
 
 
 def _orbital_pairing(occ_mean, pairs=None):
-    """Build same-subspace and strong/weak sign descriptors.
-
-    sign: s_p = +1 if occ_mean[p] >= 1 else -1 (strong/weak from occupations
-    only); sgn[p,q] = s_p*s_q is passed as a descriptor to every block.
-    same_pair: the mutual-information subspaces supplied in `pairs`. If no pairs
-    are supplied, the single-head case falls back to one shared subspace.
-    Returns (same_pair, sgn) as (norb, norb) float matrices.
-    """
     norb = occ_mean.shape[0]
     s = np.where(occ_mean >= 1.0, 1.0, -1.0)
     sgn = np.outer(s, s)
@@ -1059,12 +1007,6 @@ def _orbital_pairing(occ_mean, pairs=None):
 
 
 def _active_orbitals(same_pair):
-    """Orbitals with an off-diagonal partner in the same subspace.
-
-    Unpaired orbitals, such as empty virtual NOs, only contribute near-zero rows
-    that would swamp the fit, so they are excluded. Returns sorted active indices,
-    or None when `same_pair` is None.
-    """
     if same_pair is None:
         return None
     norb = same_pair.shape[0]
@@ -1075,17 +1017,6 @@ def _active_orbitals(same_pair):
 def _mutual_information_pairing(
         n_data, threshold=1e-2, molecule=None, geometry_indices=None,
         basis=None):
-    """Derive orbital subspaces from orbital mutual information.
-
-    I_ij = s(1)_i + s(1)_j - s(2)_ij (saved per geometry as _mutual_info.npy by the
-    template). Strongly occupied orbitals are subspace heads; each weaker orbital
-    joins the head with the largest mean_R I_ij above `threshold`. I_ij is a total
-    orbital-correlation score, not a pure entanglement measure. MI and occupation
-    files must cover the same geometry folders. ``molecule`` selects a scan
-    independently of the current config; ``geometry_indices`` optionally freezes
-    the pairing from a whole-geometry training subset. Returns the subspace list,
-    or None.
-    """
     calculation_dir = get_calculation_directory(
         TEMPLATE, molecule=molecule, basis=basis
     )
@@ -1163,7 +1094,6 @@ def _mutual_information_pairing(
 
 
 def _block_equivalent_indices(pattern, p, q):
-    """Return the unique tensor slots represented by one canonical p < q pair."""
     if not p < q:
         raise ValueError(f"block pairs must satisfy p < q; received ({p}, {q})")
     if pattern == "ppqq":
@@ -1178,14 +1108,6 @@ def _block_equivalent_indices(pattern, p, q):
 
 
 def _block_dataset(n_data, rdm2_no_data, same_pair, sgn, pattern, subset):
-    """Build one signed cumulant dataset for an off-diagonal J/K/L block.
-
-    Pools every geometry and canonical orbital pair p < q. The target uses
-    per-spin occupations n in [0,1] and the pair-normalized 2-RDM D=Gamma/2:
-
-        Delta = D - D^(0) = (Gamma - Gamma^(0)) / 2.
-
-    """
     if subset not in {"intra", "inter"}:
         raise ValueError(f"unknown block subset '{subset}'")
     if same_pair is None:
@@ -1236,7 +1158,6 @@ def _block_dataset(n_data, rdm2_no_data, same_pair, sgn, pattern, subset):
 
 def _write_block_expression_artifact(path, results, jobs, pairs, active,
                                      inactive, job_details):
-    """Persist recovered block laws and their conventions as structured JSON."""
     job_lookup = {
         key: {"pattern": pattern, "regime": subset, "label": note}
         for key, pattern, subset, note in jobs
@@ -1280,12 +1201,6 @@ def _write_block_expression_artifact(path, results, jobs, pairs, active,
 
 
 def run_block_regression():
-    """Fit signed occupation-based laws for the off-diagonal J/K/L cumulants.
-
-    Mutual information supplies fixed orbital subspaces. Separate laws are fitted
-    for intra- and inter-subspace pairs. Only p < q is fitted, and sgn is passed
-    to every J/K/L fit.
-    """
     n_data, rdm2_no_data, norb = load_regression_data()
     pairs = _mutual_information_pairing(n_data)
     print(f"auto-derived orbital subspaces (mutual information): {pairs}")

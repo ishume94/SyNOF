@@ -33,7 +33,6 @@ from synof.index_discovery import (
     _index_tuples,
     _kronecker_features,
     evaluate_index_expression,
-    geometry_train_test_rows,
 )
 from synof.regression import (
     _fit_symbolic_regression,
@@ -1326,10 +1325,10 @@ def _raw_expression_symmetry_audit(
 
 
 def _permutation_equivariance_audit(
-        expression, n_data, orbital_roles, metadata, test_geometries):
+        expression, n_data, orbital_roles, metadata, geometry_indices):
     n_data = np.asarray(n_data, dtype=float)
     roles = np.asarray(orbital_roles, dtype=float)
-    test = np.asarray(test_geometries, dtype=int)
+    selected_geometries = np.asarray(geometry_indices, dtype=int)
     indices = np.asarray(metadata["index_table"], dtype=int)
     norb = n_data.shape[1]
     max_permutations = math.factorial(norb) if norb <= 6 else 120
@@ -1346,24 +1345,26 @@ def _permutation_equivariance_audit(
     for permutation in permutation_rows:
         order = np.asarray(permutation, dtype=int)
         permuted_X = build_full_index_features(
-            0.5 * n_data[test][:, order], roles[order], indices
+            0.5 * n_data[selected_geometries][:, order], roles[order], indices
         )
         permuted_prediction = evaluate_index_expression(
             expression, permuted_X, FULL_INDEX_FEATURE_NAMES
         )
         local_metadata = dict(metadata)
         local_metadata["geometry_index"] = np.repeat(
-            np.arange(len(test), dtype=int), len(indices)
+            np.arange(len(selected_geometries), dtype=int), len(indices)
         )
-        local_metadata["tensor_index"] = np.tile(indices, (len(test), 1))
+        local_metadata["tensor_index"] = np.tile(
+            indices, (len(selected_geometries), 1)
+        )
         local_metadata["symmetry_group_index"] = np.tile(
-            np.arange(len(indices), dtype=int), len(test)
+            np.arange(len(indices), dtype=int), len(selected_geometries)
         )
         permuted_tensor = scatter_full_index_predictions(
-            permuted_prediction, local_metadata, len(test), norb,
+            permuted_prediction, local_metadata, len(selected_geometries), norb,
             fill_value=np.nan,
         )
-        expected = original_tensor[test]
+        expected = original_tensor[selected_geometries]
         for axis in range(1, 5):
             expected = np.take(expected, order, axis=axis)
         maximum = max(
@@ -1637,6 +1638,13 @@ def _write_results(outdir, payload):
     with open(equation_path, "w") as handle:
         handle.write(f"status = {payload['status']}\n")
         handle.write("PySR_settings_source = config.py + FULL_INDEX_*\n")
+        weighting = payload.get("weighting", {})
+        if weighting:
+            handle.write(
+                f"training_objective = {weighting.get('mode')}\n"
+                "PySR_fit_weights_supplied = "
+                f"{weighting.get('pysr_fit_weights_supplied')}\n"
+            )
         for key, value in payload.get("pysr_settings", {}).items():
             handle.write(f"PySR[{key}] = {value}\n")
         sqrt_delta_policy = payload.get("sqrt_delta_search_policy")
@@ -1661,44 +1669,49 @@ def _write_results(outdir, payload):
                     "(i,j,k,l),(j,i,l,k),(k,l,i,j),(l,k,j,i)\n"
                 )
             for variant in ("raw", "clean"):
-                metrics = result[variant]["test"]["unweighted"]
+                metric_scope = (
+                    "test" if "test" in result[variant] else "full"
+                )
+                metrics = result[variant][metric_scope]["unweighted"]
                 handle.write(
-                    f"{variant}_test_mae = {metrics['mae']}\n"
-                    f"{variant}_test_normalized_rmse = "
+                    f"{variant}_{metric_scope}_mae = {metrics['mae']}\n"
+                    f"{variant}_{metric_scope}_normalized_rmse = "
                     f"{metrics['normalized_rmse']}\n"
-                    f"{variant}_test_max_abs_error = "
+                    f"{variant}_{metric_scope}_max_abs_error = "
                     f"{metrics['max_abs_error']}\n"
                 )
                 independent = result[variant].get(
                     "independent_expression_metrics", {}
-                ).get("test", {}).get("unweighted")
+                ).get(metric_scope, {}).get("unweighted")
                 if independent is not None:
                     handle.write(
-                        f"{variant}_independent_ordered_test_mae = "
+                        f"{variant}_independent_ordered_{metric_scope}_mae = "
                         f"{independent['mae']}\n"
-                        f"{variant}_independent_ordered_test_max_abs_error = "
+                        f"{variant}_independent_ordered_{metric_scope}_"
+                        "max_abs_error = "
                         f"{independent['max_abs_error']}\n"
                     )
                 copied = result[variant].get(
                     "copied_reconstruction_metrics", {}
-                ).get("test", {}).get("unweighted")
+                ).get(metric_scope, {}).get("unweighted")
                 if copied is not None:
                     handle.write(
-                        f"{variant}_copied_reconstruction_test_mae = "
+                        f"{variant}_copied_reconstruction_{metric_scope}_mae = "
                         f"{copied['mae']}\n"
-                        f"{variant}_copied_reconstruction_test_max_abs_error = "
+                        f"{variant}_copied_reconstruction_{metric_scope}_"
+                        "max_abs_error = "
                         f"{copied['max_abs_error']}\n"
                     )
-                diagonal_metrics = result[variant]["test"][
+                diagonal_metrics = result[variant][metric_scope][
                     "by_equality_signature"
                 ].get("0000")
                 if diagonal_metrics is not None:
                     handle.write(
-                        f"{variant}_test_all_equal_mae = "
+                        f"{variant}_{metric_scope}_all_equal_mae = "
                         f"{diagonal_metrics['mae']}\n"
-                        f"{variant}_test_all_equal_normalized_rmse = "
+                        f"{variant}_{metric_scope}_all_equal_normalized_rmse = "
                         f"{diagonal_metrics['normalized_rmse']}\n"
-                        f"{variant}_test_all_equal_max_abs_error = "
+                        f"{variant}_{metric_scope}_all_equal_max_abs_error = "
                         f"{diagonal_metrics['max_abs_error']}\n"
                     )
                 postprocessing = payload.get("postprocessing") or {}
@@ -2475,21 +2488,17 @@ def _postprocess_variant(
     independent_expression_prediction = evaluate_index_expression(
         expression, ordered_X, FULL_INDEX_FEATURE_NAMES
     )
-    train_geometries = np.unique(
-        metadata["geometry_index"][rows["train"]]
-    )
-    test_geometries = np.unique(
-        metadata["geometry_index"][rows["test"]]
-    )
-    ordered_rows = {
-        "train": np.flatnonzero(np.isin(
-            ordered_metadata["geometry_index"], train_geometries
-        )),
-        "test": np.flatnonzero(np.isin(
-            ordered_metadata["geometry_index"], test_geometries
-        )),
-        "full": np.arange(len(ordered_target), dtype=int),
+    geometries_by_scope = {
+        scope: np.unique(metadata["geometry_index"][selected_rows])
+        for scope, selected_rows in rows.items()
     }
+    ordered_rows = {
+        scope: np.flatnonzero(np.isin(
+            ordered_metadata["geometry_index"], selected_geometries
+        ))
+        for scope, selected_geometries in geometries_by_scope.items()
+    }
+    evaluation_scope = "test" if "test" in rows else "full"
     diagnostic_series = _tensor_diagnostic_series(
         gamma_prediction, rdm2_no_data, n_data, positivity_tolerance
     )
@@ -2505,8 +2514,13 @@ def _postprocess_variant(
     )
     _plot_topology_predictions(
         ordered_prediction, ordered_target,
-        ordered_metadata["equality_signature"], ordered_rows["test"],
-        topology_plot, f"Held-out equality-topology predictions ({variant})",
+        ordered_metadata["equality_signature"],
+        ordered_rows[evaluation_scope], topology_plot,
+        (
+            f"Held-out equality-topology predictions ({variant})"
+            if evaluation_scope == "test" else
+            f"Full-dataset equality-topology predictions ({variant})"
+        ),
     )
 
     reconstructed_symmetry = _prediction_symmetry_audit(
@@ -2552,16 +2566,17 @@ def _postprocess_variant(
             )
             for split_name, split_rows in rows.items()
         },
-        "test_topology_support": _topology_support_audit(
+        f"{evaluation_scope}_topology_support": _topology_support_audit(
             ordered_prediction, ordered_target,
-            ordered_metadata["equality_signature"], ordered_rows["test"],
+            ordered_metadata["equality_signature"],
+            ordered_rows[evaluation_scope],
             tolerance=tolerance,
         ),
         "reconstructed_tensor_symmetry": reconstructed_symmetry,
         "raw_expression_orbit_consistency": raw_expression_symmetry,
         "orbital_relabeling_equivariance": _permutation_equivariance_audit(
             expression, n_data, orbital_roles, metadata,
-            np.unique(metadata["geometry_index"][rows["test"]]),
+            geometries_by_scope[evaluation_scope],
         ),
         "postfit_reference": _conditional_postfit_reference_certification(
             expression, X, y, metadata, rows, orbital_roles, seed, n_data
@@ -2641,24 +2656,41 @@ def postprocess_full_index_cumulant_payload(
     if result is None:
         raise ValueError("payload has no frozen full-index expression")
     geometry = np.asarray(metadata["geometry_index"], dtype=int)
-    train_geometries = np.asarray(
-        payload["split"]["train_geometries"], dtype=int
-    )
-    test_geometries = np.asarray(
-        payload["split"]["test_geometries"], dtype=int
-    )
-    rows = {
-        "train": np.flatnonzero(np.isin(geometry, train_geometries)),
-        "test": np.flatnonzero(np.isin(geometry, test_geometries)),
-        "full": np.arange(len(y), dtype=int),
-    }
-    if (
-        len(rows["train"]) != int(payload["split"]["train_rows"])
-        or len(rows["test"]) != int(payload["split"]["test_rows"])
-    ):
-        raise ValueError(
-            "saved geometry split does not reproduce its recorded row counts"
+    if "training" in payload:
+        rows = {"full": np.arange(len(y), dtype=int)}
+        training = payload["training"]
+        saved_geometries = np.asarray(
+            training.get("geometries", []), dtype=int
         )
+        expected_geometries = np.arange(len(n_data), dtype=int)
+        if (
+            training.get("policy") != "all_geometries"
+            or not np.array_equal(saved_geometries, expected_geometries)
+            or int(training.get("geometry_count", -1)) != len(n_data)
+            or int(training.get("rows", -1)) != len(rows["full"])
+        ):
+            raise ValueError(
+                "saved all-geometry training metadata does not match the dataset"
+            )
+    else:
+        train_geometries = np.asarray(
+            payload["split"]["train_geometries"], dtype=int
+        )
+        test_geometries = np.asarray(
+            payload["split"]["test_geometries"], dtype=int
+        )
+        rows = {
+            "train": np.flatnonzero(np.isin(geometry, train_geometries)),
+            "test": np.flatnonzero(np.isin(geometry, test_geometries)),
+            "full": np.arange(len(y), dtype=int),
+        }
+        if (
+            len(rows["train"]) != int(payload["split"]["train_rows"])
+            or len(rows["test"]) != int(payload["split"]["test_rows"])
+        ):
+            raise ValueError(
+                "saved geometry split does not reproduce its recorded row counts"
+            )
     roles = np.asarray(payload["orbital_roles"]["values"], dtype=float)
     tolerance = float(payload.get("support_tolerance", 1e-8))
     positivity_tolerance = float(payload.get(
@@ -2682,15 +2714,16 @@ def postprocess_full_index_cumulant_payload(
         prediction, variant_result = _postprocess_variant(
             variant, result[variant]["expression"], X, y, metadata, rows,
             n_data, rdm2_no_data, roles, payload["geometry_mode"],
-            payload["basis"], outdir, payload["split_seed"], tolerance,
+            payload["basis"], outdir,
+            int(payload.get("audit_seed", payload.get("split_seed", 0))),
+            tolerance,
             positivity_tolerance, plot_all_elements,
             plot_cumulant_elements,
         )
         postprocessing[variant] = variant_result
         independent_metrics = variant_result["independent_expression_metrics"]
-        result[variant]["train"] = independent_metrics["train"]
-        result[variant]["test"] = independent_metrics["test"]
-        result[variant]["full"] = independent_metrics["full"]
+        for scope, metrics in independent_metrics.items():
+            result[variant][scope] = metrics
         result[variant]["representative_metrics"] = (
             variant_result["representative_metrics"]
         )
@@ -2705,26 +2738,17 @@ def postprocess_full_index_cumulant_payload(
 
 
 def run_full_index_cumulant_discovery(
-        molecule=None, test_fraction=None, split_seed=None,
-        run_postprocessing=True):
+        molecule=None, run_postprocessing=True):
     """Fit one PySR tree to a closed-shell molecular cumulant dataset."""
     if molecule is None:
         molecule = cfg.MOLECULE
-    if test_fraction is None:
-        test_fraction = float(getattr(cfg, "FULL_INDEX_TEST_FRACTION", 0.2))
-    if split_seed is None:
-        configured_seed = getattr(cfg, "RANDOM_STATE", None)
-        split_seed = 0 if configured_seed is None else int(configured_seed)
 
     n_data, rdm2_no_data, norb = load_regression_data(molecule=molecule)
-    geometry_split = geometry_train_test_rows(
-        np.arange(len(n_data), dtype=int),
-        test_fraction=float(test_fraction), seed=int(split_seed),
-    )
+    all_geometries = np.arange(len(n_data), dtype=int)
     role_threshold = float(getattr(cfg, "FULL_INDEX_ROLE_THRESHOLD", 1.0))
     electron_count, electron_counts = infer_constant_electron_count(n_data)
     roles, training_mean = derive_orbital_roles(
-        n_data, geometry_split["train_geometries"], threshold=role_threshold
+        n_data, all_geometries, threshold=role_threshold
     )
     X, y, names, metadata = build_full_index_cumulant_dataset(
         n_data, rdm2_no_data, roles
@@ -2738,28 +2762,28 @@ def run_full_index_cumulant_discovery(
         raise AssertionError("full-index feature names changed unexpectedly")
     if ordered_names != names:
         raise AssertionError("ordered and reduced feature schemas differ")
-    train_rows = np.flatnonzero(np.isin(
-        metadata["geometry_index"], geometry_split["train_geometries"]
-    ))
-    test_rows = np.flatnonzero(np.isin(
-        metadata["geometry_index"], geometry_split["test_geometries"]
-    ))
-    ordered_train_rows = np.flatnonzero(np.isin(
-        ordered_metadata["geometry_index"],
-        geometry_split["train_geometries"],
-    ))
-    ordered_test_rows = np.flatnonzero(np.isin(
-        ordered_metadata["geometry_index"],
-        geometry_split["test_geometries"],
-    ))
+    full_rows = np.arange(len(y), dtype=int)
+    ordered_full_rows = np.arange(len(ordered_y), dtype=int)
     signatures = metadata["equality_signature"]
     ordered_signatures = ordered_metadata["equality_signature"]
     weighting_mode = str(getattr(
         cfg, "FULL_INDEX_WEIGHTING", "topology_balanced"
-    ))
-    if weighting_mode == "context_relative_l2":
+    )).strip().lower()
+    if weighting_mode == "global_mse":
+        ordered_training_weights = np.ones(len(ordered_y), dtype=float)
+        fit_weights = None
+        weighting_summary = {
+            "mode": "global_mse",
+            "source": (
+                "uniform row-wise errors; contexts and target values are not "
+                "used to construct weights"
+            ),
+            "formula": "mean((prediction-target)**2)",
+            "pysr_fit_weights_supplied": False,
+        }
+    elif weighting_mode == "context_relative_l2":
         ordered_training_weights, weighting_summary = context_relative_l2_weights(
-            ordered_X[ordered_train_rows], ordered_y[ordered_train_rows],
+            ordered_X, ordered_y,
             zero_context_loss_mix=float(getattr(
                 cfg, "FULL_INDEX_RELATIVE_ZERO_LOSS_MIX", 0.40
             )),
@@ -2772,7 +2796,7 @@ def run_full_index_cumulant_discovery(
         )
     elif weighting_mode == "context_support_balanced":
         ordered_training_weights, weighting_summary = context_support_balanced_weights(
-            ordered_X[ordered_train_rows], ordered_y[ordered_train_rows],
+            ordered_X, ordered_y,
             zero_context_mass=float(getattr(
                 cfg, "FULL_INDEX_WEIGHT_ZERO_CONTEXT_MASS", 0.40
             )),
@@ -2791,7 +2815,7 @@ def run_full_index_cumulant_discovery(
         )
     elif weighting_mode == "topology_balanced":
         ordered_training_weights = topology_balanced_weights(
-            ordered_signatures[ordered_train_rows]
+            ordered_signatures
         )
         weighting_summary = {
             "mode": "topology_balanced",
@@ -2800,7 +2824,7 @@ def run_full_index_cumulant_discovery(
             ),
             "formula": "N_rows/(N_patterns*N_rows_in_pattern)",
             "patterns": int(len(np.unique(
-                ordered_signatures[ordered_train_rows]
+                ordered_signatures
             ))),
             "training_weight_min": float(np.min(ordered_training_weights)),
             "training_weight_max": float(np.max(ordered_training_weights)),
@@ -2808,16 +2832,19 @@ def run_full_index_cumulant_discovery(
         }
     else:
         raise ValueError(
-            "FULL_INDEX_WEIGHTING must be 'context_relative_l2', "
-            "'context_support_balanced', or 'topology_balanced'"
+            "FULL_INDEX_WEIGHTING must be 'global_mse', "
+            "'context_relative_l2', 'context_support_balanced', or "
+            "'topology_balanced'"
         )
+    if weighting_mode != "global_mse":
+        fit_weights = ordered_training_weights
+        weighting_summary["pysr_fit_weights_supplied"] = True
     ordered_weight_statistics = {
         "minimum": float(np.min(ordered_training_weights)),
         "maximum": float(np.max(ordered_training_weights)),
         "mean": float(np.mean(ordered_training_weights)),
         "rows": int(len(ordered_training_weights)),
     }
-    fit_weights = ordered_training_weights
     weighting_summary["symmetry_aggregation"] = {
         "enabled": False,
         "reason": (
@@ -2825,16 +2852,22 @@ def run_full_index_cumulant_discovery(
         ),
         "ordered": ordered_weight_statistics,
     }
-    weighting_summary["training_weight_min"] = float(np.min(fit_weights))
-    weighting_summary["training_weight_max"] = float(np.max(fit_weights))
-    weighting_summary["training_weight_mean"] = float(np.mean(fit_weights))
+    weighting_summary["training_weight_min"] = float(np.min(
+        ordered_training_weights
+    ))
+    weighting_summary["training_weight_max"] = float(np.max(
+        ordered_training_weights
+    ))
+    weighting_summary["training_weight_mean"] = float(np.mean(
+        ordered_training_weights
+    ))
     weighting_summary["effective_training_rows"] = float(
-        np.sum(fit_weights) ** 2
-        / np.sum(fit_weights * fit_weights)
+        np.sum(ordered_training_weights) ** 2
+        / np.sum(ordered_training_weights * ordered_training_weights)
     )
     weighting_summary["zero_prediction_weighted_mse"] = float(np.average(
-        ordered_y[ordered_train_rows] * ordered_y[ordered_train_rows],
-        weights=fit_weights,
+        ordered_y * ordered_y,
+        weights=ordered_training_weights,
     ))
     unique_signatures, signature_counts = np.unique(
         ordered_metadata["signature_by_index"], return_counts=True
@@ -2862,6 +2895,19 @@ def run_full_index_cumulant_discovery(
     run_id = started_at.strftime("full_index_%Y%m%d_%H%M%S_%f")
     planned_run_directory = os.path.join(pysr_root, run_id)
     pysr_settings, settings_overrides = _effective_pysr_settings()
+    if (
+        weighting_mode == "global_mse"
+        and str(pysr_settings["elementwise_loss"]).replace(" ", "")
+        != "L2DistLoss()"
+    ):
+        raise ValueError(
+            "FULL_INDEX_WEIGHTING='global_mse' requires "
+            "FULL_INDEX_ELEMENTWISE_LOSS='L2DistLoss()'"
+        )
+    audit_seed = (
+        0 if pysr_settings["random_state"] is None
+        else int(pysr_settings["random_state"])
+    )
     sqrt_delta_policy = {
         "policy": "unrestricted",
         "search_constraint_enabled": False,
@@ -2876,7 +2922,7 @@ def run_full_index_cumulant_discovery(
     )
     role_by_geometry = np.where(n_data >= role_threshold, 1.0, -1.0)
     payload = {
-        "schema_version": 5,
+        "schema_version": 6,
         "experiment": "full_index_cumulant_with_holes_and_amplitudes",
         "dataset": dataset,
         "output_subdirectory": _full_index_output_subdirectory(),
@@ -2886,7 +2932,7 @@ def run_full_index_cumulant_discovery(
         "started_at_utc": started_at.isoformat(),
         "finished_at_utc": None,
         "elapsed_seconds": None,
-        "split_seed": int(split_seed),
+        "audit_seed": audit_seed,
         "normalization": {
             "occupation": "n_a=occupation_spin_summed[a]/2 in [0,1]",
             "hole": "h_a=1-n_a",
@@ -2923,9 +2969,9 @@ def run_full_index_cumulant_discovery(
         ],
         "orbital_roles": {
             "values": roles.astype(int).tolist(),
-            "source": "training occupations only",
+            "source": "all calculation geometries used for training",
             "definition": (
-                "individual s_a=+1 when training-mean spin-summed occupation "
+                "individual s_a=+1 when full-scan mean spin-summed occupation "
                 ">= threshold, else -1; PySR is not given s_i*s_j"
             ),
             "threshold": role_threshold,
@@ -2933,7 +2979,7 @@ def run_full_index_cumulant_discovery(
             "closed_shell_pair_count": (
                 int(electron_count // 2) if electron_count % 2 == 0 else None
             ),
-            "training_mean_occupations_spin_summed": training_mean.tolist(),
+            "full_scan_mean_occupations_spin_summed": training_mean.tolist(),
             "classification_stable_over_full_scan": bool(np.all(
                 role_by_geometry == roles[None, :]
             )),
@@ -2995,7 +3041,10 @@ def run_full_index_cumulant_discovery(
                 metadata["symmetry_groups"]
             ),
             "weighting_policy": (
-                "compute and apply weights directly on all ordered training rows"
+                "ordinary global MSE over every ordered row; no row weights "
+                "are passed to PySR"
+                if weighting_mode == "global_mse"
+                else "compute and apply weights directly on every ordered row"
             ),
         },
         "equality_patterns": {
@@ -3027,17 +3076,14 @@ def run_full_index_cumulant_discovery(
             ),
             "energy_and_tensor_plots": "copy-symmetrized reconstruction",
         },
-        "split": {
-            "policy": "whole-geometry random split",
-            "test_fraction": float(test_fraction),
-            "train_geometries": geometry_split["train_geometries"].tolist(),
-            "test_geometries": geometry_split["test_geometries"].tolist(),
-            "train_rows": int(len(train_rows)),
-            "test_rows": int(len(test_rows)),
-            "ordered_train_rows": int(len(ordered_train_rows)),
-            "ordered_test_rows": int(len(ordered_test_rows)),
-            "fit_train_rows": int(len(ordered_train_rows)),
-            "fit_test_rows": int(len(ordered_test_rows)),
+        "training": {
+            "policy": "all_geometries",
+            "geometries": all_geometries.tolist(),
+            "geometry_count": int(len(all_geometries)),
+            "rows": int(len(full_rows)),
+            "ordered_rows": int(len(ordered_full_rows)),
+            "fit_rows": int(len(ordered_full_rows)),
+            "held_out_rows": 0,
         },
         "target_preflight": {
             "analytical_formula_used": False,
@@ -3092,12 +3138,15 @@ def run_full_index_cumulant_discovery(
     print("  sqrt/delta search policy: unrestricted")
     print(f"  equality patterns: {len(unique_signatures)}")
     print(f"  orbital roles supplied individually: {roles.astype(int).tolist()}")
-    print(
-        "  training weighting: "
-        f"{weighting_summary['mode']} "
-        f"({weighting_summary.get('contexts', weighting_summary.get('patterns'))} "
-        "classes)"
-    )
+    if weighting_mode == "global_mse":
+        print("  training loss: global_mse (uniform rows; no PySR weights)")
+    else:
+        print(
+            "  training weighting: "
+            f"{weighting_summary['mode']} "
+            f"({weighting_summary.get('contexts', weighting_summary.get('patterns'))} "
+            "classes)"
+        )
     print(f"  live equations: {payload['live_hall_of_fame']}")
     print(
         "  final equation: "
@@ -3110,7 +3159,7 @@ def run_full_index_cumulant_discovery(
     try:
         with _capture_search_sigterm():
             model = _fit_symbolic_regression(
-                ordered_X[ordered_train_rows], ordered_y[ordered_train_rows],
+                ordered_X, ordered_y,
                 variable_names=names,
                 binary_operators=pysr_settings["binary_operators"],
                 unary_operators=pysr_settings["unary_operators"],
@@ -3156,16 +3205,8 @@ def run_full_index_cumulant_discovery(
         pareto_path, hall_path, pareto_records = _save_pareto_front(
             model, outdir, run_directory
         )
-        row_sets = {
-            "train": train_rows,
-            "test": test_rows,
-            "full": np.arange(len(y), dtype=int),
-        }
-        ordered_row_sets = {
-            "train": ordered_train_rows,
-            "test": ordered_test_rows,
-            "full": np.arange(len(ordered_y), dtype=int),
-        }
+        row_sets = {"full": full_rows}
+        ordered_row_sets = {"full": ordered_full_rows}
         raw_independent_metrics = {
             split_name: _metric_bundle(
                 raw_independent_ordered_prediction, ordered_y,
@@ -3280,18 +3321,19 @@ def run_full_index_cumulant_discovery(
     json_path, equation_path, timing_path = _write_results(outdir, payload)
     print(f"  [full-index raw]   {payload['expression']['raw']['expression']}")
     print(f"  [full-index clean] {payload['expression']['clean']['expression']}")
-    raw_test = payload["expression"]["raw"]["test"]["unweighted"]
+    raw_full = payload["expression"]["raw"]["full"]["unweighted"]
     print(
-        "  held-out raw direct-ordered MAE/NRMSE: "
-        f"{raw_test['mae']:.3e}/{raw_test['normalized_rmse']:.3e}"
+        "  full-dataset raw direct-ordered MAE/NRMSE: "
+        f"{raw_full['mae']:.3e}/{raw_full['normalized_rmse']:.3e}"
     )
     for variant in ("raw", "clean"):
-        diagonal = payload["expression"][variant]["test"][
+        diagonal = payload["expression"][variant]["full"][
             "by_equality_signature"
         ].get("0000")
         if diagonal is not None:
             print(
-                f"  held-out {variant} direct-ordered all-equal MAE/NRMSE: "
+                f"  full-dataset {variant} direct-ordered "
+                "all-equal MAE/NRMSE: "
                 f"{diagonal['mae']:.3e}/"
                 f"{diagonal['normalized_rmse']:.3e}"
             )
@@ -3324,13 +3366,10 @@ def run_full_index_cumulant_discovery(
 
 
 def run_full_index_h2_cumulant_discovery(
-        molecule=None, test_fraction=None, split_seed=None,
-        run_postprocessing=True):
+        molecule=None, run_postprocessing=True):
     """Backward-compatible alias for the generic full-index runner."""
     return run_full_index_cumulant_discovery(
         molecule=molecule,
-        test_fraction=test_fraction,
-        split_seed=split_seed,
         run_postprocessing=run_postprocessing,
     )
 
@@ -3370,7 +3409,7 @@ def rerun_full_index_cumulant_postprocessing(molecule=None):
     if saved_fingerprint != current_fingerprint:
         raise ValueError(
             "current occupations/2-RDMs differ from the dataset used for "
-            "this saved expression; refusing to replay serialized splits"
+            "this saved expression; refusing to replay its serialized metadata"
         )
     roles = np.asarray(payload["orbital_roles"]["values"], dtype=float)
     symmetry_reduced = bool(

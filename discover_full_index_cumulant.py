@@ -21,22 +21,12 @@ def main():
         help="geometry mode; default: MOLECULE from config.py",
     )
     parser.add_argument(
-        "--test-fraction", type=float, default=None,
-        help="whole-geometry test fraction; default: FULL_INDEX_TEST_FRACTION",
-    )
-    parser.add_argument(
-        "--seed", type=int, default=None,
-        help="split seed; default: RANDOM_STATE from config.py (or 0)",
-    )
-    parser.add_argument(
         "--skip-postprocessing", action="store_true",
         help="save the expression without tensors, certifications, or plots",
     )
     args = parser.parse_args()
     run_full_index_cumulant_discovery(
         molecule=args.molecule,
-        test_fraction=args.test_fraction,
-        split_seed=args.seed,
         run_postprocessing=not args.skip_postprocessing,
     )
 

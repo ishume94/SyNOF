@@ -96,7 +96,6 @@ RANDOM_STATE = 0
 # real spin-summed 2-RDM symmetry orbit only for final tensor reconstruction.
 # The remaining PySR controls come from the general settings above.
 FULL_INDEX_OUTPUT_SUBDIR = "full_index_cumulant_holes_cp"
-FULL_INDEX_TEST_FRACTION = 0.2
 FULL_INDEX_ROLE_THRESHOLD = 1.0
 FULL_INDEX_MAXSIZE = 40
 FULL_INDEX_MODEL_SELECTION = "accuracy"
@@ -106,6 +105,11 @@ FULL_INDEX_BINARY_OPERATORS = ["+", "-", "*"]
 # Square roots are unrestricted during evolution, including expressions which
 # depend on d_ij,...,d_kl. Boolean-delta simplification is post-processing.
 FULL_INDEX_UNARY_OPERATORS = ["sqrt"]
+# Select the full-index training objective here.  "global_mse" passes no row
+# weights to PySR and, together with L2DistLoss() above, minimizes the ordinary
+# mean squared error over every ordered tensor element.  The other available
+# modes are "context_relative_l2", "context_support_balanced", and
+# "topology_balanced".
 FULL_INDEX_WEIGHTING = "context_relative_l2"
 # Build discrete contexts from the six primitive deltas and four individual
 # orbital roles.  Mix 40% zero-context relative error with 60% active-context
