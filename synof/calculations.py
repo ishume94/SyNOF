@@ -3,7 +3,11 @@ import subprocess
 import numpy as np 
 from pyscf import gto
 
-from .utils import get_calculation_name
+from .utils import (
+    ensure_calculation_manifest,
+    get_calculation_directory,
+    get_calculation_name,
+)
 from .template import TEMPLATE, generate_atom_geometry
 from .config import POINTS, R_MIN, R_MAX, BASIS, MOLECULE, RDM2_SYM_TOL
 from .config import USE_MOM
@@ -26,14 +30,24 @@ def _geometry_data_present(molecule_folder):
 
 def run_files_organized():
     mol_name = get_calculation_name(TEMPLATE)
-    main_results_folder = f"{mol_name}_calculations"
-    os.makedirs(main_results_folder, exist_ok=True)
+    main_results_folder = get_calculation_directory(
+        TEMPLATE, molecule=MOLECULE, basis=BASIS
+    )
+    ensure_calculation_manifest(
+        main_results_folder, TEMPLATE, molecule=MOLECULE, basis=BASIS,
+        extra={
+            "points": int(POINTS),
+            "r_min_angstrom": float(R_MIN),
+            "r_max_angstrom": float(R_MAX),
+        },
+    )
 
     total_new_files = 0
 
     print(f"Starting calculations for {POINTS} geometry points")
     print(f"R range: {R_MIN} to {R_MAX} Angstrom")
     print(f"Basis set: {BASIS}")
+    print(f"Dataset directory: {main_results_folder}")
     print("-" * 60)
 
     for i, R in enumerate(R_values, 1):

@@ -2,6 +2,9 @@
 POINTS = 100
 R_MIN = 0.5
 R_MAX = 5.0
+# Changing BASIS automatically selects a separate calculation dataset. Existing
+# legacy <molecule>_calculations folders are reused only when their saved basis
+# matches this value.
 BASIS = "6-31G"
 
 # Geometry selection
@@ -85,13 +88,13 @@ WARMUP_MAXSIZE_BY = 0.02
 # None uses parallel workers and is not reproducible.
 RANDOM_STATE = 0
 
-# Full-index H2 cumulant rediscovery
+# Full-index cumulant rediscovery
 #
-# This is one scalar PySR tree over the symmetry-unique indexed cumulant rows,
-# using occupations, holes, signed natural amplitudes, individual orbital phase
-# roles, and the six primitive Kronecker deltas.  Predictions are copied over
-# the exact real spin-summed 2-RDM symmetry orbit to reconstruct the full
-# tensor.  The remaining PySR controls come from the general settings above.
+# This is one scalar PySR tree over every ordered indexed cumulant row, using
+# occupations, holes, signed natural amplitudes, individual orbital phase roles,
+# and the six primitive Kronecker deltas. Predictions are copied over the exact
+# real spin-summed 2-RDM symmetry orbit only for final tensor reconstruction.
+# The remaining PySR controls come from the general settings above.
 FULL_INDEX_OUTPUT_SUBDIR = "full_index_cumulant_holes_cp"
 FULL_INDEX_TEST_FRACTION = 0.2
 FULL_INDEX_ROLE_THRESHOLD = 1.0
@@ -100,8 +103,8 @@ FULL_INDEX_MODEL_SELECTION = "accuracy"
 FULL_INDEX_ELEMENTWISE_LOSS = "L2DistLoss()"
 FULL_INDEX_EARLY_STOP_CONDITION = "f(loss, complexity) = (loss < 1e-15)"
 FULL_INDEX_BINARY_OPERATORS = ["+", "-", "*"]
-# The full-index runner permits occupation roots such as sqrt(n_i*n_j), but
-# rejects every PySR tree in which a sqrt argument depends on d_ij,...,d_kl.
+# Square roots are unrestricted during evolution, including expressions which
+# depend on d_ij,...,d_kl. Boolean-delta simplification is post-processing.
 FULL_INDEX_UNARY_OPERATORS = ["sqrt"]
 FULL_INDEX_WEIGHTING = "context_relative_l2"
 # Build discrete contexts from the six primitive deltas and four individual

@@ -36,7 +36,7 @@ from synof.regression import (
     load_regression_data,
 )
 from synof.template import TEMPLATE
-from synof.utils import get_calculation_name
+from synof.utils import get_calculation_directory, get_calculation_name
 
 
 TWO_LEAF_PROTOCOL = {
@@ -178,9 +178,9 @@ def _run_directory(model):
     return os.path.join(str(output_directory), str(run_id))
 
 
-def _previous_six_leaf_comparison(dataset, current_test):
+def _previous_six_leaf_comparison(calculation_dir, current_test):
     path = os.path.join(
-        f"{dataset}_calculations", "index_discovery", "h4_same_pair_test",
+        calculation_dir, "index_discovery", "h4_same_pair_test",
         "same_pair_test_results.json",
     )
     if not os.path.isfile(path):
@@ -220,8 +220,11 @@ def run_h4_two_leaf_test(molecule="H4_linear", seed=0):
     selectors = metadata["selector"]
     labels = metadata["leaf"]
     dataset = get_calculation_name(TEMPLATE, molecule=molecule)
+    calculation_dir = get_calculation_directory(
+        TEMPLATE, molecule=molecule
+    )
     outdir = os.path.join(
-        f"{dataset}_calculations", "index_discovery",
+        calculation_dir, "index_discovery",
         "h4_same_pair_two_leaf_test",
     )
     payload = {
@@ -434,7 +437,7 @@ def run_h4_two_leaf_test(molecule="H4_linear", seed=0):
         }
         payload["combined"] = combined
         payload["comparison_to_six_leaf"] = _previous_six_leaf_comparison(
-            dataset, combined["test"]
+            calculation_dir, combined["test"]
         )
         payload["status"] = "complete"
     except BaseException as exc:

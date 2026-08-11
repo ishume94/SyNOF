@@ -24,7 +24,7 @@ from synof.regression import (
 )
 from synof.staged_h2_discovery import freeze_index_masks
 from synof.template import TEMPLATE
-from synof.utils import get_calculation_name
+from synof.utils import get_calculation_directory, get_calculation_name
 
 
 BLOCK_PATTERNS = {"J": "ppqq", "K": "pqqp", "L": "pqpq"}
@@ -150,7 +150,8 @@ def h4_linear_geometry_split(geometry_index):
 def _load_frozen_masks(molecule):
     dataset = get_calculation_name(TEMPLATE, molecule=molecule)
     path = os.path.join(
-        f"{dataset}_calculations", "index_discovery", "kronecker",
+        get_calculation_directory(TEMPLATE, molecule=molecule),
+        "index_discovery", "kronecker",
         "index_mask_expressions.json",
     )
     if not os.path.isfile(path):
@@ -507,7 +508,8 @@ def run_h4_same_pair_test(molecule="H4_linear", seed=0):
     labels = metadata["leaf"]
     dataset = get_calculation_name(TEMPLATE, molecule=molecule)
     outdir = os.path.join(
-        f"{dataset}_calculations", "index_discovery", "h4_same_pair_test"
+        get_calculation_directory(TEMPLATE, molecule=molecule),
+        "index_discovery", "h4_same_pair_test",
     )
     payload = {
         "schema_version": 1,

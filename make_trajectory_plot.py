@@ -1,8 +1,9 @@
 """SyFES-style search-trajectory plot for SyNOF (PLOT-ONLY).
 
 This script performs NO symbolic regression. Training is done by the main
-pipeline (a serial, logged PySR pass), which must write the following into
-<molecule>_calculations/plots/search_trajectory/ :
+pipeline (a serial, logged PySR pass), which must write the following into the
+configured molecule-and-basis calculation directory under
+plots/search_trajectory/ :
 
   trajectory_manifest.json   index -> per element: pqrs, tag, npy, equation,
                              best_loss, n_candidates  (plus molecule, niter)
@@ -26,9 +27,9 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 
 from synof.template import TEMPLATE
-from synof.utils import get_calculation_name
+from synof.utils import get_calculation_directory
 
-BASE = f"{get_calculation_name(TEMPLATE)}_calculations"
+BASE = get_calculation_directory(TEMPLATE)
 OUTDIR = os.path.join(BASE, "plots", "search_trajectory")
 MANIFEST = os.path.join(OUTDIR, "trajectory_manifest.json")
 

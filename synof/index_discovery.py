@@ -22,7 +22,7 @@ from synof.regression import (
     load_regression_data,
 )
 from synof.template import TEMPLATE
-from synof.utils import get_calculation_name
+from synof.utils import get_calculation_directory, get_calculation_name
 
 
 INDEX_ENCODINGS = ("kronecker", "raw")
@@ -377,7 +377,8 @@ def _run_one_encoding(molecule, norb, encoding, validation_norb):
         raise AssertionError("training and validation feature names differ")
 
     outdir = os.path.join(
-        f"{dataset}_calculations", "index_discovery", encoding
+        get_calculation_directory(TEMPLATE, molecule=molecule),
+        "index_discovery", encoding,
     )
     pysr_outdir = os.path.join(outdir, "pysr_runs")
     payload = {
@@ -541,9 +542,8 @@ def run_indexed_h2_cumulant_discovery(
 
     dataset = get_calculation_name(TEMPLATE, molecule=molecule)
     outdir = os.path.join(
-        f"{dataset}_calculations",
-        "index_discovery",
-        "indexed_cumulant",
+        get_calculation_directory(TEMPLATE, molecule=molecule),
+        "index_discovery", "indexed_cumulant",
     )
     pysr_outdir = os.path.join(outdir, "pysr_runs")
     selectors = metadata["selector"]

@@ -5,6 +5,7 @@ They compare progressively stronger physical structure while using the same
 pair-normalized cumulant target and the same out-of-distribution oracle.
 """
 
+import hashlib
 import json
 import os
 import time
@@ -25,7 +26,11 @@ from synof.index_discovery import (
 )
 from synof.regression import _snap_equation, load_regression_data
 from synof.template import TEMPLATE
-from synof.utils import get_calculation_name
+from synof.utils import (
+    get_calculation_directory,
+    get_calculation_name,
+    normalize_basis_name,
+)
 
 
 STRATEGIES = (
@@ -616,7 +621,19 @@ def _write_results(outdir, payload):
     return path
 
 
-def _compatible_previous_results(outdir, dataset, seed):
+def _strategy_data_fingerprint(n_data, rdm2_no_data):
+    """Identify the exact arrays used by a resumable strategy comparison."""
+    digest = hashlib.sha256()
+    for array in (n_data, rdm2_no_data):
+        contiguous = np.ascontiguousarray(array)
+        digest.update(str(contiguous.shape).encode("ascii"))
+        digest.update(contiguous.dtype.str.encode("ascii"))
+        digest.update(contiguous.tobytes())
+    return digest.hexdigest()
+
+
+def _compatible_previous_results(
+        outdir, dataset, seed, basis=None, data_fingerprint=None):
     """Load results from earlier one-strategy invocations of this experiment."""
     path = os.path.join(outdir, "strategy_results.json")
     if not os.path.isfile(path):
@@ -630,6 +647,16 @@ def _compatible_previous_results(outdir, dataset, seed):
         previous.get("schema_version") != 1
         or previous.get("dataset") != dataset
         or previous.get("seed") != int(seed)
+    ):
+        return {}, []
+    if (
+        basis is not None
+        and previous.get("basis_normalized") != normalize_basis_name(basis)
+    ):
+        return {}, []
+    if (
+        data_fingerprint is not None
+        and previous.get("data_fingerprint_sha256") != data_fingerprint
     ):
         return {}, []
     return (
@@ -660,12 +687,17 @@ def run_h2_strategy_tests(molecule=None, strategies=STRATEGIES, seed=0):
         raise AssertionError("unexpected indexed-cumulant feature order")
     rows = _unique_h2_topology_rows(metadata)
     oracle = build_transfer_validation_oracle()
+    data_fingerprint = _strategy_data_fingerprint(n_data, rdm2_no_data)
     dataset = get_calculation_name(TEMPLATE, molecule=molecule)
     outdir = os.path.join(
-        f"{dataset}_calculations", "index_discovery", "h2_strategy_tests"
+        get_calculation_directory(
+            TEMPLATE, molecule=molecule, basis=cfg.BASIS
+        ),
+        "index_discovery", "h2_strategy_tests",
     )
     previous_results, previous_requests = _compatible_previous_results(
-        outdir, dataset, seed
+        outdir, dataset, seed, basis=cfg.BASIS,
+        data_fingerprint=data_fingerprint,
     )
     cumulative_requests = list(dict.fromkeys(
         [*previous_requests, *strategies]
@@ -675,6 +707,9 @@ def run_h2_strategy_tests(molecule=None, strategies=STRATEGIES, seed=0):
         "experiment": "fast_H2_symbolic_regression_strategy_comparison",
         "dataset": dataset,
         "geometry_mode": molecule,
+        "basis": str(cfg.BASIS),
+        "basis_normalized": normalize_basis_name(cfg.BASIS),
+        "data_fingerprint_sha256": data_fingerprint,
         "normalization": "Delta=(Gamma-Gamma0)/2; n=occupation_spin_summed/2",
         "p_equals_q_policy": "all-equal physical diagonal elements are skipped",
         "training_geometries": int(len(n_data)),

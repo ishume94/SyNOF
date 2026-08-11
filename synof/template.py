@@ -175,8 +175,11 @@ def _report_rdm2_symmetry(label, rdm2, tol):
     )
 
 # --- Folders for saving data ---
-main_folder = dataset_name + "_calculations"
-molecule_folder = os.path.join(main_folder, molecule_name)
+# The generator places this script inside its basis-specific geometry folder.
+# Resolve paths from the script itself so execution is independent of cwd and
+# cannot fall back into a basis-blind <dataset>_calculations directory.
+molecule_folder = os.path.dirname(os.path.abspath(__file__))
+main_folder = os.path.dirname(molecule_folder)
 os.makedirs(molecule_folder, exist_ok=True)
 
 prev_mol_file = os.path.join(main_folder, title + "_prev_mol.pkl")

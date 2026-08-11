@@ -7,7 +7,7 @@ from synof.analysis import compute_energy_from_thresholded_fci_2rdm
 from synof.config import BASIS
 from synof.plotting import plot_thresholded_fci_energy_and_error, plot_thresholded_fci_pruning_fraction
 from synof.template import TEMPLATE
-from synof.utils import get_calculation_name
+from synof.utils import get_calculation_directory
 
 
 def _threshold_tag(threshold):
@@ -63,17 +63,18 @@ if __name__ == "__main__":
     )
     abs_error = np.abs(E_fci_ref - E_thresholded)
     zeroed_fraction = zeroed_counts / total_counts
+    calculation_dir = get_calculation_directory(TEMPLATE, basis=args.basis)
+    plots_dir = os.path.join(calculation_dir, "plots")
+    os.makedirs(plots_dir, exist_ok=True)
 
     energy_plot_path, error_plot_path = plot_thresholded_fci_energy_and_error(
-        R_values, E_fci_ref, E_thresholded, threshold, output_tag=mode_tag
+        R_values, E_fci_ref, E_thresholded, threshold,
+        plots_dir=plots_dir, output_tag=mode_tag
     )
     pruning_plot_path = plot_thresholded_fci_pruning_fraction(
-        R_values, zeroed_fraction, threshold, output_tag=mode_tag
+        R_values, zeroed_fraction, threshold,
+        plots_dir=plots_dir, output_tag=mode_tag
     )
-
-    mol_name = get_calculation_name(TEMPLATE)
-    plots_dir = os.path.join(f"{mol_name}_calculations", "plots")
-    os.makedirs(plots_dir, exist_ok=True)
 
     diag_path = os.path.join(
         plots_dir, f"threshold_cleanup_{_threshold_tag(threshold)}{mode_tag}.log"

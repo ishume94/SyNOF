@@ -6,11 +6,12 @@ individual orbital phase roles, and the six primitive Kronecker equalities of
 ``(i,j,k,l)``.  It does not provide J/K/L selectors, block masks, ``same_pair``,
 pair products, or preassembled occupation products.
 
-Only one representative of each exact spin-summed spatial 2-RDM symmetry orbit
-is fitted.  Equivalent FCI targets are averaged before fitting and every
-learned representative is copied back to its full orbit during reconstruction.
-The all-equal ``i=j=k=l`` cumulants remain learned targets; no FCI elements are
-retained in the reconstructed tensor.
+Every ordered ``(i,j,k,l)`` orientation is fitted so one scalar expression must
+learn the exact spin-summed spatial 2-RDM symmetries. Symmetry representatives
+are still used as a final reconstruction safeguard: each representative is
+evaluated and copied back to its verified orbit. The all-equal ``i=j=k=l``
+cumulants remain learned targets; no FCI elements are retained in the
+reconstructed tensor.
 """
 
 from datetime import datetime, timezone
@@ -47,7 +48,7 @@ from synof.regression import (
     rdm2_symmetry_groups,
 )
 from synof.template import TEMPLATE
-from synof.utils import get_calculation_name
+from synof.utils import get_calculation_directory, get_calculation_name
 
 
 FULL_INDEX_FEATURE_NAMES = (
@@ -364,11 +365,11 @@ def build_full_index_features(n_per_spin, orbital_roles, indices):
 
 def build_full_index_cumulant_dataset(
         n_data, rdm2_no_data, orbital_roles, symmetry_reduced=True):
-    """Pool cumulant elements, using one row per exact symmetry orbit.
+    """Pool either symmetry representatives or all ordered cumulant elements.
 
-    ``symmetry_reduced=False`` retains the legacy all-ordered layout solely for
-    old-artifact replay and for constructing an exactly equivalent ordered-row
-    weighting objective.
+    ``symmetry_reduced=False`` supplies every ``(i,j,k,l)`` orientation used by
+    the current PySR fit. The reduced form remains useful for exact-symmetry
+    reconstruction, diagnostics, and old-artifact replay.
     """
     n_data = np.asarray(n_data, dtype=float)
     rdm2_no_data = np.asarray(rdm2_no_data, dtype=float)
@@ -1523,107 +1524,6 @@ def _sqrt_delta_dependency_audit(expression):
     }
 
 
-def _sqrt_delta_search_guards(settings):
-    """Build PySR tree guards which forbid deltas below ``sqrt``.
-
-    PySR's public nested constraints relate operators to other operators, not
-    operators to selected input variables.  We therefore use two independent
-    whole-tree checks: forbidden candidates receive infinite objective loss
-    before numerical evaluation, and an out-of-range custom complexity keeps
-    them out of the Hall of Fame.  The ordinary weighted L2 objective is
-    reproduced exactly for every allowed candidate.
-    """
-    unary_operators = list(settings["unary_operators"])
-    if unary_operators.count("sqrt") != 1:
-        raise ValueError(
-            "the sqrt/delta guard requires exactly one 'sqrt' unary operator"
-        )
-    normalized_loss = "".join(str(settings["elementwise_loss"]).split())
-    if normalized_loss != "L2DistLoss()":
-        raise ValueError(
-            "the sqrt/delta structural guard currently requires "
-            "FULL_INDEX_ELEMENTWISE_LOSS='L2DistLoss()'"
-        )
-    sqrt_operator_index = unary_operators.index("sqrt") + 1
-    delta_feature_indices = tuple(
-        range(FULL_INDEX_DELTA_COLUMNS.start + 1,
-              FULL_INDEX_DELTA_COLUMNS.stop + 1)
-    )
-    delta_tuple = "(" + ", ".join(map(str, delta_feature_indices)) + ")"
-    constant_complexity = settings.get("complexity_of_constants")
-    if constant_complexity is None:
-        constant_complexity = 1.0
-    invalid_complexity = int(settings["maxsize"]) + 1
-
-    forbidden_test = (
-        f"node.degree == 1 && node.op == {sqrt_operator_index}"
-    )
-    forbidden_leaf_test = (
-        "child.degree == 0 && !child.constant && "
-        f"child.feature in {delta_tuple}"
-    )
-    loss_function_expression = f"""
-function synof_sqrt_delta_guarded_l2(ex, dataset::Dataset{{T,L}}, options)::L where {{T,L}}
-    tree = get_tree(ex)
-    for node in tree
-        if {forbidden_test}
-            for child in node.l
-                if {forbidden_leaf_test}
-                    return L(Inf)
-                end
-            end
-        end
-    end
-    return SymbolicRegression.LossFunctionsModule._eval_loss(
-        ex, dataset, options, true
-    )
-end
-""".strip()
-    complexity_mapping = f"""
-function synof_sqrt_delta_complexity(ex)
-    tree = get_tree(ex)
-    for node in tree
-        if {forbidden_test}
-            for child in node.l
-                if {forbidden_leaf_test}
-                    return {invalid_complexity}
-                end
-            end
-        end
-    end
-    raw_complexity = sum(
-        node -> (node.degree == 0 && node.constant ?
-            {float(constant_complexity)!r} : 1.0), tree
-    )
-    return round(Int, raw_complexity)
-end
-""".strip()
-    policy = {
-        "enabled": True,
-        "rule": (
-            "no sqrt argument subtree may contain a primitive Kronecker-"
-            "delta feature"
-        ),
-        "delta_features": list(FULL_INDEX_FEATURE_NAMES[
-            FULL_INDEX_DELTA_COLUMNS
-        ]),
-        "delta_feature_indices_julia_one_based": list(delta_feature_indices),
-        "sqrt_operator_index_julia_one_based": int(sqrt_operator_index),
-        "allowed_examples": ["sqrt(n_i)", "sqrt(n_i*n_j)"],
-        "forbidden_examples": ["sqrt(d_ij)", "sqrt(n_i*d_ij)"],
-        "enforcement": [
-            "infinite objective loss before evaluating a forbidden tree",
-            "out-of-range complexity excludes it from the Hall of Fame",
-            "post-selection symbolic audit rejects any escaped expression",
-        ],
-        "allowed_objective": (
-            "weighted mean squared error, identical to L2DistLoss() for the "
-            "current training weights"
-        ),
-    }
-    return loss_function_expression, complexity_mapping, policy
-
-
 def _effective_pysr_settings():
     settings = _get_pysr_settings()
     overrides = {
@@ -1739,11 +1639,11 @@ def _write_results(outdir, payload):
         handle.write("PySR_settings_source = config.py + FULL_INDEX_*\n")
         for key, value in payload.get("pysr_settings", {}).items():
             handle.write(f"PySR[{key}] = {value}\n")
-        sqrt_delta_constraint = payload.get("sqrt_delta_constraint")
-        if sqrt_delta_constraint is not None:
+        sqrt_delta_policy = payload.get("sqrt_delta_search_policy")
+        if sqrt_delta_policy is not None:
             handle.write(
-                "sqrt_delta_constraint = "
-                f"{sqrt_delta_constraint.get('rule')}\n"
+                "sqrt_delta_search_policy = "
+                f"{sqrt_delta_policy.get('policy')}\n"
             )
         result = payload.get("expression")
         if result is not None:
@@ -1778,6 +1678,16 @@ def _write_results(outdir, payload):
                         f"{independent['mae']}\n"
                         f"{variant}_independent_ordered_test_max_abs_error = "
                         f"{independent['max_abs_error']}\n"
+                    )
+                copied = result[variant].get(
+                    "copied_reconstruction_metrics", {}
+                ).get("test", {}).get("unweighted")
+                if copied is not None:
+                    handle.write(
+                        f"{variant}_copied_reconstruction_test_mae = "
+                        f"{copied['mae']}\n"
+                        f"{variant}_copied_reconstruction_test_max_abs_error = "
+                        f"{copied['max_abs_error']}\n"
                     )
                 diagonal_metrics = result[variant]["test"][
                     "by_equality_signature"
@@ -2631,8 +2541,8 @@ def _postprocess_variant(
             "delta": delta_path,
             "gamma": gamma_path,
         },
-        # ``metrics`` remains an alias for the physical copied reconstruction
-        # so existing reporting code keeps a stable contract.
+        # ``metrics`` describes the physical copy-symmetrized reconstruction;
+        # the enclosing search payload reports direct ordered-expression error.
         "metrics": copied_metrics,
         "copied_reconstruction_metrics": copied_metrics,
         "independent_expression_metrics": independent_metrics,
@@ -2777,14 +2687,18 @@ def postprocess_full_index_cumulant_payload(
             plot_cumulant_elements,
         )
         postprocessing[variant] = variant_result
-        result[variant]["train"] = variant_result["metrics"]["train"]
-        result[variant]["test"] = variant_result["metrics"]["test"]
-        result[variant]["full"] = variant_result["metrics"]["full"]
+        independent_metrics = variant_result["independent_expression_metrics"]
+        result[variant]["train"] = independent_metrics["train"]
+        result[variant]["test"] = independent_metrics["test"]
+        result[variant]["full"] = independent_metrics["full"]
         result[variant]["representative_metrics"] = (
             variant_result["representative_metrics"]
         )
         result[variant]["independent_expression_metrics"] = (
-            variant_result["independent_expression_metrics"]
+            independent_metrics
+        )
+        result[variant]["copied_reconstruction_metrics"] = (
+            variant_result["copied_reconstruction_metrics"]
         )
     payload["postprocessing"] = postprocessing
     return payload
@@ -2903,43 +2817,24 @@ def run_full_index_cumulant_discovery(
         "mean": float(np.mean(ordered_training_weights)),
         "rows": int(len(ordered_training_weights)),
     }
-    training_weights = aggregate_ordered_weights_by_symmetry(
-        ordered_training_weights, metadata,
-        len(geometry_split["train_geometries"]),
-    )
+    fit_weights = ordered_training_weights
     weighting_summary["symmetry_aggregation"] = {
-        "source": "weights evaluated on all ordered training rows",
-        "formula": "W_orbit=sum(W_ordered_row for row in orbit)",
-        "ordered": ordered_weight_statistics,
-        "representative": {
-            "minimum": float(np.min(training_weights)),
-            "maximum": float(np.max(training_weights)),
-            "mean": float(np.mean(training_weights)),
-            "rows": int(len(training_weights)),
-        },
-        "objective_equivalence": (
-            "preserves ordered-row weight multiplicity for the explicit "
-            "canonical-representative-plus-copy predictor; it is not the loss "
-            "of independently evaluating the raw tree on omitted orientations"
+        "enabled": False,
+        "reason": (
+            "all ordered tensor orientations are supplied directly to PySR"
         ),
+        "ordered": ordered_weight_statistics,
     }
-    weighting_summary["training_weight_min"] = float(np.min(training_weights))
-    weighting_summary["training_weight_max"] = float(np.max(training_weights))
-    weighting_summary["training_weight_mean"] = float(np.mean(training_weights))
-    if "effective_training_rows" in weighting_summary:
-        weighting_summary["ordered_effective_training_rows"] = (
-            weighting_summary["effective_training_rows"]
-        )
+    weighting_summary["training_weight_min"] = float(np.min(fit_weights))
+    weighting_summary["training_weight_max"] = float(np.max(fit_weights))
+    weighting_summary["training_weight_mean"] = float(np.mean(fit_weights))
     weighting_summary["effective_training_rows"] = float(
-        np.sum(training_weights) ** 2
-        / np.sum(training_weights * training_weights)
+        np.sum(fit_weights) ** 2
+        / np.sum(fit_weights * fit_weights)
     )
-    if "zero_prediction_weighted_mse" in weighting_summary:
-        weighting_summary["ordered_zero_prediction_weighted_mse"] = (
-            weighting_summary["zero_prediction_weighted_mse"]
-        )
     weighting_summary["zero_prediction_weighted_mse"] = float(np.average(
-        y[train_rows] * y[train_rows], weights=training_weights
+        ordered_y[ordered_train_rows] * ordered_y[ordered_train_rows],
+        weights=fit_weights,
     ))
     unique_signatures, signature_counts = np.unique(
         ordered_metadata["signature_by_index"], return_counts=True
@@ -2955,8 +2850,11 @@ def run_full_index_cumulant_discovery(
         )
 
     dataset = get_calculation_name(TEMPLATE, molecule=molecule)
+    calculation_dir = get_calculation_directory(
+        TEMPLATE, molecule=molecule, basis=cfg.BASIS
+    )
     outdir = os.path.join(
-        f"{dataset}_calculations", "index_discovery",
+        calculation_dir, "index_discovery",
         _full_index_output_subdirectory(),
     )
     pysr_root = os.path.join(outdir, "pysr_runs")
@@ -2964,11 +2862,15 @@ def run_full_index_cumulant_discovery(
     run_id = started_at.strftime("full_index_%Y%m%d_%H%M%S_%f")
     planned_run_directory = os.path.join(pysr_root, run_id)
     pysr_settings, settings_overrides = _effective_pysr_settings()
-    (
-        structural_loss_function_expression,
-        complexity_mapping,
-        sqrt_delta_policy,
-    ) = _sqrt_delta_search_guards(pysr_settings)
+    sqrt_delta_policy = {
+        "policy": "unrestricted",
+        "search_constraint_enabled": False,
+        "reason": (
+            "delta-dependent roots are allowed as evolutionary building "
+            "blocks; any Boolean-delta normalization is deferred to an "
+            "explicit post-processing step"
+        ),
+    }
     support_tolerance = max(
         1e-10, float(getattr(cfg, "RDM2_SYM_TOL", 1e-8))
     )
@@ -2994,9 +2896,9 @@ def run_full_index_cumulant_discovery(
         },
         "scope": (
             "one scalar expression for a spin-restricted closed-shell system "
-            "over one representative of each exact fourfold 2-RDM symmetry "
-            "orbit, including i=j=k=l; representatives are expanded to every "
-            "ordered tensor slot"
+            "trained on every ordered (i,j,k,l) tensor slot, including "
+            "i=j=k=l; exact 2-RDM symmetry is retained for validation and "
+            "copy-based final reconstruction"
         ),
         "p_equals_q_policy": (
             "all-equal slots are included as equality signature 0000 and are "
@@ -3052,8 +2954,13 @@ def run_full_index_cumulant_discovery(
             ordered_metadata["index_table"]
         )),
         "ordered_rows": int(len(ordered_X)),
+        "fit_rows_per_geometry": int(len(
+            ordered_metadata["index_table"]
+        )),
+        "fit_rows": int(len(ordered_X)),
         "symmetry_reduction": {
             "enabled": True,
+            "training_rows_reduced": False,
             "tensor_convention": "real spin-summed spatial 2-RDM",
             "group_actions": [
                 "(i,j,k,l)", "(j,i,l,k)",
@@ -3061,14 +2968,24 @@ def run_full_index_cumulant_discovery(
             ],
             "representative_policy": "lexicographic minimum index tuple",
             "target_policy": "arithmetic mean over each verified FCI orbit",
+            "training_target_policy": (
+                "use every ordered FCI cumulant target directly"
+            ),
             "prediction_policy": (
                 "evaluate one representative and copy it to the complete orbit"
             ),
             "raw_expression_caveat": (
-                "the scalar PySR tree is trained on canonical orientations; "
-                "copying guarantees tensor symmetry, while separate ordered-"
-                "tuple and orbital-relabeling audits test whether the tree "
-                "itself learned that invariance"
+                "the scalar PySR tree is trained on all ordered orientations; "
+                "ordered-tuple and orbital-relabeling audits test whether it "
+                "learned the required invariance, while representative copying "
+                "remains a final reconstruction safeguard"
+            ),
+            "training_policy": (
+                "supply every ordered (i,j,k,l) orientation directly to PySR"
+            ),
+            "reconstruction_policy": (
+                "evaluate each lexicographic representative and copy it across "
+                "its verified FCI symmetry orbit"
             ),
             "unique_rows_per_geometry": int(len(metadata["index_table"])),
             "ordered_rows_per_geometry": int(len(
@@ -3078,8 +2995,7 @@ def run_full_index_cumulant_discovery(
                 metadata["symmetry_groups"]
             ),
             "weighting_policy": (
-                "compute weights on ordered rows, sum within each orbit, then "
-                "renormalize representative weights to mean one"
+                "compute and apply weights directly on all ordered training rows"
             ),
         },
         "equality_patterns": {
@@ -3100,6 +3016,17 @@ def run_full_index_cumulant_discovery(
             )
         },
         "weighting": weighting_summary,
+        "metric_semantics": {
+            "primary_expression_metrics": (
+                "evaluate the learned scalar expression independently on every "
+                "ordered (i,j,k,l) row"
+            ),
+            "copied_reconstruction_metrics": (
+                "evaluate symmetry representatives and copy each value across "
+                "its verified orbit"
+            ),
+            "energy_and_tensor_plots": "copy-symmetrized reconstruction",
+        },
         "split": {
             "policy": "whole-geometry random split",
             "test_fraction": float(test_fraction),
@@ -3109,6 +3036,8 @@ def run_full_index_cumulant_discovery(
             "test_rows": int(len(test_rows)),
             "ordered_train_rows": int(len(ordered_train_rows)),
             "ordered_test_rows": int(len(ordered_test_rows)),
+            "fit_train_rows": int(len(ordered_train_rows)),
+            "fit_test_rows": int(len(ordered_test_rows)),
         },
         "target_preflight": {
             "analytical_formula_used": False,
@@ -3124,7 +3053,7 @@ def run_full_index_cumulant_discovery(
         "pysr_settings_source": "config.py plus FULL_INDEX_* settings",
         "pysr_settings": pysr_settings,
         "experiment_settings_overrides": settings_overrides,
-        "sqrt_delta_constraint": sqrt_delta_policy,
+        "sqrt_delta_search_policy": sqrt_delta_policy,
         "planned_pysr_run_directory": planned_run_directory,
         "live_hall_of_fame": os.path.join(
             planned_run_directory, "hall_of_fame.csv"
@@ -3152,15 +3081,15 @@ def run_full_index_cumulant_discovery(
     )
     print(f"  electrons: {electron_count}")
     print(
-        f"  symmetry-unique rows: {len(X)} "
-        f"({len(metadata['index_table'])} per geometry; "
-        f"{len(ordered_metadata['index_table'])} ordered slots)"
+        f"  ordered PySR rows: {len(ordered_X)} "
+        f"({len(ordered_metadata['index_table'])} per geometry)"
+    )
+    print(
+        f"  symmetry-unique reconstruction rows: {len(X)} "
+        f"({len(metadata['index_table'])} per geometry)"
     )
     print(f"  features: {', '.join(names)}")
-    print(
-        "  structural constraint: sqrt arguments cannot contain any "
-        "Kronecker-delta feature"
-    )
+    print("  sqrt/delta search policy: unrestricted")
     print(f"  equality patterns: {len(unique_signatures)}")
     print(f"  orbital roles supplied individually: {roles.astype(int).tolist()}")
     print(
@@ -3181,11 +3110,11 @@ def run_full_index_cumulant_discovery(
     try:
         with _capture_search_sigterm():
             model = _fit_symbolic_regression(
-                X[train_rows], y[train_rows],
+                ordered_X[ordered_train_rows], ordered_y[ordered_train_rows],
                 variable_names=names,
                 binary_operators=pysr_settings["binary_operators"],
                 unary_operators=pysr_settings["unary_operators"],
-                weights=training_weights,
+                weights=fit_weights,
                 sink=sink,
                 print_settings=True,
                 output_directory=pysr_root,
@@ -3194,10 +3123,6 @@ def run_full_index_cumulant_discovery(
                 maxsize=pysr_settings["maxsize"],
                 progress=pysr_settings["progress"],
                 settings_overrides=settings_overrides,
-                structural_loss_function_expression=(
-                    structural_loss_function_expression
-                ),
-                complexity_mapping=complexity_mapping,
             )
         elapsed = time.perf_counter() - started
         best = _best_model_record(model)
@@ -3208,23 +3133,6 @@ def run_full_index_cumulant_discovery(
         )
         raw_sqrt_delta_audit = _sqrt_delta_dependency_audit(raw)
         clean_sqrt_delta_audit = _sqrt_delta_dependency_audit(clean)
-        if not backend_sqrt_delta_audit["passed"]:
-            raise RuntimeError(
-                "PySR selected a backend tree which violates the hard "
-                "sqrt/delta dependency constraint: "
-                f"{backend_sqrt_delta_audit}"
-            )
-        if not raw_sqrt_delta_audit["passed"]:
-            raise RuntimeError(
-                "PySR selected an expression which violates the hard "
-                "sqrt/delta dependency constraint: "
-                f"{raw_sqrt_delta_audit}"
-            )
-        if not clean_sqrt_delta_audit["passed"]:
-            raise RuntimeError(
-                "equation cleanup introduced a forbidden sqrt/delta "
-                f"dependency: {clean_sqrt_delta_audit}"
-            )
         raw_prediction = evaluate_index_expression(
             raw, X, FULL_INDEX_FEATURE_NAMES
         )
@@ -3258,55 +3166,61 @@ def run_full_index_cumulant_discovery(
             "test": ordered_test_rows,
             "full": np.arange(len(ordered_y), dtype=int),
         }
+        raw_independent_metrics = {
+            split_name: _metric_bundle(
+                raw_independent_ordered_prediction, ordered_y,
+                ordered_signatures, split_rows
+            )
+            for split_name, split_rows in ordered_row_sets.items()
+        }
+        clean_independent_metrics = {
+            split_name: _metric_bundle(
+                clean_independent_ordered_prediction, ordered_y,
+                ordered_signatures, split_rows
+            )
+            for split_name, split_rows in ordered_row_sets.items()
+        }
+        raw_copied_metrics = {
+            split_name: _metric_bundle(
+                raw_ordered_prediction, ordered_y,
+                ordered_signatures, split_rows
+            )
+            for split_name, split_rows in ordered_row_sets.items()
+        }
+        clean_copied_metrics = {
+            split_name: _metric_bundle(
+                clean_ordered_prediction, ordered_y,
+                ordered_signatures, split_rows
+            )
+            for split_name, split_rows in ordered_row_sets.items()
+        }
         payload["expression"] = {
             "raw": {
                 "expression": raw,
-                **{
-                    split_name: _metric_bundle(
-                        raw_ordered_prediction, ordered_y,
-                        ordered_signatures, split_rows
-                    )
-                    for split_name, split_rows in ordered_row_sets.items()
-                },
+                **raw_independent_metrics,
                 "representative_metrics": {
                     split_name: _metric_bundle(
                         raw_prediction, y, signatures, split_rows
                     )
                     for split_name, split_rows in row_sets.items()
                 },
-                "independent_expression_metrics": {
-                    split_name: _metric_bundle(
-                        raw_independent_ordered_prediction, ordered_y,
-                        ordered_signatures, split_rows
-                    )
-                    for split_name, split_rows in ordered_row_sets.items()
-                },
+                "independent_expression_metrics": raw_independent_metrics,
+                "copied_reconstruction_metrics": raw_copied_metrics,
             },
             "clean": {
                 "expression": clean,
-                **{
-                    split_name: _metric_bundle(
-                        clean_ordered_prediction, ordered_y,
-                        ordered_signatures, split_rows
-                    )
-                    for split_name, split_rows in ordered_row_sets.items()
-                },
+                **clean_independent_metrics,
                 "representative_metrics": {
                     split_name: _metric_bundle(
                         clean_prediction, y, signatures, split_rows
                     )
                     for split_name, split_rows in row_sets.items()
                 },
-                "independent_expression_metrics": {
-                    split_name: _metric_bundle(
-                        clean_independent_ordered_prediction, ordered_y,
-                        ordered_signatures, split_rows
-                    )
-                    for split_name, split_rows in ordered_row_sets.items()
-                },
+                "independent_expression_metrics": clean_independent_metrics,
+                "copied_reconstruction_metrics": clean_copied_metrics,
             },
             "selected_candidate": best,
-            "sqrt_delta_constraint_audit": {
+            "sqrt_delta_dependency_audit": {
                 "backend": backend_sqrt_delta_audit,
                 "raw": raw_sqrt_delta_audit,
                 "clean": clean_sqrt_delta_audit,
@@ -3336,15 +3250,10 @@ def run_full_index_cumulant_discovery(
         partial = _recover_best_equation(fitted_model)
         if partial is not None:
             partial = str(partial)
-            partial_constraint_audit = _sqrt_delta_dependency_audit(partial)
-            payload["partial_expression_constraint_audit"] = (
-                partial_constraint_audit
+            payload["partial_expression"] = partial
+            payload["partial_expression_sqrt_delta_audit"] = (
+                _sqrt_delta_dependency_audit(partial)
             )
-            if partial_constraint_audit["passed"]:
-                payload["partial_expression"] = partial
-            else:
-                payload["partial_expression"] = None
-                payload["partial_expression_rejected_by_constraint"] = True
             run_directory = _model_run_directory(fitted_model)
             pareto_path, hall_path, pareto_records = _save_pareto_front(
                 fitted_model, outdir, run_directory
@@ -3373,7 +3282,7 @@ def run_full_index_cumulant_discovery(
     print(f"  [full-index clean] {payload['expression']['clean']['expression']}")
     raw_test = payload["expression"]["raw"]["test"]["unweighted"]
     print(
-        "  held-out raw MAE/NRMSE: "
+        "  held-out raw direct-ordered MAE/NRMSE: "
         f"{raw_test['mae']:.3e}/{raw_test['normalized_rmse']:.3e}"
     )
     for variant in ("raw", "clean"):
@@ -3382,7 +3291,7 @@ def run_full_index_cumulant_discovery(
         ].get("0000")
         if diagonal is not None:
             print(
-                f"  held-out {variant} all-equal MAE/NRMSE: "
+                f"  held-out {variant} direct-ordered all-equal MAE/NRMSE: "
                 f"{diagonal['mae']:.3e}/"
                 f"{diagonal['normalized_rmse']:.3e}"
             )
@@ -3431,8 +3340,11 @@ def rerun_full_index_cumulant_postprocessing(molecule=None):
     if molecule is None:
         molecule = cfg.MOLECULE
     dataset = get_calculation_name(TEMPLATE, molecule=molecule)
+    calculation_dir = get_calculation_directory(
+        TEMPLATE, molecule=molecule, basis=cfg.BASIS
+    )
     outdir = os.path.join(
-        f"{dataset}_calculations", "index_discovery",
+        calculation_dir, "index_discovery",
         _full_index_output_subdirectory(),
     )
     artifact = os.path.join(outdir, "full_index_cumulant_results.json")

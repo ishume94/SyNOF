@@ -37,7 +37,7 @@ from synof.index_discovery import (
 )
 from synof.regression import load_regression_data
 from synof.template import TEMPLATE
-from synof.utils import get_calculation_name
+from synof.utils import get_calculation_directory, get_calculation_name
 
 
 SCHEMA_VERSION = 1
@@ -230,8 +230,11 @@ def run_staged_h2_discovery(
             "or pass molecule='H2'"
         )
     dataset = get_calculation_name(TEMPLATE, molecule=molecule)
+    calculation_dir = get_calculation_directory(
+        TEMPLATE, molecule=molecule
+    )
     outdir = os.path.join(
-        f"{dataset}_calculations", "index_discovery", "staged_cumulant"
+        calculation_dir, "index_discovery", "staged_cumulant"
     )
     payload = {
         "schema_version": SCHEMA_VERSION,
@@ -265,7 +268,7 @@ def run_staged_h2_discovery(
         payload["phase1_masks"] = mask_records
         payload["frozen_masks"] = frozen_masks
         payload["phase1_artifact"] = os.path.join(
-            f"{dataset}_calculations", "index_discovery", "kronecker",
+            calculation_dir, "index_discovery", "kronecker",
             "index_mask_expressions.json",
         )
         payload["status"] = "running_phase2_amplitudes"

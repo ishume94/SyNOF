@@ -49,8 +49,8 @@ This generrates the data for the requested molecule, performs the symbolic regre
 `element_threshold_check.py` analyzes the saved FullCI 2-RDMs by zeroing small
 elements and recomputing the PES from the pruned tensors.
 
-It assumes the FullCI calculations are already present under
-`<molecule>_calculations/` and does not generate new FCI data by itself.
+It assumes the FullCI calculations are already present in the calculation
+dataset selected by `MOLECULE` and `BASIS`; it does not generate new FCI data.
 
 Examples:
 
@@ -66,7 +66,18 @@ Arguments:
 
 ## Outputs
 
-For molecule name `X`, results are stored under `X_calculations/`.
+Calculation folders are basis-aware. Change only `BASIS` in `config.py`; data
+generation, regression, index discovery, postprocessing, and plots all select
+the same folder automatically. A legacy `X_calculations/` folder is reused only
+when its generated jobs record the requested basis. Other bases use a separate
+folder, for example:
+
+```text
+BASIS = "6-31G"       -> H2_calculations/                 # existing legacy data
+BASIS = "aug-cc-pVDZ" -> H2__basis_augccpvdz_calculations/
+```
+
+The resolver does not delete, rename, or mix earlier calculation folders.
 
 Per-geometry folders contain saved arrays such as:
 - `*_rdm2_no.npy`, `*_rdm1_no.npy`, `*_C_no.npy`, `*_occ_spin_summed.npy`
@@ -76,7 +87,7 @@ Main outputs include:
 - `Yhat_tensor.npy`
 - `eq_tensor.npy`
 - `best_equations.log`
-- plots under `X_calculations/plots/`
+- plots under the selected calculation dataset's `plots/` folder
 
 ## Note
 

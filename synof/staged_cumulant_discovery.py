@@ -38,7 +38,7 @@ from synof.regression import (
 )
 from synof.staged_h2_discovery import freeze_index_masks
 from synof.template import TEMPLATE
-from synof.utils import get_calculation_name
+from synof.utils import get_calculation_directory, get_calculation_name
 
 
 BLOCK_PATTERNS = {"J": "ppqq", "K": "pqqp", "L": "pqpq"}
@@ -288,7 +288,8 @@ def _load_or_discover_masks(
         molecule, norb, validation_norb, rediscover_masks):
     dataset = get_calculation_name(TEMPLATE, molecule=molecule)
     path = os.path.join(
-        f"{dataset}_calculations", "index_discovery", "kronecker",
+        get_calculation_directory(TEMPLATE, molecule=molecule),
+        "index_discovery", "kronecker",
         "index_mask_expressions.json",
     )
     if rediscover_masks or not os.path.isfile(path):
@@ -439,7 +440,8 @@ def run_staged_cumulant_discovery(
 
     dataset = get_calculation_name(TEMPLATE, molecule=molecule)
     outdir = os.path.join(
-        f"{dataset}_calculations", "index_discovery", "staged_generic"
+        get_calculation_directory(TEMPLATE, molecule=molecule),
+        "index_discovery", "staged_generic",
     )
     leaf_counts = {
         leaf: int(np.count_nonzero(metadata["leaf"] == leaf))

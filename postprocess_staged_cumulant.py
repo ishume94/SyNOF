@@ -12,7 +12,7 @@ from synof.staged_cumulant_discovery import (
     block_equations_from_staged_payload,
 )
 from synof.template import TEMPLATE
-from synof.utils import get_calculation_name
+from synof.utils import get_calculation_directory
 
 
 def run_staged_cumulant_postprocessing(
@@ -22,9 +22,12 @@ def run_staged_cumulant_postprocessing(
     if variant not in {"raw", "clean"}:
         raise ValueError("variant must be 'raw' or 'clean'")
     geometry_mode = cfg.MOLECULE if molecule is None else str(molecule)
-    dataset = get_calculation_name(TEMPLATE, molecule=geometry_mode)
+    requested_basis = cfg.BASIS if basis is None else str(basis)
+    calculation_dir = get_calculation_directory(
+        TEMPLATE, molecule=geometry_mode, basis=requested_basis
+    )
     artifact = os.path.join(
-        f"{dataset}_calculations", "index_discovery", "staged_generic",
+        calculation_dir, "index_discovery", "staged_generic",
         "staged_cumulant_results.json",
     )
     if payload is None:
@@ -44,7 +47,14 @@ def run_staged_cumulant_postprocessing(
     same_pair = np.asarray(pairing.get("same_pair"), dtype=float)
     sgn = np.asarray(pairing.get("sgn"), dtype=float)
     equations = block_equations_from_staged_payload(payload, variant)
-    selected_basis = str(payload.get("basis") if basis is None else basis)
+    saved_basis = payload.get("basis")
+    selected_basis = str(
+        (requested_basis if saved_basis is None else saved_basis)
+        if basis is None else basis
+    )
+    output_calculation_dir = get_calculation_directory(
+        TEMPLATE, molecule=geometry_mode, basis=selected_basis
+    )
     tag = f"_staged_{variant}"
     tensor = run_block_postprocessing(
         results=equations,
@@ -57,7 +67,7 @@ def run_staged_cumulant_postprocessing(
     )
     print(
         f"Staged {variant} postprocessing complete: "
-        f"{dataset}_calculations/block_summary{tag}.json"
+        f"{output_calculation_dir}/block_summary{tag}.json"
     )
     return tensor
 

@@ -6,7 +6,7 @@ import numpy as np
 import sympy as sp
 from fractions import Fraction
 
-from synof.utils import get_calculation_name
+from synof.utils import get_calculation_directory, get_calculation_name
 from synof.template import TEMPLATE, generate_atom_geometry
 from natsort import natsorted
 from synof import config as cfg
@@ -243,19 +243,18 @@ def _R_of_path(path):
     return float(f"{mt.group(1)}.{mt.group(2)}") if mt else None
 
 
-def load_regression_data(molecule=None, rmin=None, rmax=None):
+def load_regression_data(molecule=None, rmin=None, rmax=None, basis=None):
     """Load occupations + NO-basis 2-RDMs for one molecule's R scan.
 
     molecule: MOLECULE-style name (e.g. "H4_linear") to read a system other than
-    the configured one (its <mol>_calculations/ must already exist);
+    the configured one (its basis-specific calculation folder must exist);
     None = the configured cfg.MOLECULE.
     rmin, rmax: keep only geometries with rmin <= R <= rmax (None = no bound).
+    basis: basis-set dataset to read; None = configured cfg.BASIS.
     """
-    if molecule is None:
-        mol_name = get_calculation_name(TEMPLATE)
-    else:
-        mol_name = get_calculation_name(TEMPLATE, molecule=molecule)
-    calc_base_dir = f"{mol_name}_calculations"
+    calc_base_dir = get_calculation_directory(
+        TEMPLATE, molecule=molecule, basis=basis
+    )
 
     file_n_list = []
     file_rdm2_no_list = []
@@ -282,6 +281,7 @@ def load_regression_data(molecule=None, rmin=None, rmax=None):
 
     print(f"Found {len(file_n_list)} occupation files")
     print(f"Found {len(file_rdm2_no_list)} 2-RDM files")
+    print(f"Calculation directory: {calc_base_dir}")
 
     if not file_n_list or not file_rdm2_no_list:
         raise FileNotFoundError(
@@ -554,7 +554,10 @@ def _fit_symbolic_regression(X, Y, loss_function=None, variable_names=None,
                              progress=None, expression_spec=None,
                              settings_overrides=None,
                              structural_loss_function_expression=None,
-                             complexity_mapping=None):
+                             complexity_mapping=None,
+                             weight_insert_node=None,
+                             crossover_probability=None,
+                             fast_cycle=None, turbo=None):
     # Import lazily so diagnostics and expression post-processing do not start
     # Julia when no symbolic-regression fit is requested.
     from pysr import PySRRegressor
@@ -714,6 +717,38 @@ def _fit_symbolic_regression(X, Y, loss_function=None, variable_names=None,
         kwargs["run_id"] = str(run_id)
     if expression_spec is not None:
         kwargs["expression_spec"] = expression_spec
+    if weight_insert_node is not None:
+        if (
+            isinstance(weight_insert_node, (bool, np.bool_))
+            or not isinstance(
+                weight_insert_node,
+                (int, float, np.integer, np.floating),
+            )
+            or not np.isfinite(weight_insert_node)
+            or weight_insert_node < 0
+        ):
+            raise ValueError("weight_insert_node must be a finite number >= 0")
+        kwargs["weight_insert_node"] = float(weight_insert_node)
+    if crossover_probability is not None:
+        if (
+            isinstance(crossover_probability, (bool, np.bool_))
+            or not isinstance(
+                crossover_probability,
+                (int, float, np.integer, np.floating),
+            )
+            or not np.isfinite(crossover_probability)
+            or not 0 <= crossover_probability <= 1
+        ):
+            raise ValueError(
+                "crossover_probability must be a finite number in [0, 1]"
+            )
+        kwargs["crossover_probability"] = float(crossover_probability)
+    for name, value in (("fast_cycle", fast_cycle), ("turbo", turbo)):
+        if value is None:
+            continue
+        if not isinstance(value, (bool, np.bool_)):
+            raise TypeError(f"{name} must be a boolean or None")
+        kwargs[name] = bool(value)
 
     if loss_function is None:
         # Normal production path: built-in elementwise loss, or a guarded full
@@ -772,8 +807,8 @@ def _fit_symbolic_regression(X, Y, loss_function=None, variable_names=None,
 
 def _trajectory_outdir():
     """Folder holding the trajectory artifacts that make_trajectory_plot.py reads."""
-    mol_name = get_calculation_name(TEMPLATE)
-    return os.path.join(f"{mol_name}_calculations", "plots", "search_trajectory")
+    calculation_dir = get_calculation_directory(TEMPLATE)
+    return os.path.join(calculation_dir, "plots", "search_trajectory")
 
 
 def _trajectory_logging_loss(targets, tol=1e-6):
@@ -1234,7 +1269,8 @@ def _active_orbitals(same_pair):
 
 
 def _mutual_information_pairing(
-        n_data, threshold=1e-2, molecule=None, geometry_indices=None):
+        n_data, threshold=1e-2, molecule=None, geometry_indices=None,
+        basis=None):
     """Derive orbital subspaces from orbital mutual information.
 
     I_ij = s(1)_i + s(1)_j - s(2)_ij (saved per geometry as _mutual_info.npy by the
@@ -1246,10 +1282,12 @@ def _mutual_information_pairing(
     the pairing from a whole-geometry training subset. Returns the subspace list,
     or None.
     """
-    mol_name = get_calculation_name(TEMPLATE, molecule=molecule)
+    calculation_dir = get_calculation_directory(
+        TEMPLATE, molecule=molecule, basis=basis
+    )
     files = []
     occ_files = []
-    for root, _, fs in os.walk(f"{mol_name}_calculations"):
+    for root, _, fs in os.walk(calculation_dir):
         for fn in fs:
             if fn.endswith("_mutual_info.npy"):
                 files.append(os.path.join(root, fn))
@@ -1257,7 +1295,7 @@ def _mutual_information_pairing(
                 occ_files.append(os.path.join(root, fn))
     if not files:
         raise FileNotFoundError(
-            f"No *_mutual_info.npy under {mol_name}_calculations; regenerate the "
+            f"No *_mutual_info.npy under {calculation_dir}; regenerate the "
             "data with the current template to get orbital mutual information.")
     mi_by_geometry = {os.path.dirname(path): path for path in files}
     occ_by_geometry = {os.path.dirname(path): path for path in occ_files}
@@ -1465,7 +1503,7 @@ def run_block_regression():
     jobs = [(f"{pattern}|{subset}", pattern, subset, note)
             for pattern, note in blocks for subset in subsets]
 
-    outdir = f"{get_calculation_name(TEMPLATE)}_calculations"
+    outdir = get_calculation_directory(TEMPLATE)
     os.makedirs(outdir, exist_ok=True)
     log_path = os.path.join(outdir, "block_equations_ent.log")
     artifact_path = os.path.join(outdir, "block_expressions_ent.json")

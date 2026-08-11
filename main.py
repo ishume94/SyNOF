@@ -3,6 +3,9 @@ from synof.calculations import run_files_organized
 from synof.regression import run_regression
 from synof.analysis import *
 from synof.plotting import plot_energies_and_frobenius,plot_diagonal_rdm_elements_only,plot_individual_rdm_elements
+from synof.template import TEMPLATE
+from synof.utils import get_calculation_directory
+import os
 import numpy as np
 
 if __name__ == "__main__":
@@ -21,13 +24,20 @@ if __name__ == "__main__":
 
     # Save regression results
     print("\nSaving regression results...")
-    np.save("Yhat_tensor.npy", Yhat_tensor)
-    np.save("eq_tensor.npy", eq_tensor)
-    with open("best_equations.log", "w") as f:
+    calculation_dir = get_calculation_directory(TEMPLATE, basis=BASIS)
+    yhat_path = os.path.join(calculation_dir, "Yhat_tensor.npy")
+    equations_path = os.path.join(calculation_dir, "eq_tensor.npy")
+    equations_log_path = os.path.join(calculation_dir, "best_equations.log")
+    np.save(yhat_path, Yhat_tensor)
+    np.save(equations_path, eq_tensor)
+    with open(equations_log_path, "w") as f:
         for idx in np.ndindex(eq_tensor.shape):
             f.write(f"rdm2_no{idx} = {eq_tensor[idx]}\n")
+    print(f"Saved: {yhat_path}")
+    print(f"Saved: {equations_path}")
+    print(f"Saved: {equations_log_path}")
     
-    plot_energies_and_frobenius(Yhat_tensor)
+    plot_energies_and_frobenius(Yhat_tensor, basis=BASIS)
     plot_diagonal_rdm_elements_only(Yhat_tensor,eq_tensor, basis=BASIS)
     plot_individual_rdm_elements(Yhat_tensor,eq_tensor, basis=BASIS)
     

@@ -3,7 +3,7 @@ import os
 
 from synof.config import BASIS
 from synof.template import TEMPLATE 
-from synof.utils import get_calculation_name
+from synof.utils import get_calculation_directory, get_calculation_name
 from natsort import natsorted
 from synof.calculations import _parse_R_from_folder,_build_integrals_no
 
@@ -28,7 +28,9 @@ def compute_energy_from_fci_2rdm(basis=BASIS, molecule=None):
       E_from_2rdm : (n,) energies reconstructed from FCI RDMs
     """
     mol_name = get_calculation_name(TEMPLATE, molecule=molecule)
-    base = f"{mol_name}_calculations"
+    base = get_calculation_directory(
+        TEMPLATE, molecule=molecule, basis=basis
+    )
 
     rdm2_files = []
     rdm1_files = []
@@ -104,7 +106,9 @@ def compute_energy_from_thresholded_fci_2rdm(
         raise ValueError("threshold must be >= 0.")
 
     mol_name = get_calculation_name(TEMPLATE, molecule=molecule)
-    base = f"{mol_name}_calculations"
+    base = get_calculation_directory(
+        TEMPLATE, molecule=molecule, basis=basis
+    )
 
     rdm2_files = []
     rdm1_files = []
@@ -191,7 +195,9 @@ def compute_energy_from_predicted_2rdm(
       E_pred      : (n,)
     """
     mol_name = get_calculation_name(TEMPLATE, molecule=molecule)
-    base = f"{mol_name}_calculations"
+    base = get_calculation_directory(
+        TEMPLATE, molecule=molecule, basis=basis
+    )
 
     occ_files = []
     Cno_files = []
@@ -235,7 +241,7 @@ def compute_energy_from_predicted_2rdm(
     return np.array(R_list), np.array(E_pred)
 
 
-def compute_frobenius_diff(Yhat_tensor, molecule=None):
+def compute_frobenius_diff(Yhat_tensor, molecule=None, basis=BASIS):
     """
     Frobenius norm || Γ_FCI - Γ_pred ||_F at each geometry.
     Assumes:
@@ -246,7 +252,9 @@ def compute_frobenius_diff(Yhat_tensor, molecule=None):
       diff_F   : (n,)
     """
     mol_name = get_calculation_name(TEMPLATE, molecule=molecule)
-    base = f"{mol_name}_calculations"
+    base = get_calculation_directory(
+        TEMPLATE, molecule=molecule, basis=basis
+    )
 
     rdm2_files = []
     for root, _, files in os.walk(base):
