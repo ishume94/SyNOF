@@ -1,13 +1,11 @@
 import os
-import re
 import json
-import shutil
 import numpy as np
 import sympy as sp
 from fractions import Fraction
 
 from synof.utils import get_calculation_directory, get_calculation_name
-from synof.template import TEMPLATE, generate_atom_geometry
+from synof.template import TEMPLATE
 from natsort import natsorted
 from synof import config as cfg
 
@@ -237,19 +235,12 @@ def _recover_best_equation(model):
         return None
 
 
-def _R_of_path(path):
-    """R (Angstrom) parsed from a <mol>_<R>/ folder name, e.g. LiH_2_5000 -> 2.5."""
-    mt = re.search(r"_(\d+)_(\d+)$", os.path.basename(os.path.dirname(path)))
-    return float(f"{mt.group(1)}.{mt.group(2)}") if mt else None
-
-
-def load_regression_data(molecule=None, rmin=None, rmax=None, basis=None):
+def load_regression_data(molecule=None, basis=None):
     """Load occupations + NO-basis 2-RDMs for one molecule's R scan.
 
     molecule: MOLECULE-style name (e.g. "H4_linear") to read a system other than
     the configured one (its basis-specific calculation folder must exist);
     None = the configured cfg.MOLECULE.
-    rmin, rmax: keep only geometries with rmin <= R <= rmax (None = no bound).
     basis: basis-set dataset to read; None = configured cfg.BASIS.
     """
     calc_base_dir = get_calculation_directory(
@@ -268,16 +259,6 @@ def load_regression_data(molecule=None, rmin=None, rmax=None, basis=None):
 
     file_n_list = natsorted(file_n_list)
     file_rdm2_no_list = natsorted(file_rdm2_no_list)
-
-    if rmin is not None or rmax is not None:
-        lo = -np.inf if rmin is None else rmin
-        hi = np.inf if rmax is None else rmax
-        keep = [k for k in range(len(file_n_list))
-                if (_R_of_path(file_n_list[k]) is not None
-                    and lo <= _R_of_path(file_n_list[k]) <= hi)]
-        file_n_list = [file_n_list[k] for k in keep]
-        file_rdm2_no_list = [file_rdm2_no_list[k] for k in keep]
-        print(f"R window [{lo},{hi}]: kept {len(file_n_list)} geometries")
 
     print(f"Found {len(file_n_list)} occupation files")
     print(f"Found {len(file_rdm2_no_list)} 2-RDM files")
@@ -546,7 +527,7 @@ def _print_pysr_settings(settings):
     print(f"  PySR procs: {settings['procs']}")
 
 
-def _fit_symbolic_regression(X, Y, loss_function=None, variable_names=None,
+def _fit_symbolic_regression(X, Y, variable_names=None,
                              extra_unary_operators=None, binary_operators=None,
                              unary_operators=None, weights=None, sink=None,
                              print_settings=True, output_directory=None,
@@ -561,15 +542,6 @@ def _fit_symbolic_regression(X, Y, loss_function=None, variable_names=None,
     # Import lazily so diagnostics and expression post-processing do not start
     # Julia when no symbolic-regression fit is requested.
     from pysr import PySRRegressor
-
-    if (
-        loss_function is not None
-        and structural_loss_function_expression is not None
-    ):
-        raise ValueError(
-            "loss_function and structural_loss_function_expression are "
-            "mutually exclusive"
-        )
 
     print("Fitting PySR model...")
     settings = _get_pysr_settings()
@@ -750,44 +722,30 @@ def _fit_symbolic_regression(X, Y, loss_function=None, variable_names=None,
             raise TypeError(f"{name} must be a boolean or None")
         kwargs[name] = bool(value)
 
-    if loss_function is None:
-        # Normal production path: built-in elementwise loss, or a guarded full
-        # objective which preserves the requested production runtime settings.
-        if structural_loss_function_expression is None:
-            kwargs["elementwise_loss"] = settings["elementwise_loss"]
-        else:
-            if (
-                not isinstance(structural_loss_function_expression, str)
-                or not structural_loss_function_expression.strip()
-            ):
-                raise TypeError(
-                    "structural_loss_function_expression must be a non-empty "
-                    "Julia string"
-                )
-            kwargs["loss_function_expression"] = (
-                structural_loss_function_expression
-            )
-            print("  PySR structural loss guard: enabled")
-        if deterministic:
-            kwargs["parallelism"] = "serial"
-            kwargs["deterministic"] = True
-            if kwargs["random_state"] is None:
-                kwargs["random_state"] = 0
-            print("  PySR deterministic serial override: True")
-        else:
-            kwargs["parallelism"] = "multiprocessing"
-            kwargs["procs"] = settings["procs"]
+    # Normal production path: built-in elementwise loss, or a guarded full
+    # objective which preserves the requested production runtime settings.
+    if structural_loss_function_expression is None:
+        kwargs["elementwise_loss"] = settings["elementwise_loss"]
     else:
-        run_root = os.path.join(_trajectory_outdir(), "pysr_runs")
-        shutil.rmtree(run_root, ignore_errors=True)
-        kwargs["loss_function"] = loss_function
+        if (
+            not isinstance(structural_loss_function_expression, str)
+            or not structural_loss_function_expression.strip()
+        ):
+            raise TypeError(
+                "structural_loss_function_expression must be a non-empty "
+                "Julia string"
+            )
+        kwargs["loss_function_expression"] = structural_loss_function_expression
+        print("  PySR structural loss guard: enabled")
+    if deterministic:
         kwargs["parallelism"] = "serial"
         kwargs["deterministic"] = True
         if kwargs["random_state"] is None:
             kwargs["random_state"] = 0
-        kwargs["output_directory"] = run_root
-        kwargs["run_id"] = "trajectory"
-        print("  [trajectory] logged L1 loss_function + deterministic serial")
+        print("  PySR deterministic serial override: True")
+    else:
+        kwargs["parallelism"] = "multiprocessing"
+        kwargs["procs"] = settings["procs"]
 
     if "sqrt" in settings["unary_operators"]:
         kwargs["nested_constraints"] = {"sqrt": {"sqrt": 0}}
@@ -803,149 +761,6 @@ def _fit_symbolic_regression(X, Y, loss_function=None, variable_names=None,
     model.fit(X, Y, **fit_kwargs)
     print("PySR fitting complete!")
     return model
-
-
-def _trajectory_outdir():
-    """Folder holding the trajectory artifacts that make_trajectory_plot.py reads."""
-    calculation_dir = get_calculation_directory(TEMPLATE)
-    return os.path.join(calculation_dir, "plots", "search_trajectory")
-
-
-def _trajectory_logging_loss(targets, tol=1e-6):
-    """Build a Julia L1 loss that appends each candidate's loss to the matching
-    element's log file.
-
-    `targets` is a list of (log_path, y_vector). In a multi-output fit each
-    output is searched with its own single-output `dataset`, so we identify which
-    element is being evaluated by value-matching `dataset.y` against that
-    element's (symmetry-averaged) target column.
-    """
-    blocks = []
-    for log_path, yvec in targets:
-        vec_lit = "[" + ", ".join(repr(float(v)) for v in yvec) + "]"
-        blocks.append(
-            f"        if length(dataset.y) == {len(yvec)} && "
-            f"maximum(abs.(dataset.y .- {vec_lit})) < {tol!r}\n"
-            f"            open(raw\"{log_path}\", \"a\") do io\n"
-            "                println(io, loss)\n"
-            "            end\n"
-            "        end\n"
-        )
-    body = "".join(blocks)
-    return (
-        "function synof_traj_loss(tree, dataset::Dataset{T,L}, options)::L where {T,L}\n"
-        "    prediction, complete = eval_tree_array(tree, dataset.X, options)\n"
-        "    if !complete\n"
-        "        return L(Inf)\n"
-        "    end\n"
-        "    loss = sum(abs.(prediction .- dataset.y)) / dataset.n\n"
-        "    if isfinite(loss)\n"
-        f"{body}"
-        "    end\n"
-        "    return loss\n"
-        "end"
-    )
-
-
-def _setup_trajectory_logging(y_processed, active_mask, norb):
-    """Prepare per-element log files + the logging loss for cfg.TRAJECTORY_ELEMENTS.
-
-    Returns (targets, loss_function_str), or (None, None) if nothing is loggable.
-    """
-    elements = list(getattr(
-        cfg, "TRAJECTORY_ELEMENTS",
-        [(2, 1, 2, 1), (1, 3, 1, 3), (3, 1, 3, 1), (1, 2, 1, 2)],
-    ))
-    if bool(getattr(cfg, "DENOISE", False)):
-        print("  [trajectory] WARNING: DENOISE=True changes y; trajectory "
-              "value-matching may fail. Disable DENOISE for trajectory logging.")
-
-    outdir = _trajectory_outdir()
-    os.makedirs(outdir, exist_ok=True)
-
-    # Column order of y_processed matches rdm2_symmetry_groups(norb)'s `unique`.
-    unique, _ = rdm2_symmetry_groups(norb)
-    col_of_canon = {canon: i for i, canon in enumerate(unique)}
-
-    targets = []
-    for el in elements:
-        if len(el) != 4:
-            raise ValueError(
-                f"TRAJECTORY_ELEMENTS entry {el!r} must have exactly 4 indices (p,q,r,s)."
-            )
-        p, q, r, s = el
-        idx_u = col_of_canon.get(_canonical_indices(p, q, r, s))
-        if idx_u is None:
-            raise ValueError(
-                f"TRAJECTORY_ELEMENTS contains Γ[{p},{q},{r},{s}], which is not a valid "
-                f"2-RDM element for {get_calculation_name(TEMPLATE)} (norb={norb}); valid "
-                f"orbital indices are 0..{norb - 1}."
-            )
-        if not active_mask[idx_u]:
-            print(f"  [trajectory] skip Γ[{p},{q},{r},{s}] (column pruned from regression)")
-            continue
-        tag = f"{p}_{q}_{r}_{s}"
-        log_path = os.path.abspath(os.path.join(outdir, f"traj_{tag}.log"))
-        open(log_path, "w").close()  # truncate stale data
-        targets.append({
-            "pqrs": [p, q, r, s],
-            "tag": tag,
-            "log": log_path,
-            "npy": f"traj_{tag}.npy",
-            "yvec": [float(v) for v in y_processed[:, idx_u]],
-        })
-
-    if not targets:
-        print("  [trajectory] no loggable elements; trajectory logging disabled.")
-        return None, None
-
-    loss = _trajectory_logging_loss([(t["log"], t["yvec"]) for t in targets])
-    print(f"  [trajectory] logging {len(targets)} element(s): "
-          f"{', '.join(t['tag'] for t in targets)}")
-    return targets, loss
-
-
-def _finalize_trajectory_logging(targets, eq_tensor):
-    """Convert each element's log -> traj_<tag>.npy and write trajectory_manifest.json."""
-    outdir = _trajectory_outdir()
-    manifest = {
-        "molecule": get_calculation_name(TEMPLATE),
-        "niter": int(getattr(cfg, "NITERATIONS", 0)),
-        "elements": [],
-    }
-    for t in targets:
-        vals = []
-        with open(t["log"]) as fh:
-            for line in fh:
-                try:
-                    v = float(line)
-                except ValueError:
-                    continue
-                if np.isfinite(v):
-                    vals.append(v)
-        losses = np.array(vals, dtype=float)
-        np.save(os.path.join(outdir, t["npy"]), losses)
-        try:
-            os.remove(t["log"])  # superseded by the .npy
-        except OSError:
-            pass
-        p, q, r, s = t["pqrs"]
-        eq = str(eq_tensor[p, q, r, s])
-        best_loss = float(losses.min()) if losses.size else float("nan")
-        manifest["elements"].append({
-            "pqrs": [p, q, r, s],
-            "tag": t["tag"],
-            "npy": t["npy"],
-            "equation": eq,
-            "best_loss": best_loss,
-            "n_candidates": int(losses.size),
-        })
-        print(f"  [trajectory] {t['tag']}: {losses.size} candidates, "
-              f"best {best_loss:.3e}, eq = {eq}")
-    manifest_path = os.path.join(outdir, "trajectory_manifest.json")
-    with open(manifest_path, "w") as f:
-        json.dump(manifest, f, indent=2)
-    print(f"  [trajectory] wrote {manifest_path}")
 
 
 def hf_rdm2(n_data):
@@ -1143,14 +958,6 @@ def run_regression():
     )
     y_processed, active_mask = preprocess_regression_targets(y_reshaped)
 
-    # Optional SyFES-style search-trajectory logging (see cfg.SAVE_TRAJECTORY).
-    save_traj = bool(getattr(cfg, "SAVE_TRAJECTORY", False))
-    traj_targets, traj_loss = (None, None)
-    if save_traj and np.any(active_mask):
-        traj_targets, traj_loss = _setup_trajectory_logging(
-            y_processed, active_mask, norb
-        )
-
     n_samples, n_outputs = y_processed.shape
     if symmetry_groups is not None:
         col_indices, _ = rdm2_symmetry_groups(norb)
@@ -1175,8 +982,8 @@ def run_regression():
         names = [f"n{o}" for o in key]
         print(f"\n--- orbitals {key}: {len(cols)} unique element(s) ---")
         model = _fit_symbolic_regression(
-            X, y_processed[:, cols], loss_function=traj_loss,
-            variable_names=names, print_settings=first,
+            X, y_processed[:, cols], variable_names=names,
+            print_settings=first,
         )
         first = False
         pred = model.predict(X)
@@ -1214,9 +1021,6 @@ def run_regression():
     eq_tensor = output_equations_to_tensor(
         eq_outputs.tolist(), norb, symmetry_groups=symmetry_groups
     )
-
-    if traj_targets:
-        _finalize_trajectory_logging(traj_targets, eq_tensor)
 
     return models, Yhat_tensor, eq_tensor
 
