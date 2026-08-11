@@ -1,11 +1,7 @@
-"""Fit and diagnose signed laws for the off-diagonal J/K/L cumulant blocks.
-Usage:
-  python recover_pnof5_blocks.py
-"""
+"""Backward-compatible entry point for ``discover_jkl_blocks.py``."""
 
-from synof.regression import run_block_regression
+from discover_jkl_blocks import main
 
 if __name__ == "__main__":
-    block_results = run_block_regression()
-    from plot_block_energy import run_block_postprocessing
-    run_block_postprocessing(block_results)
+    print("Use `python -B discover_jkl_blocks.py` for new runs.")
+    main()

@@ -2,11 +2,13 @@ import os
 import re
 import json
 import shutil
+import time
 import numpy as np
 import sympy as sp
+from datetime import datetime, timezone
 from fractions import Fraction
 
-from synof.utils import get_calculation_name
+from synof.utils import get_calculation_directory, get_calculation_name
 from synof.template import TEMPLATE, generate_atom_geometry
 from natsort import natsorted
 from synof import config as cfg
@@ -243,7 +245,7 @@ def _R_of_path(path):
     return float(f"{mt.group(1)}.{mt.group(2)}") if mt else None
 
 
-def load_regression_data(molecule=None, rmin=None, rmax=None):
+def load_regression_data(molecule=None, rmin=None, rmax=None, basis=None):
     """Load occupations + NO-basis 2-RDMs for one molecule's R scan.
 
     molecule: MOLECULE-style name (e.g. "H4_linear") to read a system other than
@@ -252,10 +254,12 @@ def load_regression_data(molecule=None, rmin=None, rmax=None):
     rmin, rmax: keep only geometries with rmin <= R <= rmax (None = no bound).
     """
     if molecule is None:
-        mol_name = get_calculation_name(TEMPLATE)
-    else:
-        mol_name = get_calculation_name(TEMPLATE, molecule=molecule)
-    calc_base_dir = f"{mol_name}_calculations"
+        molecule = cfg.MOLECULE
+    if basis is None:
+        basis = cfg.BASIS
+    calc_base_dir = get_calculation_directory(
+        TEMPLATE, molecule=molecule, basis=basis
+    )
 
     file_n_list = []
     file_rdm2_no_list = []
@@ -501,11 +505,19 @@ def _print_pysr_settings(settings):
     print(f"  PySR early_stop_condition: {settings['early_stop_condition']}")
     print(f"  PySR warmup_maxsize_by: {settings['warmup_maxsize_by']}")
     print(f"  PySR procs: {settings['procs']}")
+    if settings["random_state"] is None:
+        print("  PySR execution: parallel/stochastic")
+    else:
+        print(
+            "  PySR execution: serial/deterministic "
+            f"(seed={settings['random_state']})"
+        )
 
 
 def _fit_symbolic_regression(X, Y, loss_function=None, variable_names=None,
                              extra_unary_operators=None, binary_operators=None,
-                             weights=None, sink=None, print_settings=True):
+                             weights=None, sink=None, print_settings=True,
+                             output_directory=None, run_id=None):
     # Import lazily so diagnostics and expression post-processing do not start
     # Julia when no symbolic-regression fit is requested.
     from pysr import PySRRegressor
@@ -546,9 +558,13 @@ def _fit_symbolic_regression(X, Y, loss_function=None, variable_names=None,
     )
 
     if loss_function is None:
-        # Normal production path: built-in elementwise loss + parallel workers.
         kwargs["elementwise_loss"] = settings["elementwise_loss"]
-        kwargs["procs"] = settings["procs"]
+        if settings["random_state"] is None:
+            kwargs["parallelism"] = "multiprocessing"
+            kwargs["procs"] = settings["procs"]
+        else:
+            kwargs["parallelism"] = "serial"
+            kwargs["deterministic"] = True
     else:
         run_root = os.path.join(_trajectory_outdir(), "pysr_runs")
         shutil.rmtree(run_root, ignore_errors=True)
@@ -563,6 +579,10 @@ def _fit_symbolic_regression(X, Y, loss_function=None, variable_names=None,
 
     if "sqrt" in settings["unary_operators"]:
         kwargs["nested_constraints"] = {"sqrt": {"sqrt": 0}}
+    if output_directory is not None:
+        kwargs["output_directory"] = os.fspath(output_directory)
+    if run_id is not None:
+        kwargs["run_id"] = str(run_id)
 
     model = PySRRegressor(**kwargs)
     if sink is not None:
@@ -1040,7 +1060,8 @@ def _active_orbitals(same_pair):
     return [p for p in range(norb) if np.any((same_pair[p] > 0.5) & off[p])]
 
 
-def _mutual_information_pairing(n_data, threshold=1e-2):
+def _mutual_information_pairing(
+        n_data, threshold=1e-2, molecule=None, basis=None):
     """Derive orbital subspaces from orbital mutual information.
 
     I_ij = s(1)_i + s(1)_j - s(2)_ij (saved per geometry as _mutual_info.npy by the
@@ -1049,10 +1070,17 @@ def _mutual_information_pairing(n_data, threshold=1e-2):
     orbital-correlation score, not a pure entanglement measure. MI and occupation
     files must cover the same geometry folders. Returns the subspace list, or None.
     """
-    mol_name = get_calculation_name(TEMPLATE)
+    if molecule is None:
+        molecule = cfg.MOLECULE
+    if basis is None:
+        basis = cfg.BASIS
+    mol_name = get_calculation_name(TEMPLATE, molecule=molecule)
+    calculation_dir = get_calculation_directory(
+        TEMPLATE, molecule=molecule, basis=basis
+    )
     files = []
     occ_files = []
-    for root, _, fs in os.walk(f"{mol_name}_calculations"):
+    for root, _, fs in os.walk(calculation_dir):
         for fn in fs:
             if fn.endswith("_mutual_info.npy"):
                 files.append(os.path.join(root, fn))
@@ -1060,7 +1088,7 @@ def _mutual_information_pairing(n_data, threshold=1e-2):
                 occ_files.append(os.path.join(root, fn))
     if not files:
         raise FileNotFoundError(
-            f"No *_mutual_info.npy under {mol_name}_calculations; regenerate the "
+            f"No *_mutual_info.npy under {calculation_dir}; regenerate the "
             "data with the current template to get orbital mutual information.")
     mi_by_geometry = {os.path.dirname(path): path for path in files}
     occ_by_geometry = {os.path.dirname(path): path for path in occ_files}
@@ -1079,7 +1107,7 @@ def _mutual_information_pairing(n_data, threshold=1e-2):
             "Mutual-information geometry ordering does not match regression data."
         )
     pairing_dirs = geometry_dirs
-    if get_calculation_name(TEMPLATE) == "H4_square_to_2H2":
+    if mol_name == "H4_square_to_2H2":
         fraction = float(cfg.H4_SQUARE_TO_2H2_PAIRING_TAIL_FRACTION)
         if not 0.0 < fraction <= 1.0:
             raise ValueError(
@@ -1188,8 +1216,28 @@ def _block_dataset(n_data, rdm2_no_data, same_pair, sgn, pattern, subset):
     return np.vstack(Xs), np.concatenate(ys), names
 
 
-def _write_block_expression_artifact(path, results, jobs, pairs, active,
-                                     inactive, job_details):
+def get_jkl_block_output_directory(molecule=None, basis=None):
+    if molecule is None:
+        molecule = cfg.MOLECULE
+    if basis is None:
+        basis = cfg.BASIS
+    subdir = str(getattr(cfg, "JKL_BLOCK_OUTPUT_SUBDIR", "jkl_blocks")).strip()
+    if (not subdir or subdir in {".", ".."}
+            or os.path.basename(subdir) != subdir
+            or any(token in subdir for token in ("/", "\\"))):
+        raise ValueError(
+            "JKL_BLOCK_OUTPUT_SUBDIR must be one simple directory name"
+        )
+    calculation_dir = get_calculation_directory(
+        TEMPLATE, molecule=molecule, basis=basis
+    )
+    return os.path.join(calculation_dir, "block_discovery", subdir)
+
+
+def _write_block_expression_artifact(
+        path, results, jobs, pairs, active, inactive, job_details, *,
+        molecule, basis, status, run_id, started_at, finished_at,
+        elapsed_seconds, pysr_settings):
     """Persist recovered block laws and their conventions as structured JSON."""
     job_lookup = {
         key: {"pattern": pattern, "regime": subset, "label": note}
@@ -1205,43 +1253,81 @@ def _write_block_expression_artifact(path, results, jobs, pairs, active,
             "clean": str(clean),
         }
     payload = {
-        "schema_version": 1,
-        "dataset": get_calculation_name(TEMPLATE),
-        "geometry_mode": cfg.MOLECULE,
-        "basis": cfg.BASIS,
+        "schema_version": 2,
+        "status": status,
+        "run_id": run_id,
+        "started_at_utc": started_at,
+        "finished_at_utc": finished_at,
+        "elapsed_seconds": float(elapsed_seconds),
+        "dataset": get_calculation_name(TEMPLATE, molecule=molecule),
+        "geometry_mode": molecule,
+        "basis": basis,
         "target": "Delta = D - D0 = (Gamma - Gamma0) / 2",
         "occupation_convention": "n_p = occupation_spin_summed / 2 in [0,1]",
         "pair_order": "p < q; predictions copied to tensor-equivalent slots",
         "pairing": "orbital mutual information",
         "square_to_2h2_pairing_tail_fraction": (
             float(cfg.H4_SQUARE_TO_2H2_PAIRING_TAIL_FRACTION)
-            if get_calculation_name(TEMPLATE) == "H4_square_to_2H2"
+            if get_calculation_name(TEMPLATE, molecule=molecule)
+            == "H4_square_to_2H2"
             else None
         ),
         "orbital_subspaces": [list(map(int, group)) for group in (pairs or [])],
         "active_orbitals": list(map(int, active or [])),
         "inactive_orbitals": list(map(int, inactive)),
         "symbolic_regression": {
-            "niterations": int(cfg.NITERATIONS),
-            "timeout_hours_per_block": float(cfg.TIMEOUT_HOURS),
-            "model_selection": cfg.MODEL_SELECTION,
-            "random_state": cfg.RANDOM_STATE,
+            "model_selection": pysr_settings["model_selection"],
+            "elementwise_loss": pysr_settings["elementwise_loss"],
+            "precision": int(pysr_settings["precision"]),
+            "binary_operators": list(pysr_settings["binary_operators"]),
+            "unary_operators": list(pysr_settings["unary_operators"]),
+            "maxsize": int(pysr_settings["maxsize"]),
+            "maxdepth": int(pysr_settings["maxdepth"]),
+            "populations": int(pysr_settings["populations"]),
+            "population_size": int(pysr_settings["population_size"]),
+            "niterations": int(pysr_settings["niterations"]),
+            "timeout_hours_per_block": float(pysr_settings["timeout_hours"]),
+            "early_stop_condition": pysr_settings["early_stop_condition"],
+            "warmup_maxsize_by": float(pysr_settings["warmup_maxsize_by"]),
+            "random_state": pysr_settings["random_state"],
+            "configured_procs": int(pysr_settings["procs"]),
+            "parallelism": (
+                "multiprocessing"
+                if pysr_settings["random_state"] is None else "serial"
+            ),
+            "deterministic": pysr_settings["random_state"] is not None,
+            "effective_procs": (
+                int(pysr_settings["procs"])
+                if pysr_settings["random_state"] is None else 1
+            ),
         },
+        "jobs": job_details,
         "expressions": expressions,
     }
-    with open(path, "w") as f:
+    with open(path, "w", encoding="utf-8") as f:
         json.dump(payload, f, indent=2, sort_keys=True)
+        f.write("\n")
 
 
-def run_block_regression():
+def run_jkl_block_discovery(molecule=None, basis=None):
     """Fit signed occupation-based laws for the off-diagonal J/K/L cumulants.
 
     Mutual information supplies fixed orbital subspaces. Separate laws are fitted
     for intra- and inter-subspace pairs. Only p < q is fitted, and sgn is passed
     to every J/K/L fit.
     """
-    n_data, rdm2_no_data, norb = load_regression_data()
-    pairs = _mutual_information_pairing(n_data)
+    if molecule is None:
+        molecule = cfg.MOLECULE
+    if basis is None:
+        basis = cfg.BASIS
+    molecule = str(molecule)
+    basis = str(basis)
+    n_data, rdm2_no_data, norb = load_regression_data(
+        molecule=molecule, basis=basis
+    )
+    pairs = _mutual_information_pairing(
+        n_data, molecule=molecule, basis=basis
+    )
     print(f"auto-derived orbital subspaces (mutual information): {pairs}")
     same_pair, sgn = _orbital_pairing(n_data.mean(0), pairs)
     active = _active_orbitals(same_pair)
@@ -1261,24 +1347,73 @@ def run_block_regression():
     jobs = [(f"{pattern}|{subset}", pattern, subset, note)
             for pattern, note in blocks for subset in subsets]
 
-    outdir = f"{get_calculation_name(TEMPLATE)}_calculations"
+    outdir = get_jkl_block_output_directory(
+        molecule=molecule, basis=basis
+    )
     os.makedirs(outdir, exist_ok=True)
-    log_path = os.path.join(outdir, "block_equations_ent.log")
-    artifact_path = os.path.join(outdir, "block_expressions_ent.json")
+    pysr_root = os.path.join(outdir, "pysr_runs")
+    os.makedirs(pysr_root, exist_ok=True)
+    log_path = os.path.join(outdir, "jkl_block_equations.log")
+    artifact_path = os.path.join(outdir, "jkl_block_results.json")
+    timing_path = os.path.join(outdir, "jkl_block_timing.log")
+    run_id = datetime.now(timezone.utc).strftime("jkl_%Y%m%d_%H%M%S_%f")
+    started_at = datetime.now(timezone.utc).isoformat()
+    started_clock = time.monotonic()
+    pysr_settings = _get_pysr_settings()
     job_details = {}
 
-    def _save(results):
-        with open(log_path, "w") as f:
+    def _save(results, status, finished_at=None):
+        elapsed_seconds = time.monotonic() - started_clock
+        with open(log_path, "w", encoding="utf-8") as f:
+            f.write(f"# status = {status}\n")
+            f.write(f"# dataset = {get_calculation_name(TEMPLATE, molecule=molecule)}\n")
+            f.write(f"# geometry_mode = {molecule}\n")
+            f.write(f"# basis = {basis}\n")
+            f.write(
+                f"# elementwise_loss = {pysr_settings['elementwise_loss']}\n"
+            )
+            f.write(
+                "# early_stop_condition = "
+                f"{pysr_settings['early_stop_condition']}\n"
+            )
+            f.write(f"# random_state = {pysr_settings['random_state']}\n")
+            f.write(
+                "# execution = "
+                + (
+                    "multiprocessing/stochastic\n"
+                    if pysr_settings["random_state"] is None
+                    else "serial/deterministic\n"
+                )
+            )
             for k, _, _, _ in jobs:
                 if k in results:
                     raw, clean = results[k]
                     f.write(f"Delta[{k}] = {raw}\n")
                     f.write(f"Delta_clean[{k}] = {clean}\n")
         _write_block_expression_artifact(
-            artifact_path, results, jobs, pairs, active, inactive, job_details
+            artifact_path, results, jobs, pairs, active, inactive, job_details,
+            molecule=molecule, basis=basis, status=status, run_id=run_id,
+            started_at=started_at, finished_at=finished_at,
+            elapsed_seconds=elapsed_seconds, pysr_settings=pysr_settings,
         )
+        with open(timing_path, "w", encoding="utf-8") as f:
+            skipped_jobs = sum(
+                bool(details.get("skipped"))
+                for details in job_details.values()
+            )
+            f.write(f"status = {status}\n")
+            f.write(f"run_id = {run_id}\n")
+            f.write(f"started_at_utc = {started_at}\n")
+            f.write(f"finished_at_utc = {finished_at}\n")
+            f.write(f"elapsed_seconds = {elapsed_seconds:.6f}\n")
+            f.write(f"completed_fit_jobs = {len(results)}\n")
+            f.write(f"skipped_jobs = {skipped_jobs}\n")
+            f.write(
+                f"accounted_jobs = {len(results) + skipped_jobs}/{len(jobs)}\n"
+            )
 
     results, key, sink = {}, None, {}
+    _save(results, "running")
     try:
         for key, pattern, subset, note in jobs:
             sink.clear()
@@ -1286,26 +1421,42 @@ def run_block_regression():
                 n_data, rdm2_no_data, same_pair, sgn, pattern, subset
             )
             if X is None:
+                job_details[key] = {"skipped": True, "training_rows": 0}
+                _save(results, "running")
                 continue
+            pysr_run_id = f"{run_id}_{pattern}_{subset}"
             job_details[key] = {
                 "features": list(names),
                 "training_rows": int(X.shape[0]),
+                "pysr_run_id": pysr_run_id,
             }
             print(f"\n--- Delta[{key}] ({note}) rows={X.shape[0]} feats={names} ---")
-            model = _fit_symbolic_regression(X, y, variable_names=names, sink=sink)
+            model = _fit_symbolic_regression(
+                X, y, variable_names=names, sink=sink,
+                output_directory=pysr_root, run_id=pysr_run_id,
+            )
             raw = best_equation_strings(model)[0]
             results[key] = (raw, _snap_equation(raw))
             print(f"  [{key}] raw:   {raw}")
             print(f"  [{key}] clean: {results[key][1]}")
-            _save(results)
+            _save(results, "running")
     except (KeyboardInterrupt, Exception) as err:
         partial = _recover_best_equation(sink.get("model"))
         if partial is not None and key is not None and key not in results:
             results[key] = (partial, _snap_equation(partial))
-        _save(results)
+        status = "interrupted" if isinstance(err, KeyboardInterrupt) else "error"
+        finished_at = datetime.now(timezone.utc).isoformat()
+        _save(results, status, finished_at=finished_at)
         print(f"\nInterrupted ({type(err).__name__}); saved {len(results)} "
               f"block(s) to {log_path}")
         raise
+    finished_at = datetime.now(timezone.utc).isoformat()
+    _save(results, "complete", finished_at=finished_at)
     print(f"\nWrote {log_path}")
     print(f"Wrote {artifact_path}")
+    print(f"Wrote {timing_path}")
     return results
+
+
+def run_block_regression(molecule=None, basis=None):
+    return run_jkl_block_discovery(molecule=molecule, basis=basis)

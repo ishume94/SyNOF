@@ -2,7 +2,7 @@
 POINTS = 100
 R_MIN = 0.5
 R_MAX = 5.0
-BASIS = "sto-3g"
+BASIS = "6-31G"
 
 # Geometry selection
 # Supported values for MOLECULE:
@@ -30,6 +30,10 @@ H4_2H2_SEPARATION = 8.0
 # where the two H2 fragments define the intended independent pairs.
 H4_SQUARE_TO_2H2_PAIRING_TAIL_FRACTION = 0.25
 
+# Symbolic J/K/L block-discovery artifacts are written below
+# <basis-aware calculation directory>/block_discovery/.
+JKL_BLOCK_OUTPUT_SUBDIR = "jkl_blocks"
+
 # H2O: H-O-H angle in degrees (R is O-H bond length)
 H2O_ANGLE_DEG = 104.5
 
@@ -51,7 +55,7 @@ RDM2_SDP_TOL = 1e-4
 # Unary operators used in `unary_operators` for PySRRegressor
 CUSTOM_OPERATORS = ["sqrt"]
 # Wall-time budget passed to PySR as timeout_in_seconds
-TIMEOUT_HOURS = 0.5
+TIMEOUT_HOURS = 25
 # Number of Julia worker processes
 PROCS = 2
 
@@ -77,7 +81,7 @@ MAXDEPTH = 20
 POPULATIONS = 200
 POPULATION_SIZE = 30
 NITERATIONS = 1000
-EARLY_STOP_CONDITION = "f(loss, complexity) = (loss < 10e-6)"
+EARLY_STOP_CONDITION = "f(loss, complexity) = (loss < 1e-6)"
 # Warmup until 2% finished
 WARMUP_MAXSIZE_BY = 0.2 * 0.001
 

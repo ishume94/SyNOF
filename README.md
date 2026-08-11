@@ -66,7 +66,9 @@ Arguments:
 
 ## Outputs
 
-For molecule name `X`, results are stored under `X_calculations/`.
+Calculation datasets are separated by basis. New datasets are stored under
+`X__basis_<basis>_calculations/`. An existing legacy `X_calculations/` folder is
+reused only when the basis recorded in its generated jobs matches `BASIS`.
 
 Per-geometry folders contain saved arrays such as:
 - `*_rdm2_no.npy`, `*_rdm1_no.npy`, `*_C_no.npy`, `*_occ_spin_summed.npy`
@@ -76,7 +78,31 @@ Main outputs include:
 - `Yhat_tensor.npy`
 - `eq_tensor.npy`
 - `best_equations.log`
-- plots under `X_calculations/plots/`
+- plots under the selected calculation directory's `plots/` folder
+
+## J/K/L block discovery
+
+After generating the configured dataset, run:
+
+```bash
+python -B discover_jkl_blocks.py
+```
+
+The six off-diagonal searches (`J`, `K`, and `L`, each split into intra- and
+inter-subspace pairs) are unchanged. Their equations, timing, PySR runs,
+reconstructed tensors, diagnostics, and plots are written under:
+
+```text
+<basis-aware calculation directory>/block_discovery/jkl_blocks/
+```
+
+The reconstructed diagnostic tensor remains explicitly labeled as an FCI
+scaffold with the learned active-orbital J/K/L slots overwritten; this command
+does not add a model for diagonal or non-J/K/L elements.
+
+`recover_pnof5_blocks.py` remains as a backward-compatible command name.
+Saved equations can be postprocessed again without retraining via
+`python -B postprocess_jkl_blocks.py`.
 
 ## Note
 
