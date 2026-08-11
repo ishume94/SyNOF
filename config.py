@@ -5,7 +5,7 @@ R_MAX = 5.0
 # Changing BASIS automatically selects a separate calculation dataset. Existing
 # legacy <molecule>_calculations folders are reused only when their saved basis
 # matches this value.
-BASIS = "6-31G"
+BASIS = "sto-3g"
 
 # Geometry selection
 # Supported values for MOLECULE:
@@ -136,3 +136,9 @@ FULL_INDEX_RANDOM_STATE = 0
 # PySR's default batch of 50 is far too small for this weighted problem.
 FULL_INDEX_BATCHING = True
 FULL_INDEX_BATCH_SIZE = 4096
+
+# Joint off-diagonal J/K/L cumulant discovery using primitive Kronecker deltas.
+# All PySR search controls are inherited from FULL_INDEX_* above.
+JKL_DELTA_OUTPUT_SUBDIR = "jkl_delta_blocks"
+JKL_DELTA_WEIGHTING = "pair_context_relative_l2"
+JKL_DELTA_RMS_FLOOR_RELATIVE = 0.02
