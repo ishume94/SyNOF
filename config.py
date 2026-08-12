@@ -5,7 +5,7 @@ R_MAX = 5.0
 # Changing BASIS automatically selects a separate calculation dataset. Existing
 # legacy <molecule>_calculations folders are reused only when their saved basis
 # matches this value.
-BASIS = "sto-3g"
+BASIS = "STO-3G"
 
 # Geometry selection
 # Supported values for MOLECULE:
@@ -98,9 +98,9 @@ RANDOM_STATE = 0
 FULL_INDEX_OUTPUT_SUBDIR = "full_index_cumulant_holes_cp"
 FULL_INDEX_ROLE_THRESHOLD = 1.0
 FULL_INDEX_MAXSIZE = 40
-FULL_INDEX_MODEL_SELECTION = "accuracy"
+FULL_INDEX_MODEL_SELECTION = "best"
 FULL_INDEX_ELEMENTWISE_LOSS = "L2DistLoss()"
-FULL_INDEX_EARLY_STOP_CONDITION = "f(loss, complexity) = (loss < 1e-15)"
+FULL_INDEX_EARLY_STOP_CONDITION = "f(loss, complexity) = (loss < 1e-9)"
 FULL_INDEX_BINARY_OPERATORS = ["+", "-", "*"]
 # Square roots are unrestricted during evolution, including expressions which
 # depend on d_ij,...,d_kl. Boolean-delta simplification is post-processing.
@@ -131,14 +131,17 @@ FULL_INDEX_COMPLEXITY_OF_CONSTANTS = 4
 FULL_INDEX_WARMUP_MAXSIZE_BY = 0.10
 FULL_INDEX_RANDOM_STATE = 0
 # Native PySR batches drive evolution, while Hall-of-Fame selection and the
-# 1e-15 early stop are still evaluated on all training rows.  A 4096-row batch
+# configured early stop are still evaluated on all training rows. A 4096-row batch
 # gives effectively certain coverage of all 51 H2/6-31G contexts each cycle;
 # PySR's default batch of 50 is far too small for this weighted problem.
 FULL_INDEX_BATCHING = True
 FULL_INDEX_BATCH_SIZE = 4096
 
-# Joint off-diagonal J/K/L cumulant discovery using primitive Kronecker deltas.
+# Joint off-diagonal J/K/|L| discovery using primitive Kronecker deltas.
+# J and K retain their signed cumulants; L is fitted as an unsigned magnitude.
 # All PySR search controls are inherited from FULL_INDEX_* above.
-JKL_DELTA_OUTPUT_SUBDIR = "jkl_delta_blocks"
-JKL_DELTA_WEIGHTING = "pair_context_relative_l2"
+# pair_context_relative_l2 
+JKL_DELTA_OUTPUT_SUBDIR = "jkl_delta_blocks_absolute_L"
+JKL_DELTA_WEIGHTING = "global_mse"
 JKL_DELTA_RMS_FLOOR_RELATIVE = 0.02
+JKL_DELTA_SNAP_TOLERANCE = 1e-6

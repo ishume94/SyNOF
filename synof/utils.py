@@ -106,15 +106,7 @@ def _basis_values_recorded_in(directory):
 
 def get_calculation_directory(
         template, molecule=None, basis=None, parent=None):
-    """Resolve the basis-aware dataset directory.
-
-    New datasets use ``<dataset>__basis_<basis>_calculations``. An existing
-    legacy ``<dataset>_calculations`` directory remains in use only when all
-    basis information recorded inside it matches the requested basis. This
-    makes changing ``config.BASIS`` sufficient to switch datasets without
-    mixing or deleting earlier calculations. Unless ``parent`` is supplied,
-    paths are anchored to the repository root rather than the caller's cwd.
-    """
+    """Resolve the basis-aware dataset directory."""
     if basis is None:
         from synof.config import BASIS
         basis = BASIS
@@ -124,7 +116,7 @@ def get_calculation_directory(
     dataset = get_calculation_name(template, molecule=molecule)
     basis_directory = _calculation_path(
         parent,
-        f"{dataset}__basis_{basis_directory_slug(basis)}_calculations",
+        f"{dataset}_basis_{basis_directory_slug(basis)}_calculations",
     )
     basis_directory_exists = os.path.isdir(basis_directory)
     basis_directory_recorded = (

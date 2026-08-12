@@ -1,4 +1,4 @@
-"""Fit one joint off-diagonal J/K/L cumulant law with Kronecker deltas."""
+"""Fit one joint off-diagonal J/K/|L| law with Kronecker deltas."""
 
 import argparse
 
@@ -11,8 +11,9 @@ def main():
     parser = argparse.ArgumentParser(
         description=(
             "Fit one scalar PySR law to both orientations of every p<q "
-            "J/K/L cumulant pair using occupations, sgn, and primitive "
-            "Kronecker deltas."
+            "J/K/|L| cumulant pair using occupations and primitive "
+            "Kronecker deltas. J and K remain signed; L is fitted as an "
+            "absolute magnitude."
         )
     )
     parser.add_argument(

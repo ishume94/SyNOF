@@ -1,4 +1,4 @@
-"""Joint symbolic discovery of off-diagonal J/K/L cumulant blocks."""
+"""Joint symbolic discovery of off-diagonal J/K/|L| cumulant blocks."""
 
 from datetime import datetime, timezone
 import json
@@ -8,6 +8,7 @@ import time
 import numpy as np
 
 from synof import config as cfg
+from synof.block_diagnostics import block_positivity_diagnostics, extract_jkl
 from synof.full_index_cumulant_discovery import (
     _best_model_record,
     _capture_search_sigterm,
@@ -34,7 +35,7 @@ from synof.utils import get_calculation_directory, get_calculation_name
 
 
 FEATURE_NAMES = (
-    "n_p", "n_q", "h_p", "h_q", "sgn",
+    "n_p", "n_q", "h_p", "h_q",
     *KRONECKER_FEATURE_NAMES,
 )
 BLOCKS = (
@@ -42,15 +43,9 @@ BLOCKS = (
     ("K", "pqqp", lambda p, q: (p, q, q, p)),
     ("L", "pqpq", lambda p, q: (p, q, p, q)),
 )
-H2_REFERENCE = (
-    "(d_ij*d_kl*(1-d_ik))*(-2*n_p*n_q)"
-    "+(d_il*d_jk*(1-d_ij))*(n_p*n_q)"
-    "+(d_ik*d_jl*(1-d_ij))*(sgn*sqrt(n_p*n_q))"
-)
-H2_REFERENCE_TOLERANCE = 1e-9
 def _output_subdirectory():
     value = str(getattr(
-        cfg, "JKL_DELTA_OUTPUT_SUBDIR", "jkl_delta_blocks"
+        cfg, "JKL_DELTA_OUTPUT_SUBDIR", "jkl_delta_blocks_absolute_L"
     )).strip()
     if (
         not value
@@ -83,7 +78,7 @@ def _block_rows(norb):
     return rows
 
 
-def build_jkl_delta_dataset(n_data, rdm2_no_data, role_threshold=1.0):
+def build_jkl_delta_dataset(n_data, rdm2_no_data):
     n_data = np.asarray(n_data, dtype=float)
     rdm2_no_data = np.asarray(rdm2_no_data, dtype=float)
     if n_data.ndim != 2:
@@ -91,8 +86,6 @@ def build_jkl_delta_dataset(n_data, rdm2_no_data, role_threshold=1.0):
     n_geometry, norb = n_data.shape
     if norb < 2:
         raise ValueError("J/K/L discovery requires at least two orbitals")
-    if not np.isfinite(role_threshold):
-        raise ValueError("role_threshold must be finite")
     expected = (n_geometry, norb, norb, norb, norb)
     if rdm2_no_data.shape != expected:
         raise ValueError(
@@ -110,9 +103,6 @@ def build_jkl_delta_dataset(n_data, rdm2_no_data, role_threshold=1.0):
     ):
         raise ValueError("per-spin occupations must lie in [0,1]")
     n = np.clip(n_unclipped, 0.0, 1.0)
-    mean_occupations = n_data.mean(axis=0)
-    roles = np.where(mean_occupations >= float(role_threshold), 1.0, -1.0)
-    sgn = np.multiply.outer(roles, roles)
     delta = 0.5 * (rdm2_no_data - hf_rdm2(n_data))
     rows = _block_rows(norb)
     index_table = np.asarray(
@@ -147,7 +137,7 @@ def build_jkl_delta_dataset(n_data, rdm2_no_data, role_threshold=1.0):
             X[cursor] = (
                 n[geometry, p], n[geometry, q],
                 1.0 - n[geometry, p], 1.0 - n[geometry, q],
-                sgn[p, q], *delta_features[row_index],
+                *delta_features[row_index],
             )
             y[cursor] = float(np.mean(values))
             geometry_index[cursor] = geometry
@@ -182,14 +172,26 @@ def build_jkl_delta_dataset(n_data, rdm2_no_data, role_threshold=1.0):
         "selector": selector,
         "tensor_index": tensor_index,
         "index_table": index_table,
-        "orbital_roles": roles,
-        "mean_occupations_spin_summed": mean_occupations,
         "delta_signatures": observed_delta_signatures,
         "equivalent_slot_max_abs_error": max_symmetry_error,
         "rows_per_geometry": len(rows),
         "orientation_policy": "both (p,q) and (q,p) for every p<q pair",
     }
     return X, y, list(FEATURE_NAMES), metadata
+
+
+def _absolute_l_regression_target(signed_target, selector):
+    signed_target = np.asarray(signed_target, dtype=float).reshape(-1)
+    selector = np.asarray(selector).astype(str).reshape(-1)
+    if signed_target.shape != selector.shape:
+        raise ValueError("target and block selectors must have equal shape")
+    if not np.all(np.isfinite(signed_target)):
+        raise ValueError("signed cumulant target must be finite")
+    if set(selector) != {"J", "K", "L"}:
+        raise ValueError("block selectors must contain J, K, and L")
+    result = signed_target.copy()
+    result[selector == "L"] = np.abs(result[selector == "L"])
+    return result
 
 
 def _metrics(prediction, target):
@@ -243,6 +245,22 @@ def _result_metrics(prediction, target, metadata):
     }
 
 
+def _l_magnitude_nonnegativity(prediction, selector, tolerance=0.0):
+    prediction = np.asarray(prediction, dtype=float).reshape(-1)
+    selector = np.asarray(selector).astype(str).reshape(-1)
+    if prediction.shape != selector.shape:
+        raise ValueError("prediction and block selectors must have equal shape")
+    values = prediction[selector == "L"]
+    if not len(values) or not np.all(np.isfinite(values)):
+        raise ValueError("L-magnitude predictions must be non-empty and finite")
+    tolerance = float(tolerance)
+    return {
+        "minimum_prediction": float(np.min(values)),
+        "negative_count": int(np.count_nonzero(values < -tolerance)),
+        "tolerance": tolerance,
+    }
+
+
 def _no_delta_identifiability_floor(target):
     target = np.asarray(target, dtype=float).reshape(-1)
     if len(target) % 3:
@@ -263,7 +281,7 @@ def _no_delta_identifiability_floor(target):
     result["interpretation"] = (
         "optimistic exact MSE/RMSE lower bound for a scalar model without "
         "delta inputs: "
-        "J, K, and L have identical occupation/sign descriptors within each "
+        "J, K, and |L| have identical occupation/hole descriptors within each "
         "geometry and orbital pair, so all three must receive one value"
     )
     return result
@@ -385,7 +403,7 @@ def _canonical_block_matrices(independent):
     return result
 
 
-def _assemble_jkl_projected_gamma(n_data, delta_blocks):
+def _assemble_jkl_magnitude_surrogate_gamma(n_data, delta_blocks):
     n_data = np.asarray(n_data, dtype=float)
     if n_data.ndim != 2:
         raise ValueError("n_data must have shape (n_geometries,norb)")
@@ -437,212 +455,173 @@ def _assemble_jkl_projected_gamma(n_data, delta_blocks):
         )
     gamma = 2.0 * D
     if not np.all(np.isfinite(gamma)):
-        raise ValueError("JKL-projected Gamma contains non-finite values")
+        raise ValueError("J/K/|L| surrogate Gamma contains non-finite values")
     return gamma
 
 
-def _projected_gamma_diagnostics(gamma, n_data):
+def _magnitude_surrogate_diagnostic_series(
+        gamma, n_data, positivity_tolerance):
     gamma = np.asarray(gamma, dtype=float)
     n_data = np.asarray(n_data, dtype=float)
     n_geometry, norb = n_data.shape
     if gamma.shape != (n_geometry, norb, norb, norb, norb):
         raise ValueError("Gamma and occupation dimensions are inconsistent")
-    electron_count, _ = infer_constant_electron_count(n_data)
+    electron_count, electron_counts = infer_constant_electron_count(n_data)
     D = 0.5 * gamma
     trace = np.einsum("giijj->g", D)
-    trace_target = electron_count * (electron_count - 1) / 2.0
+    trace_target = 0.5 * electron_counts * (electron_counts - 1.0)
     contraction = np.einsum("gpqrr->gpq", D)
     contraction_target = np.zeros_like(contraction)
     diagonal = np.arange(norb)
     contraction_target[:, diagonal, diagonal] = (
-        (electron_count - 1) * 0.5 * n_data
+        (electron_counts[:, None] - 1.0) * 0.5 * n_data
     )
+    pair_swap_error = np.max(np.abs(
+        gamma - gamma.transpose(0, 2, 1, 4, 3)
+    ), axis=(1, 2, 3, 4))
+    pair_exchange_error = np.max(np.abs(
+        gamma - gamma.transpose(0, 3, 4, 1, 2)
+    ), axis=(1, 2, 3, 4))
+
+    blocks = block_positivity_diagnostics(D, positivity_tolerance)
+    p_matrices = D.transpose(0, 1, 3, 2, 4).reshape(
+        n_geometry, norb * norb, norb * norb
+    )
+    p_antihermiticity = np.max(np.abs(
+        p_matrices - p_matrices.swapaxes(1, 2)
+    ), axis=(1, 2))
+    p_hermitian = 0.5 * (p_matrices + p_matrices.swapaxes(1, 2))
+    p_min_eigenvalue = np.linalg.eigvalsh(p_hermitian)[:, 0]
+
+    L = extract_jkl(D)["L"]
+    L_diagonal = np.diagonal(L, axis1=1, axis2=2)
+    off_diagonal = ~np.eye(norb, dtype=bool)
+    L_off_diagonal = L[:, off_diagonal]
+    pairwise_violations = []
+    for p in range(norb):
+        for q in range(p + 1, norb):
+            pairwise_violations.append(
+                np.abs(L[:, p, q]) ** 2
+                - L_diagonal[:, p] * L_diagonal[:, q]
+            )
+    max_pairwise_l_violation = np.max(pairwise_violations, axis=0)
+
     return {
-        "pair_normalized_trace_max_abs_error": float(np.max(np.abs(
-            trace - trace_target
-        ))),
-        "pair_normalized_contraction_max_abs_error": float(np.max(np.abs(
+        "electron_count": np.full(n_geometry, electron_count, dtype=float),
+        "trace_target": trace_target,
+        "trace": trace,
+        "trace_abs_error": np.abs(trace - trace_target),
+        "contraction_max_abs_error": np.max(np.abs(
             contraction - contraction_target
-        ))),
-        "pair_swap_symmetry_max_abs_error": float(np.max(np.abs(
-            gamma - gamma.transpose(0, 3, 4, 1, 2)
-        ))),
-        "pair_exchange_symmetry_max_abs_error": float(np.max(np.abs(
-            gamma - gamma.transpose(0, 2, 1, 4, 3)
-        ))),
-        "Gamma_diagonal_minimum": float(np.min(
-            gamma[:, diagonal, diagonal, diagonal, diagonal]
+        ), axis=(1, 2)),
+        "pair_swap_max_abs_error": pair_swap_error,
+        "pair_exchange_max_abs_error": pair_exchange_error,
+        "P_min_eigenvalue": p_min_eigenvalue,
+        "P_max_antihermiticity": p_antihermiticity,
+        "J_min_element": blocks["J_min_element"],
+        "JK_sector_min_eigenvalue": blocks["JK_sector_min_eig"],
+        "L_magnitude_minimum": np.min(L_off_diagonal, axis=1),
+        "L_magnitude_negative_count": np.count_nonzero(
+            L_off_diagonal < -float(positivity_tolerance), axis=1
+        ),
+        "absolute_L_min_eigenvalue": blocks["L_min_eig"],
+        "absolute_L_pairwise_bound_max_violation": max_pairwise_l_violation,
+    }
+
+
+def _magnitude_surrogate_diagnostic_summary(series, tolerance):
+    tolerance = float(tolerance)
+    negative_geometry_count = int(np.count_nonzero(
+        series["L_magnitude_negative_count"] > 0
+    ))
+    valid_magnitude_candidate = negative_geometry_count == 0
+    conditional_sdp = {
+        "P_failures": int(np.count_nonzero(
+            (series["P_min_eigenvalue"] < -tolerance)
+            | (series["P_max_antihermiticity"] > tolerance)
+        )),
+        "P_worst_min_eigenvalue": float(np.min(
+            series["P_min_eigenvalue"]
+        )),
+        "J_entrywise_failures": int(np.count_nonzero(
+            series["J_min_element"] < -tolerance
+        )),
+        "J_worst_element": float(np.min(series["J_min_element"])),
+        "JK_sector_failures": int(np.count_nonzero(
+            series["JK_sector_min_eigenvalue"] < -tolerance
+        )),
+        "JK_worst_min_eigenvalue": float(np.min(
+            series["JK_sector_min_eigenvalue"]
+        )),
+        "absolute_L_PSD_failures": int(np.count_nonzero(
+            series["absolute_L_min_eigenvalue"] < -tolerance
+        )),
+        "absolute_L_worst_min_eigenvalue": float(np.min(
+            series["absolute_L_min_eigenvalue"]
+        )),
+        "absolute_L_pairwise_bound_failures": int(np.count_nonzero(
+            series["absolute_L_pairwise_bound_max_violation"] > tolerance
+        )),
+        "absolute_L_pairwise_bound_worst_violation": float(np.max(
+            series["absolute_L_pairwise_bound_max_violation"]
         )),
     }
-
-
-def _energy_error_metrics(prediction, reference):
-    prediction = np.asarray(prediction, dtype=float)
-    reference = np.asarray(reference, dtype=float)
-    if prediction.shape != reference.shape or prediction.ndim != 1:
-        raise ValueError("energy series must be equal one-dimensional arrays")
-    if not np.all(np.isfinite(prediction)) or not np.all(np.isfinite(reference)):
-        raise ValueError("energy series must be finite")
-    error = prediction - reference
     return {
-        "mean_signed_hartree": float(np.mean(error)),
-        "mean_abs_hartree": float(np.mean(np.abs(error))),
-        "rmse_hartree": float(np.sqrt(np.mean(error * error))),
-        "max_abs_hartree": float(np.max(np.abs(error))),
-        "mean_abs_millihartree": float(1000.0 * np.mean(np.abs(error))),
-        "max_abs_millihartree": float(1000.0 * np.max(np.abs(error))),
-    }
-
-
-def _plot_jkl_energy_comparison(
-        path, R, E_fci, E_fci_jkl, E_raw_jkl, E_clean_jkl, molecule):
-    import matplotlib
-    matplotlib.use("Agg")
-    import matplotlib.pyplot as plt
-
-    order = np.argsort(R)
-    fig, axes = plt.subplots(
-        3, 1, figsize=(9.0, 9.0), sharex=True,
-        gridspec_kw={"height_ratios": [2.2, 1.0, 1.0]},
-    )
-    axes[0].plot(R[order], E_fci[order], "k-", lw=2.5, label="FCI")
-    axes[0].plot(
-        R[order], E_fci_jkl[order], color="0.45", ls="--", lw=2.0,
-        label="FCI-JKL projection",
-    )
-    axes[0].plot(
-        R[order], E_raw_jkl[order], color="C0", ls="-.", lw=1.9,
-        label="PySR-JKL raw",
-    )
-    axes[0].plot(
-        R[order], E_clean_jkl[order], color="C1", ls=":", lw=2.1,
-        label="PySR-JKL clean",
-    )
-    axes[0].set_ylabel("Energy (Hartree)")
-    axes[0].set_title(f"{molecule}: J/K/L-projected energy")
-    axes[0].legend()
-
-    axes[1].plot(
-        R[order], 1000.0 * np.abs(E_fci_jkl[order] - E_fci[order]),
-        color="0.45", ls="--", lw=2.0, label="FCI-JKL vs FCI",
-    )
-    axes[1].plot(
-        R[order], 1000.0 * np.abs(E_raw_jkl[order] - E_fci[order]),
-        color="C0", ls="-.", lw=1.9, label="PySR raw vs FCI",
-    )
-    axes[1].plot(
-        R[order], 1000.0 * np.abs(E_clean_jkl[order] - E_fci[order]),
-        color="C1", ls=":", lw=2.1, label="PySR clean vs FCI",
-    )
-    axes[1].set_ylabel("Error vs FCI (mHa)")
-    axes[1].legend(fontsize=8)
-    axes[2].plot(
-        R[order], 1000.0 * np.abs(E_raw_jkl[order] - E_fci_jkl[order]),
-        color="C0", ls="-.", lw=1.9, label="PySR raw vs FCI-JKL",
-    )
-    axes[2].plot(
-        R[order], 1000.0 * np.abs(E_clean_jkl[order] - E_fci_jkl[order]),
-        color="C1", ls=":", lw=2.1, label="PySR clean vs FCI-JKL",
-    )
-    axes[2].set_xlabel(r"$R$ (Angstrom)")
-    axes[2].set_ylabel("Regression error (mHa)")
-    axes[2].legend(fontsize=8)
-    fig.tight_layout()
-    fig.savefig(path, dpi=220)
-    plt.close(fig)
-
-
-def _jkl_energy_postprocessing(
-        gamma_fci_jkl, gamma_raw_jkl, gamma_clean_jkl, basis, molecule,
-        outdir, make_plot):
-    from synof.analysis import (
-        compute_energy_from_fci_2rdm,
-        compute_energy_from_predicted_2rdm,
-    )
-
-    R, E_fci, E_from_fci_rdm = compute_energy_from_fci_2rdm(
-        basis=basis, molecule=molecule
-    )
-    series = {}
-    for name, gamma in (
-        ("fci_jkl", gamma_fci_jkl),
-        ("raw_jkl", gamma_raw_jkl),
-        ("clean_jkl", gamma_clean_jkl),
-    ):
-        R_variant, E_variant = compute_energy_from_predicted_2rdm(
-            gamma, basis=basis, molecule=molecule
-        )
-        if R_variant.shape != R.shape or not np.allclose(
-            R_variant, R, rtol=0.0, atol=1e-12
-        ):
-            raise ValueError(f"{name} energy geometries do not match FCI")
-        series[name] = E_variant
-
-    energy_path = os.path.join(outdir, "jkl_projected_energies.npz")
-    temporary = f"{energy_path}.tmp.npz"
-    np.savez(
-        temporary,
-        R=R,
-        E_fci=E_fci,
-        E_from_fci_rdm=E_from_fci_rdm,
-        E_fci_jkl=series["fci_jkl"],
-        E_pysr_raw_jkl=series["raw_jkl"],
-        E_pysr_clean_jkl=series["clean_jkl"],
-    )
-    os.replace(temporary, energy_path)
-    result = {
-        "artifact": energy_path,
-        "interpretation": {
-            "evaluation": (
-                "non-self-consistent evaluation on saved FCI natural "
-                "orbitals and occupations; no FCI 2-RDM elements enter the "
-                "PySR-JKL projection"
-            ),
-            "fci_jkl_vs_fci_rdm": (
-                "two-body error intrinsic to discarding beyond-JKL cumulant "
-                "elements with the same rebuilt integrals"
-            ),
-            "fci_jkl_vs_fci": (
-                "JKL truncation plus the separately reported FCI-RDM energy "
-                "reconstruction floor"
-            ),
-            "pysr_vs_fci_jkl": "symbolic-regression J/K/L error",
-            "pysr_vs_fci": "combined J/K/L regression and truncation error",
+        "scope": (
+            "J/K/|L| magnitude surrogate; trace and contraction are enforced "
+            "by completing Gamma_pppp from the predicted J block"
+        ),
+        "signed_L_required_for_energy": True,
+        "pair_normalized_trace": {
+            "normalization": "N(N-1)/2",
+            "max_abs_error": float(np.max(series["trace_abs_error"])),
+            "failures": int(np.count_nonzero(
+                series["trace_abs_error"] > tolerance
+            )),
         },
-        "metrics": {
-            "fci_rdm_energy_sanity": _energy_error_metrics(
-                E_from_fci_rdm, E_fci
-            ),
-            "fci_jkl_vs_fci": _energy_error_metrics(
-                series["fci_jkl"], E_fci
-            ),
-            "fci_jkl_vs_fci_rdm": _energy_error_metrics(
-                series["fci_jkl"], E_from_fci_rdm
-            ),
-            "raw_pysr_jkl_vs_fci_jkl": _energy_error_metrics(
-                series["raw_jkl"], series["fci_jkl"]
-            ),
-            "clean_pysr_jkl_vs_fci_jkl": _energy_error_metrics(
-                series["clean_jkl"], series["fci_jkl"]
-            ),
-            "raw_pysr_jkl_vs_fci": _energy_error_metrics(
-                series["raw_jkl"], E_fci
-            ),
-            "clean_pysr_jkl_vs_fci": _energy_error_metrics(
-                series["clean_jkl"], E_fci
-            ),
+        "pair_normalized_contraction": {
+            "max_abs_error": float(np.max(
+                series["contraction_max_abs_error"]
+            )),
+            "failures": int(np.count_nonzero(
+                series["contraction_max_abs_error"] > tolerance
+            )),
         },
-        "plot": None,
+        "tensor_symmetry": {
+            "pair_swap_max_abs_error": float(np.max(
+                series["pair_swap_max_abs_error"]
+            )),
+            "pair_exchange_max_abs_error": float(np.max(
+                series["pair_exchange_max_abs_error"]
+            )),
+        },
+        "factorized_phase_SDP_feasibility": {
+            "status": (
+                "valid_magnitude_candidate"
+                if valid_magnitude_candidate
+                else "invalid_negative_L_magnitude_predictions"
+            ),
+            "valid": valid_magnitude_candidate,
+            "negative_L_magnitude_geometry_count": negative_geometry_count,
+            "negative_L_magnitude_value_count": int(np.sum(
+                series["L_magnitude_negative_count"]
+            )),
+            "L_magnitude_minimum": float(np.min(
+                series["L_magnitude_minimum"]
+            )),
+            "interpretation": (
+                "The all-positive |L| matrix is one factorized-phase "
+                "representative. Replacing it by S|L|S with diagonal "
+                "S_pp=+/-1 preserves its spectrum. This does not test "
+                "non-factorizable pair signs. SDP fields are conditional "
+                "and are not a feasibility result if any predicted L "
+                "magnitude is negative."
+            ),
+            "tolerance": tolerance,
+            "conditional_numeric_diagnostics": conditional_sdp,
+            **(conditional_sdp if valid_magnitude_candidate else {}),
+        },
     }
-    if make_plot:
-        plot_path = os.path.join(outdir, "plots", "energy_jkl_projection.png")
-        os.makedirs(os.path.dirname(plot_path), exist_ok=True)
-        _plot_jkl_energy_comparison(
-            plot_path, R, E_fci, series["fci_jkl"], series["raw_jkl"],
-            series["clean_jkl"], molecule,
-        )
-        result["plot"] = plot_path
-    return result
 
 
 def _write_results(outdir, payload):
@@ -657,6 +636,8 @@ def _write_results(outdir, payload):
     with open(equation_path, "w") as handle:
         handle.write(f"status = {payload['status']}\n")
         handle.write("training_policy = all_geometries\n")
+        handle.write("target_policy = J,K signed; L absolute magnitude\n")
+        handle.write("signed_L_reconstruction = deferred\n")
         handle.write(
             f"training_objective = {payload['weighting']['mode']}\n"
         )
@@ -666,30 +647,15 @@ def _write_results(outdir, payload):
         result = payload.get("expression")
         if result is not None:
             handle.write(
-                f"Delta_JKL_raw = {result['raw']['expression']}\n"
-                f"Delta_JKL_clean = {result['clean']['expression']}\n"
+                f"Delta_JK_absL_raw = {result['raw']['expression']}\n"
+                f"Delta_JK_absL_clean = {result['clean']['expression']}\n"
                 f"raw_full_mae = {result['raw']['metrics']['full']['mae']}\n"
                 f"clean_full_mae = "
                 f"{result['clean']['metrics']['full']['mae']}\n"
             )
-        energy = payload.get("energy_postprocessing")
-        if energy is not None:
-            metrics = energy["metrics"]
-            handle.write(
-                "fci_jkl_vs_fci_mean_abs_hartree = "
-                f"{metrics['fci_jkl_vs_fci']['mean_abs_hartree']}\n"
-                "raw_pysr_jkl_vs_fci_jkl_mean_abs_hartree = "
-                f"{metrics['raw_pysr_jkl_vs_fci_jkl']['mean_abs_hartree']}\n"
-                "clean_pysr_jkl_vs_fci_jkl_mean_abs_hartree = "
-                f"{metrics['clean_pysr_jkl_vs_fci_jkl']['mean_abs_hartree']}\n"
-                "raw_pysr_jkl_vs_fci_mean_abs_hartree = "
-                f"{metrics['raw_pysr_jkl_vs_fci']['mean_abs_hartree']}\n"
-                "clean_pysr_jkl_vs_fci_mean_abs_hartree = "
-                f"{metrics['clean_pysr_jkl_vs_fci']['mean_abs_hartree']}\n"
-            )
         if payload.get("partial_expression") is not None:
             handle.write(
-                f"Delta_JKL_partial = {payload['partial_expression']}\n"
+                f"Delta_JK_absL_partial = {payload['partial_expression']}\n"
             )
 
     timing_path = os.path.join(outdir, "jkl_delta_cumulant_timing.log")
@@ -704,15 +670,52 @@ def _write_results(outdir, payload):
     return json_path, equation_path, timing_path
 
 
-def _plot_block_pairs(outdir, target, raw, clean, metadata):
+def _plot_element_series(
+        path, x, target, raw, clean, title, ylabel, target_label):
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
 
+    error_raw = raw - target
+    error_clean = clean - target
+    fig, axes = plt.subplots(
+        2, 1, sharex=True, figsize=(7.2, 6.0),
+        gridspec_kw={"height_ratios": [2.2, 1.0]},
+    )
+    axes[0].plot(x, target, "k-", linewidth=2.5, label=target_label)
+    axes[0].plot(x, raw, "C0--", linewidth=1.8, label="PySR raw")
+    axes[0].plot(x, clean, "C1:", linewidth=1.8, label="PySR clean")
+    axes[0].set_ylabel(ylabel)
+    axes[0].set_title(title)
+    axes[0].legend()
+    axes[1].axhline(0.0, color="k", linewidth=0.7)
+    axes[1].plot(x, error_raw, "C0--", label="raw - target")
+    axes[1].plot(x, error_clean, "C1:", label="clean - target")
+    axes[1].set_xlabel("geometry index")
+    axes[1].set_ylabel("error")
+    axes[1].legend(fontsize=8)
+    fig.tight_layout()
+    fig.savefig(path, dpi=220)
+    plt.close(fig)
+
+
+def _plot_jkl_elements(
+        outdir, n_data, target, raw, clean, metadata):
+    hf = hf_rdm2(n_data)
     paths = {}
+    error_records = []
+    builders = {
+        "J": lambda p, q: (p, p, q, q),
+        "K": lambda p, q: (p, q, q, p),
+        "L": lambda p, q: (p, q, p, q),
+    }
     for block in ("J", "K", "L"):
-        block_dir = os.path.join(outdir, "plots", block)
-        os.makedirs(block_dir, exist_ok=True)
+        cumulant_dir = os.path.join(
+            outdir, "plots", "cumulant_elements", block
+        )
+        rdm_dir = os.path.join(outdir, "plots", "rdm_elements", block)
+        os.makedirs(cumulant_dir, exist_ok=True)
+        os.makedirs(rdm_dir, exist_ok=True)
         for p, q in sorted({
             tuple(map(int, pair))
             for pair in metadata["pair"][metadata["selector"] == block]
@@ -725,23 +728,235 @@ def _plot_block_pairs(outdir, target, raw, clean, metadata):
             )
             order = np.argsort(metadata["geometry_index"][selected])
             x = metadata["geometry_index"][selected][order]
-            path = os.path.join(block_dir, f"p{p}_q{q}.png")
-            fig, axis = plt.subplots(figsize=(7.2, 4.8))
-            axis.plot(x, target[selected][order], "k-", linewidth=2.5,
-                      label="FCI cumulant")
-            axis.plot(x, raw[selected][order], "C0--", linewidth=1.8,
-                      label="PySR raw")
-            axis.plot(x, clean[selected][order], "C1:", linewidth=1.8,
-                      label="PySR clean")
-            axis.set_xlabel("geometry index")
-            axis.set_ylabel(r"$\Delta$")
-            axis.set_title(f"{block} block, p={p}, q={q}")
-            axis.legend()
-            fig.tight_layout()
-            fig.savefig(path, dpi=220)
-            plt.close(fig)
-            paths[f"{block}_p{p}_q{q}"] = path
+            target_values = target[selected][order]
+            raw_values = raw[selected][order]
+            clean_values = clean[selected][order]
+            indices = builders[block](p, q)
+            index_label = "".join(map(str, indices))
+            cumulant_path = os.path.join(
+                cumulant_dir, f"Delta_{'_'.join(map(str, indices))}.png"
+            )
+            if block == "L":
+                cumulant_title = (
+                    rf"$|\Delta_{{{index_label}}}|$ — L magnitude"
+                )
+                cumulant_ylabel = rf"$|\Delta_{{{index_label}}}|$"
+                target_label = "|FCI cumulant|"
+            else:
+                cumulant_title = rf"$\Delta_{{{index_label}}}$ — {block} block"
+                cumulant_ylabel = rf"$\Delta_{{{index_label}}}$"
+                target_label = "FCI cumulant"
+            _plot_element_series(
+                cumulant_path, x, target_values, raw_values, clean_values,
+                cumulant_title, cumulant_ylabel, target_label,
+            )
+
+            hf_values = hf[(x,) + indices]
+            gamma_target = hf_values + 2.0 * target_values
+            gamma_raw = hf_values + 2.0 * raw_values
+            gamma_clean = hf_values + 2.0 * clean_values
+            rdm_path = os.path.join(
+                rdm_dir, f"Gamma_{'_'.join(map(str, indices))}.png"
+            )
+            if block == "L":
+                rdm_title = rf"$|\Gamma_{{{index_label}}}|$ — L magnitude"
+                rdm_ylabel = rf"$|\Gamma_{{{index_label}}}|$"
+                gamma_target_label = "|FCI 2-RDM element|"
+            else:
+                rdm_title = rf"$\Gamma_{{{index_label}}}$ — {block} block"
+                rdm_ylabel = rf"$\Gamma_{{{index_label}}}$"
+                gamma_target_label = "FCI 2-RDM element"
+            _plot_element_series(
+                rdm_path, x, gamma_target, gamma_raw, gamma_clean,
+                rdm_title, rdm_ylabel, gamma_target_label,
+            )
+            paths[f"cumulant_{block}_p{p}_q{q}"] = cumulant_path
+            paths[f"rdm_{block}_p{p}_q{q}"] = rdm_path
+            error_records.append((
+                block, p, q,
+                float(np.mean(np.abs(raw_values - target_values))),
+                float(np.max(np.abs(raw_values - target_values))),
+                float(np.mean(np.abs(clean_values - target_values))),
+                float(np.max(np.abs(clean_values - target_values))),
+            ))
+
+    error_path = os.path.join(outdir, "plots", "element_errors.tsv")
+    with open(error_path, "w") as handle:
+        handle.write(
+            "block\tp\tq\traw_mae\traw_max_abs\t"
+            "clean_mae\tclean_max_abs\n"
+        )
+        for record in error_records:
+            handle.write(
+                f"{record[0]}\t{record[1]}\t{record[2]}\t"
+                + "\t".join(f"{value:.12e}" for value in record[3:])
+                + "\n"
+            )
+    return paths, error_path
+
+
+def _plot_completed_diagonal_elements(
+        outdir, rdm2_fci, gamma_raw, gamma_clean):
+    paths = {}
+    diagonal_dir = os.path.join(outdir, "plots", "rdm_diagonal_elements")
+    os.makedirs(diagonal_dir, exist_ok=True)
+    norb = gamma_raw.shape[1]
+    x = np.arange(len(gamma_raw))
+    for p in range(norb):
+        indices = (p, p, p, p)
+        path = os.path.join(
+            diagonal_dir, f"Gamma_{p}_{p}_{p}_{p}.png"
+        )
+        _plot_element_series(
+            path, x, rdm2_fci[(slice(None),) + indices],
+            gamma_raw[(slice(None),) + indices],
+            gamma_clean[(slice(None),) + indices],
+            rf"$\Gamma_{{{p}{p}{p}{p}}}$ — completed from predicted J",
+            rf"$\Gamma_{{{p}{p}{p}{p}}}$", "FCI",
+        )
+        paths[f"diagonal_p{p}"] = path
     return paths
+
+
+def _plot_magnitude_surrogate_diagnostics(
+        outdir, series_by_variant, tolerance):
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    plot_dir = os.path.join(outdir, "plots", "diagnostics")
+    os.makedirs(plot_dir, exist_ok=True)
+    labels = {
+        "target": ("J/K/|L| target surrogate", "0.35", ":"),
+        "raw": ("PySR raw", "C0", "--"),
+        "clean": ("PySR clean", "C1", "-."),
+    }
+    x = np.arange(len(series_by_variant["target"]["trace"]))
+    floor = max(10.0 * np.finfo(float).eps, float(tolerance) * 1e-6)
+
+    trace_path = os.path.join(plot_dir, "trace.png")
+    fig, axes = plt.subplots(2, 1, sharex=True, figsize=(7.2, 6.5))
+    axes[0].plot(
+        x, series_by_variant["target"]["trace_target"], "k-", lw=2.5,
+        label=r"$N(N-1)/2$",
+    )
+    for name, (label, color, style) in labels.items():
+        axes[0].plot(
+            x, series_by_variant[name]["trace"], color=color, ls=style,
+            lw=1.8, label=label,
+        )
+        axes[1].plot(
+            x, np.maximum(
+                series_by_variant[name]["trace_abs_error"], floor
+            ), color=color, ls=style, lw=1.8, label=label,
+        )
+    axes[0].set_ylabel(r"$\sum_{ij}D_{iijj}$")
+    axes[0].set_title("Pair-normalized trace (enforced by J completion)")
+    axes[0].ticklabel_format(axis="y", style="plain", useOffset=False)
+    trace_center = float(np.mean(
+        series_by_variant["target"]["trace_target"]
+    ))
+    trace_values = np.concatenate([
+        series_by_variant[name]["trace"] for name in labels
+    ])
+    if float(np.ptp(trace_values)) < 1e-8 * max(abs(trace_center), 1.0):
+        padding = max(1e-8, 1e-6 * max(abs(trace_center), 1.0))
+        axes[0].set_ylim(trace_center - padding, trace_center + padding)
+    axes[0].legend(fontsize=8)
+    axes[1].axhline(tolerance, color="k", ls=":", lw=0.8)
+    axes[1].set_yscale("log")
+    axes[1].set_xlabel("geometry index")
+    axes[1].set_ylabel("absolute error")
+    axes[1].legend(fontsize=8)
+    fig.tight_layout()
+    fig.savefig(trace_path, dpi=220)
+    plt.close(fig)
+
+    contraction_path = os.path.join(plot_dir, "contraction.png")
+    fig, axis = plt.subplots(figsize=(7.2, 4.8))
+    for name, (label, color, style) in labels.items():
+        axis.plot(
+            x, np.maximum(
+                series_by_variant[name]["contraction_max_abs_error"], floor
+            ), color=color, ls=style, lw=1.8, label=label,
+        )
+    axis.axhline(tolerance, color="k", ls=":", lw=0.8)
+    axis.set_yscale("log")
+    axis.set_xlabel("geometry index")
+    axis.set_ylabel("maximum contraction error")
+    axis.set_title("Contraction (enforced by J completion)")
+    axis.legend(fontsize=8)
+    fig.tight_layout()
+    fig.savefig(contraction_path, dpi=220)
+    plt.close(fig)
+
+    sdp_path = os.path.join(plot_dir, "SDP_feasibility.png")
+    rows = (
+        ("L_magnitude_minimum", r"$\min \widehat{|L|}_{pq}$"),
+        ("P_min_eigenvalue", r"$\lambda_{min}(P)$"),
+        ("J_min_element", r"$\min J_{pq}$"),
+        ("JK_sector_min_eigenvalue", r"$\lambda_{min}(JK)$"),
+        ("absolute_L_min_eigenvalue", r"$\lambda_{min}(|L|)$"),
+        (
+            "absolute_L_pairwise_bound_max_violation",
+            r"$\max(|L_{pq}|^2-L_{pp}L_{qq})$",
+        ),
+    )
+    fig, axes = plt.subplots(6, 1, sharex=True, figsize=(8.0, 13.0))
+    for axis, (key, ylabel) in zip(axes, rows):
+        axis.axhline(0.0, color="k", lw=0.8)
+        threshold = (
+            tolerance
+            if key == "absolute_L_pairwise_bound_max_violation"
+            else -tolerance
+        )
+        axis.axhline(threshold, color="0.65", ls=":", lw=0.8)
+        for name, (label, color, style) in labels.items():
+            axis.plot(
+                x, series_by_variant[name][key], color=color, ls=style,
+                lw=1.7, label=label,
+            )
+        axis.set_yscale(
+            "symlog", linthresh=max(float(tolerance) * 1e-3, 1e-14)
+        )
+        axis.set_ylabel(ylabel)
+        axis.legend(fontsize=7)
+    axes[0].set_title(
+        "Candidate SDP diagnostics; phase feasibility requires predicted |L|>=0"
+    )
+    axes[-1].set_xlabel("geometry index")
+    fig.tight_layout()
+    fig.savefig(sdp_path, dpi=220)
+    plt.close(fig)
+
+    diagnostic_path = os.path.join(plot_dir, "diagnostics.tsv")
+    keys = (
+        "trace_abs_error", "contraction_max_abs_error",
+        "P_min_eigenvalue", "P_max_antihermiticity", "J_min_element",
+        "JK_sector_min_eigenvalue", "L_magnitude_minimum",
+        "L_magnitude_negative_count", "absolute_L_min_eigenvalue",
+        "absolute_L_pairwise_bound_max_violation",
+    )
+    with open(diagnostic_path, "w") as handle:
+        columns = ["geometry"] + [
+            f"{variant}_{key}" for variant in ("target", "raw", "clean")
+            for key in keys
+        ]
+        handle.write("\t".join(columns) + "\n")
+        for geometry in range(len(x)):
+            values = [str(geometry)]
+            for variant in ("target", "raw", "clean"):
+                values.extend(
+                    f"{series_by_variant[variant][key][geometry]:.12e}"
+                    for key in keys
+                )
+            handle.write("\t".join(values) + "\n")
+    return {
+        "trace": trace_path,
+        "contraction": contraction_path,
+        "SDP_feasibility": sdp_path,
+        "diagnostics_table": diagnostic_path,
+    }
 
 
 def run_jkl_delta_cumulant_discovery(molecule=None, make_plots=True):
@@ -751,9 +966,11 @@ def run_jkl_delta_cumulant_discovery(molecule=None, make_plots=True):
         molecule=molecule, basis=cfg.BASIS
     )
     electron_count, electron_counts = infer_constant_electron_count(n_data)
-    X, y, names, metadata = build_jkl_delta_dataset(
-        n_data, rdm2_no_data,
-        role_threshold=float(getattr(cfg, "FULL_INDEX_ROLE_THRESHOLD", 1.0)),
+    X, signed_target, names, metadata = build_jkl_delta_dataset(
+        n_data, rdm2_no_data
+    )
+    y = _absolute_l_regression_target(
+        signed_target, metadata["selector"]
     )
     if names != list(FEATURE_NAMES):
         raise AssertionError("J/K/L delta feature schema changed unexpectedly")
@@ -801,33 +1018,11 @@ def run_jkl_delta_cumulant_discovery(molecule=None, make_plots=True):
     )
     planned_run_directory = os.path.join(pysr_root, run_id)
     pysr_settings, settings_overrides = _effective_pysr_settings()
-    h2_reference = None
-    if electron_count == 2:
-        reference_prediction = evaluate_index_expression(
-            H2_REFERENCE, X, FEATURE_NAMES
-        )
-        reference_metrics = _result_metrics(
-            reference_prediction, y, metadata
-        )
-        reference_max_error = reference_metrics["full"]["max_abs_error"]
-        if reference_max_error > H2_REFERENCE_TOLERANCE:
-            raise ValueError(
-                "the two-electron J/K/L reference does not match the loaded "
-                f"data: max error {reference_max_error:.3e} exceeds "
-                f"{H2_REFERENCE_TOLERANCE:.1e}"
-            )
-        h2_reference = {
-            "expression": H2_REFERENCE,
-            "used_for_training": False,
-            "tolerance": H2_REFERENCE_TOLERANCE,
-            "passed": True,
-            "metrics": reference_metrics,
-        }
 
     started_at = datetime.now(timezone.utc).isoformat()
     payload = {
-        "schema_version": 2,
-        "experiment": "joint_offdiagonal_JKL_with_primitive_deltas",
+        "schema_version": 3,
+        "experiment": "joint_offdiagonal_JK_and_absolute_L_with_deltas",
         "routing": {
             "policy": "unrestricted scalar PySR; no masks supplied",
             "masks": None,
@@ -837,12 +1032,21 @@ def run_jkl_delta_cumulant_discovery(molecule=None, make_plots=True):
         "geometry_mode": molecule,
         "basis": cfg.BASIS,
         "normalization": "Delta=(Gamma-Gamma0)/2; n=occupation/2",
+        "target_policy": {
+            "J": "signed FCI cumulant Delta_ppqq",
+            "K": "signed FCI cumulant Delta_pqqp",
+            "L": "absolute FCI cumulant magnitude |Delta_pqpq|",
+            "model_prediction_postprocessing": (
+                "none; negative predicted L magnitudes remain errors"
+            ),
+        },
         "domain": (
             "off-diagonal J/K/L rows in both orientations for every p<q pair"
         ),
         "outside_domain_policy": (
-            "the shared diagonal is recovered from contraction; beyond-JKL "
-            "cumulant elements are zero; no FCI elements are copied"
+            "the shared diagonal is completed from J only for trace and SDP "
+            "diagnostics; no signed L, energy, or beyond-JKL prediction is "
+            "constructed"
         ),
         "training": {
             "policy": "all_geometries",
@@ -864,19 +1068,11 @@ def run_jkl_delta_cumulant_discovery(molecule=None, make_plots=True):
         "pairing_oracle": None,
         "same_pair_descriptor": None,
         "feature_names": names,
+        "removed_sign_descriptors": ["sgn", "c_p", "c_q"],
         "delta_signatures": metadata["delta_signatures"],
         "equivalent_slot_max_abs_error": metadata[
             "equivalent_slot_max_abs_error"
         ],
-        "orbital_roles": {
-            "threshold_spin_summed": float(getattr(
-                cfg, "FULL_INDEX_ROLE_THRESHOLD", 1.0
-            )),
-            "values": metadata["orbital_roles"].astype(int).tolist(),
-            "mean_occupations_spin_summed": metadata[
-                "mean_occupations_spin_summed"
-            ].tolist(),
-        },
         "weighting": weighting_summary,
         "no_delta_identifiability_floor": (
             _no_delta_identifiability_floor(y)
@@ -892,21 +1088,29 @@ def run_jkl_delta_cumulant_discovery(molecule=None, make_plots=True):
         "finished_at_utc": None,
         "search_elapsed_seconds": None,
         "elapsed_seconds": None,
-        "h2_reference_certification": h2_reference,
         "expression": None,
         "partial_expression": None,
-        "energy_postprocessing": None,
+        "physical_outputs": {
+            "signed_L": "deferred_until_a_phase_rule_is_defined",
+            "energy": "not_computed_without_signed_L",
+            "full_signed_2RDM": "not_constructed",
+            "diagnostics": (
+                "trace/contraction from J completion and factorized-phase "
+                "SDP feasibility of the J/K/|L| magnitude surrogate"
+            ),
+        },
         "plots": {},
     }
     _write_results(outdir, payload)
 
-    print(f"J/K/L delta discovery for {molecule}")
+    print(f"J/K/|L| delta discovery for {molecule}")
     print(f"  geometries: {len(n_data)} (all used for training)")
     print(f"  orbitals: {norb}; rows: {len(y)}")
     print(f"  features: {', '.join(names)}")
     print(f"  objective: {weighting_mode}")
+    print("  target: signed J, signed K, absolute L magnitude")
     print("  supplied block labels/masks: none")
-    print("  supplied same_pair/MI descriptors: none")
+    print("  supplied sign/same_pair/MI descriptors: none")
     print(f"  live equations: {payload['live_hall_of_fame']}")
 
     sink = {}
@@ -932,7 +1136,14 @@ def run_jkl_delta_cumulant_discovery(molecule=None, make_plots=True):
         elapsed = time.perf_counter() - started
         best = _best_model_record(model)
         raw = best["raw"]
-        clean = str(_snap_equation(raw))
+        snap_tolerance = float(getattr(
+            cfg, "JKL_DELTA_SNAP_TOLERANCE", 1e-6
+        ))
+        if not np.isfinite(snap_tolerance) or snap_tolerance < 0.0:
+            raise ValueError(
+                "JKL_DELTA_SNAP_TOLERANCE must be finite and non-negative"
+            )
+        clean = str(_snap_equation(raw, tol=snap_tolerance))
         raw_prediction = evaluate_index_expression(raw, X, FEATURE_NAMES)
         clean_prediction = evaluate_index_expression(clean, X, FEATURE_NAMES)
         model_prediction = np.asarray(model.predict(X), dtype=float).reshape(-1)
@@ -955,6 +1166,9 @@ def run_jkl_delta_cumulant_discovery(molecule=None, make_plots=True):
             "raw": {
                 "expression": raw,
                 "metrics": _result_metrics(raw_prediction, y, metadata),
+                "L_magnitude_nonnegativity": _l_magnitude_nonnegativity(
+                    raw_prediction, metadata["selector"]
+                ),
                 "reversed_pair_metrics": _result_metrics(
                     raw_reversed, y, metadata
                 ),
@@ -965,6 +1179,9 @@ def run_jkl_delta_cumulant_discovery(molecule=None, make_plots=True):
             "clean": {
                 "expression": clean,
                 "metrics": _result_metrics(clean_prediction, y, metadata),
+                "L_magnitude_nonnegativity": _l_magnitude_nonnegativity(
+                    clean_prediction, metadata["selector"]
+                ),
                 "reversed_pair_metrics": _result_metrics(
                     clean_reversed, y, metadata
                 ),
@@ -975,6 +1192,7 @@ def run_jkl_delta_cumulant_discovery(molecule=None, make_plots=True):
             "raw_expression_vs_model_predict_max_abs_error": (
                 raw_model_max_error
             ),
+            "clean_constant_snap_tolerance": snap_tolerance,
             "pysr_run_directory": run_directory,
             "pysr_pareto": pareto_path,
             "pysr_hall_of_fame": hall_path,
@@ -989,11 +1207,14 @@ def run_jkl_delta_cumulant_discovery(molecule=None, make_plots=True):
             payload["expression"][variant][
                 "mse_improvement_over_no_delta_floor"
             ] = floor_mse / max(variant_mse, np.finfo(float).tiny)
-        prediction_path = os.path.join(outdir, "jkl_delta_predictions.npz")
+        prediction_path = os.path.join(
+            outdir, "jkl_absolute_L_predictions.npz"
+        )
         prediction_temporary = f"{prediction_path}.tmp.npz"
         np.savez(
             prediction_temporary,
-            target=y,
+            target_training_JK_absolute_L=y,
+            target_FCI_signed=signed_target,
             raw=raw_prediction,
             clean=clean_prediction,
             geometry_index=metadata["geometry_index"],
@@ -1003,6 +1224,9 @@ def run_jkl_delta_cumulant_discovery(molecule=None, make_plots=True):
         )
         os.replace(prediction_temporary, prediction_path)
         payload["prediction_artifact"] = prediction_path
+        signed_target_independent, signed_target_symmetric = _block_matrices(
+            signed_target, metadata, len(n_data), norb
+        )
         target_independent, target_symmetric = _block_matrices(
             y, metadata, len(n_data), norb
         )
@@ -1015,11 +1239,18 @@ def run_jkl_delta_cumulant_discovery(molecule=None, make_plots=True):
         target_canonical = _canonical_block_matrices(target_independent)
         raw_canonical = _canonical_block_matrices(raw_independent)
         clean_canonical = _canonical_block_matrices(clean_independent)
-        matrix_path = os.path.join(outdir, "jkl_delta_block_matrices.npz")
+        matrix_path = os.path.join(
+            outdir, "jkl_absolute_L_block_matrices.npz"
+        )
         matrix_temporary = f"{matrix_path}.tmp.npz"
         matrix_arrays = {}
         for block in ("J", "K", "L"):
-            matrix_arrays[f"target_{block}"] = target_symmetric[block]
+            matrix_arrays[f"target_FCI_signed_{block}"] = (
+                signed_target_symmetric[block]
+            )
+            matrix_arrays[f"target_training_{block}"] = (
+                target_symmetric[block]
+            )
             matrix_arrays[f"raw_independent_{block}"] = raw_independent[block]
             matrix_arrays[f"raw_canonical_{block}"] = raw_canonical[block]
             matrix_arrays[f"raw_symmetric_{block}"] = raw_symmetric[block]
@@ -1036,64 +1267,90 @@ def run_jkl_delta_cumulant_discovery(molecule=None, make_plots=True):
         os.replace(matrix_temporary, matrix_path)
         payload["block_matrix_artifact"] = matrix_path
         payload["block_matrix_policy"] = (
-            "off-diagonal J/K/L values only; diagonals are NaN; independent "
-            "orientations, canonical p<q-copy predictions, and p/q-averaged "
-            "predictions are saved separately"
+            "off-diagonal signed J/K and |L| values only; diagonals are NaN; "
+            "signed FCI targets are retained separately for provenance; "
+            "independent orientations, canonical p<q-copy predictions, and "
+            "p/q-averaged predictions are saved separately"
         )
-        gamma_fci_jkl = _assemble_jkl_projected_gamma(
+        gamma_target_surrogate = _assemble_jkl_magnitude_surrogate_gamma(
             n_data, target_canonical
         )
-        gamma_raw_jkl = _assemble_jkl_projected_gamma(
+        gamma_raw_surrogate = _assemble_jkl_magnitude_surrogate_gamma(
             n_data, raw_canonical
         )
-        gamma_clean_jkl = _assemble_jkl_projected_gamma(
+        gamma_clean_surrogate = _assemble_jkl_magnitude_surrogate_gamma(
             n_data, clean_canonical
         )
-        gamma_path = os.path.join(outdir, "jkl_projected_gamma.npz")
+        gamma_path = os.path.join(
+            outdir, "jkl_absolute_L_magnitude_surrogate_gamma.npz"
+        )
         gamma_temporary = f"{gamma_path}.tmp.npz"
         np.savez(
             gamma_temporary,
-            Gamma_fci_jkl_projection=gamma_fci_jkl,
-            Gamma_pysr_raw_jkl=gamma_raw_jkl,
-            Gamma_pysr_clean_jkl=gamma_clean_jkl,
+            Gamma_target_JK_absolute_L_surrogate=gamma_target_surrogate,
+            Gamma_pysr_raw_JK_absolute_L_surrogate=gamma_raw_surrogate,
+            Gamma_pysr_clean_JK_absolute_L_surrogate=gamma_clean_surrogate,
         )
         os.replace(gamma_temporary, gamma_path)
-        payload["projected_gamma_artifact"] = gamma_path
-        payload["projected_gamma_policy"] = {
+        payload["magnitude_surrogate_gamma_artifact"] = gamma_path
+        payload["magnitude_surrogate_gamma_policy"] = {
             "reference": "Gamma0=hf_rdm2(spin-summed occupations)",
             "offdiagonal": (
                 "evaluate canonical p<q rows and copy them to symmetry-"
-                "equivalent J/K/L slots in Gamma=Gamma0+2*Delta"
+                "equivalent J/K/|L| slots in Gamma=Gamma0+2*Delta"
             ),
             "diagonal": (
                 "D_pppp=(N-1)*n_p-sum_(q!=p)D_ppqq, with D=Gamma/2"
             ),
             "beyond_JKL_cumulant": "zero",
             "fci_copy_into_pysr_tensor": False,
+            "physical_status": (
+                "magnitude surrogate only; not a signed 2-RDM and not used "
+                "for energy"
+            ),
         }
-        payload["projected_gamma_diagnostics"] = {
-            "fci_jkl_projection": _projected_gamma_diagnostics(
-                gamma_fci_jkl, n_data
+        positivity_tolerance = float(getattr(cfg, "RDM2_SDP_TOL", 1e-8))
+        diagnostic_series = {
+            "target": _magnitude_surrogate_diagnostic_series(
+                gamma_target_surrogate, n_data, positivity_tolerance
             ),
-            "pysr_raw_jkl": _projected_gamma_diagnostics(
-                gamma_raw_jkl, n_data
+            "raw": _magnitude_surrogate_diagnostic_series(
+                gamma_raw_surrogate, n_data, positivity_tolerance
             ),
-            "pysr_clean_jkl": _projected_gamma_diagnostics(
-                gamma_clean_jkl, n_data
+            "clean": _magnitude_surrogate_diagnostic_series(
+                gamma_clean_surrogate, n_data, positivity_tolerance
             ),
+        }
+        payload["magnitude_surrogate_diagnostics"] = {
+            variant: _magnitude_surrogate_diagnostic_summary(
+                series, positivity_tolerance
+            )
+            for variant, series in diagnostic_series.items()
         }
         if make_plots:
-            payload["plots"].update(_plot_block_pairs(
-                outdir, y, raw_prediction, clean_prediction, metadata
-            ))
-        payload["energy_postprocessing"] = _jkl_energy_postprocessing(
-            gamma_fci_jkl, gamma_raw_jkl, gamma_clean_jkl,
-            cfg.BASIS, molecule, outdir, make_plots,
-        )
-        if payload["energy_postprocessing"]["plot"] is not None:
-            payload["plots"]["energy_jkl_projection"] = (
-                payload["energy_postprocessing"]["plot"]
+            element_plots, element_errors = _plot_jkl_elements(
+                outdir, n_data, y, raw_prediction, clean_prediction, metadata
             )
+            payload["plots"].update(element_plots)
+            payload["element_error_table"] = element_errors
+            payload["plots"].update(_plot_completed_diagonal_elements(
+                outdir, rdm2_no_data, gamma_raw_surrogate,
+                gamma_clean_surrogate,
+            ))
+            payload["plots"].update(_plot_magnitude_surrogate_diagnostics(
+                outdir, diagnostic_series, positivity_tolerance
+            ))
+        payload["signed_target_canonical_artifact_policy"] = (
+            "signed FCI J/K/L matrices are saved only as reference data and "
+            "are never used to restore signs to PySR |L| predictions"
+        )
+        payload["physical_outputs"]["energy"] = (
+            "not_computed: |L| has no learned sign prescription"
+        )
+        payload["physical_outputs"]["full_signed_P_SDP"] = (
+            "not_computed; reported SDP result is factorized-phase "
+            "feasibility of the magnitude surrogate"
+        )
         payload["status"] = "complete"
         payload["search_elapsed_seconds"] = float(elapsed)
         payload["elapsed_seconds"] = float(time.perf_counter() - started)
