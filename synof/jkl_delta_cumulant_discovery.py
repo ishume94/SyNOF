@@ -1,6 +1,7 @@
 """Joint symbolic discovery of off-diagonal J/K/|L| cumulant blocks."""
 
 from datetime import datetime, timezone
+import hashlib
 import json
 import os
 import time
@@ -192,6 +193,16 @@ def _absolute_l_regression_target(signed_target, selector):
     result = signed_target.copy()
     result[selector == "L"] = np.abs(result[selector == "L"])
     return result
+
+
+def _sha256_arrays(*arrays):
+    digest = hashlib.sha256()
+    for array in arrays:
+        contiguous = np.ascontiguousarray(array)
+        digest.update(str(contiguous.dtype).encode("ascii"))
+        digest.update(np.asarray(contiguous.shape, dtype=np.int64).tobytes())
+        digest.update(contiguous.tobytes())
+    return digest.hexdigest()
 
 
 def _metrics(prediction, target):
@@ -741,11 +752,11 @@ def _plot_jkl_elements(
                     rf"$|\Delta_{{{index_label}}}|$ — L magnitude"
                 )
                 cumulant_ylabel = rf"$|\Delta_{{{index_label}}}|$"
-                target_label = "|FCI cumulant|"
+                target_label = "|reference cumulant|"
             else:
                 cumulant_title = rf"$\Delta_{{{index_label}}}$ — {block} block"
                 cumulant_ylabel = rf"$\Delta_{{{index_label}}}$"
-                target_label = "FCI cumulant"
+                target_label = "reference cumulant"
             _plot_element_series(
                 cumulant_path, x, target_values, raw_values, clean_values,
                 cumulant_title, cumulant_ylabel, target_label,
@@ -761,11 +772,11 @@ def _plot_jkl_elements(
             if block == "L":
                 rdm_title = rf"$|\Gamma_{{{index_label}}}|$ — L magnitude"
                 rdm_ylabel = rf"$|\Gamma_{{{index_label}}}|$"
-                gamma_target_label = "|FCI 2-RDM element|"
+                gamma_target_label = "|reference 2-RDM element|"
             else:
                 rdm_title = rf"$\Gamma_{{{index_label}}}$ — {block} block"
                 rdm_ylabel = rf"$\Gamma_{{{index_label}}}$"
-                gamma_target_label = "FCI 2-RDM element"
+                gamma_target_label = "reference 2-RDM element"
             _plot_element_series(
                 rdm_path, x, gamma_target, gamma_raw, gamma_clean,
                 rdm_title, rdm_ylabel, gamma_target_label,
@@ -812,7 +823,7 @@ def _plot_completed_diagonal_elements(
             gamma_raw[(slice(None),) + indices],
             gamma_clean[(slice(None),) + indices],
             rf"$\Gamma_{{{p}{p}{p}{p}}}$ — completed from predicted J",
-            rf"$\Gamma_{{{p}{p}{p}{p}}}$", "FCI",
+            rf"$\Gamma_{{{p}{p}{p}{p}}}$", "reference",
         )
         paths[f"diagonal_p{p}"] = path
     return paths
@@ -959,11 +970,15 @@ def _plot_magnitude_surrogate_diagnostics(
     }
 
 
-def run_jkl_delta_cumulant_discovery(molecule=None, make_plots=True):
+def run_jkl_delta_cumulant_discovery(
+        molecule=None, basis=None, weighting=None, backend=None,
+        model_selection=None, early_stop_loss=None, make_plots=True):
     if molecule is None:
         molecule = cfg.MOLECULE
+    if basis is None:
+        basis = cfg.BASIS
     n_data, rdm2_no_data, norb = load_regression_data(
-        molecule=molecule, basis=cfg.BASIS
+        molecule=molecule, basis=basis, backend=backend
     )
     electron_count, electron_counts = infer_constant_electron_count(n_data)
     X, signed_target, names, metadata = build_jkl_delta_dataset(
@@ -975,9 +990,10 @@ def run_jkl_delta_cumulant_discovery(molecule=None, make_plots=True):
     if names != list(FEATURE_NAMES):
         raise AssertionError("J/K/L delta feature schema changed unexpectedly")
 
-    weighting_mode = str(getattr(
-        cfg, "JKL_DELTA_WEIGHTING", "pair_context_relative_l2"
-    )).strip().lower()
+    weighting_mode = str(
+        getattr(cfg, "JKL_DELTA_WEIGHTING", "pair_context_relative_l2")
+        if weighting is None else weighting
+    ).strip().lower()
     if weighting_mode == "global_mse":
         fit_weights = None
         weighting_summary = {
@@ -1006,8 +1022,20 @@ def run_jkl_delta_cumulant_discovery(molecule=None, make_plots=True):
         )
 
     calculation_dir = get_calculation_directory(
-        TEMPLATE, molecule=molecule, basis=cfg.BASIS
+        TEMPLATE, molecule=molecule, basis=basis, backend=backend
     )
+    manifest_path = os.path.join(calculation_dir, "calculation_dataset.json")
+    manifest_snapshot = None
+    if os.path.isfile(manifest_path):
+        with open(manifest_path, encoding="utf-8") as handle:
+            manifest_snapshot = json.load(handle)
+    input_fingerprints = {
+        "algorithm": "sha256",
+        "reference_occupations_and_2RDM": _sha256_arrays(
+            n_data, rdm2_no_data
+        ),
+        "training_features_and_target": _sha256_arrays(X, y),
+    }
     outdir = os.path.join(
         calculation_dir, "index_discovery", _output_subdirectory(),
         weighting_mode,
@@ -1018,6 +1046,25 @@ def run_jkl_delta_cumulant_discovery(molecule=None, make_plots=True):
     )
     planned_run_directory = os.path.join(pysr_root, run_id)
     pysr_settings, settings_overrides = _effective_pysr_settings()
+    if model_selection is not None:
+        model_selection = str(model_selection).strip().lower()
+        if model_selection not in {"accuracy", "best", "score"}:
+            raise ValueError(
+                "model_selection must be 'accuracy', 'best', or 'score'"
+            )
+        pysr_settings["model_selection"] = model_selection
+        settings_overrides["model_selection"] = model_selection
+    if early_stop_loss is not None:
+        if (isinstance(early_stop_loss, (bool, np.bool_)) or
+                not np.isfinite(early_stop_loss) or
+                float(early_stop_loss) <= 0.0):
+            raise ValueError("early_stop_loss must be finite and > 0")
+        condition = (
+            "f(loss, complexity) = (loss < "
+            f"{float(early_stop_loss):.17g})"
+        )
+        pysr_settings["early_stop_condition"] = condition
+        settings_overrides["early_stop_condition"] = condition
 
     started_at = datetime.now(timezone.utc).isoformat()
     payload = {
@@ -1030,12 +1077,18 @@ def run_jkl_delta_cumulant_discovery(molecule=None, make_plots=True):
         "status": "running",
         "dataset": get_calculation_name(TEMPLATE, molecule=molecule),
         "geometry_mode": molecule,
-        "basis": cfg.BASIS,
+        "basis": basis,
+        "data_backend": (
+            getattr(cfg, "DATA_BACKEND", "pyscf_fci")
+            if backend is None else str(backend)
+        ),
+        "calculation_manifest_snapshot": manifest_snapshot,
+        "input_fingerprints": input_fingerprints,
         "normalization": "Delta=(Gamma-Gamma0)/2; n=occupation/2",
         "target_policy": {
-            "J": "signed FCI cumulant Delta_ppqq",
-            "K": "signed FCI cumulant Delta_pqqp",
-            "L": "absolute FCI cumulant magnitude |Delta_pqpq|",
+            "J": "signed reference cumulant Delta_ppqq",
+            "K": "signed reference cumulant Delta_pqqp",
+            "L": "absolute reference cumulant magnitude |Delta_pqpq|",
             "model_prediction_postprocessing": (
                 "none; negative predicted L magnitudes remain errors"
             ),
@@ -1215,6 +1268,7 @@ def run_jkl_delta_cumulant_discovery(molecule=None, make_plots=True):
             prediction_temporary,
             target_training_JK_absolute_L=y,
             target_FCI_signed=signed_target,
+            target_reference_signed=signed_target,
             raw=raw_prediction,
             clean=clean_prediction,
             geometry_index=metadata["geometry_index"],
@@ -1248,6 +1302,9 @@ def run_jkl_delta_cumulant_discovery(molecule=None, make_plots=True):
             matrix_arrays[f"target_FCI_signed_{block}"] = (
                 signed_target_symmetric[block]
             )
+            matrix_arrays[f"target_reference_signed_{block}"] = (
+                signed_target_symmetric[block]
+            )
             matrix_arrays[f"target_training_{block}"] = (
                 target_symmetric[block]
             )
@@ -1268,7 +1325,7 @@ def run_jkl_delta_cumulant_discovery(molecule=None, make_plots=True):
         payload["block_matrix_artifact"] = matrix_path
         payload["block_matrix_policy"] = (
             "off-diagonal signed J/K and |L| values only; diagonals are NaN; "
-            "signed FCI targets are retained separately for provenance; "
+            "signed reference targets are retained separately for provenance; "
             "independent orientations, canonical p<q-copy predictions, and "
             "p/q-averaged predictions are saved separately"
         )
@@ -1341,7 +1398,7 @@ def run_jkl_delta_cumulant_discovery(molecule=None, make_plots=True):
                 outdir, diagnostic_series, positivity_tolerance
             ))
         payload["signed_target_canonical_artifact_policy"] = (
-            "signed FCI J/K/L matrices are saved only as reference data and "
+            "signed reference J/K/L matrices are saved only as provenance and "
             "are never used to restore signs to PySR |L| predictions"
         )
         payload["physical_outputs"]["energy"] = (

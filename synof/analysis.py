@@ -1,9 +1,14 @@
+import json
 import numpy as np 
 import os 
 
 from synof.config import BASIS
 from synof.template import TEMPLATE 
-from synof.utils import get_calculation_directory, get_calculation_name
+from synof.utils import (
+    get_calculation_directory,
+    get_calculation_name,
+    walk_calculation_dataset,
+)
 from natsort import natsorted
 from synof.calculations import _parse_R_from_folder,_build_integrals_no
 
@@ -17,7 +22,73 @@ def _energy_from_rdm(E_nuc, h1_no, eri_no, rdm1_no, rdm2_no):
     return E_nuc + one_e + two_e
 
 
-def compute_energy_from_fci_2rdm(basis=BASIS, molecule=None):
+def _geometry_parameter(folder, mol_name):
+    """Prefer the exact saved scan parameter over the rounded folder label."""
+    result_path = os.path.join(folder, "geometry_result.json")
+    if os.path.isfile(result_path):
+        with open(result_path, encoding="utf-8") as handle:
+            payload = json.load(handle)
+        if payload.get("R_angstrom") is not None:
+            return float(payload["R_angstrom"])
+    return _parse_R_from_folder(os.path.basename(folder), mol_name)
+
+
+def _load_or_build_integrals(
+        folder, R, C_no, mol_name, basis, molecule=None):
+    """Use solver-native saved NO integrals, with the legacy PySCF fallback."""
+    candidates = [
+        os.path.join(folder, filename)
+        for filename in os.listdir(folder)
+        if filename.endswith("_integrals_no.npz")
+    ]
+    if len(candidates) > 1:
+        raise ValueError(f"multiple saved integral files in '{folder}'")
+    if candidates:
+        with np.load(candidates[0]) as archive:
+            return (
+                float(np.asarray(archive["E_nuc"])),
+                np.asarray(archive["h1_no"]),
+                np.asarray(archive["eri_no"]),
+            )
+    return _build_integrals_no(
+        R, C_no, mol_name, basis, molecule=molecule
+    )
+
+
+def _geometry_file_records(base, suffixes):
+    """Collect required files by geometry directory, never by list position."""
+    records = []
+    for root, _, files in walk_calculation_dataset(base):
+        matched = {}
+        for suffix in suffixes:
+            candidates = [
+                os.path.join(root, filename)
+                for filename in files if filename.endswith(suffix)
+            ]
+            if len(candidates) > 1:
+                raise ValueError(
+                    f"multiple files ending with {suffix!r} in '{root}'"
+                )
+            if candidates:
+                matched[suffix] = candidates[0]
+        if not matched:
+            continue
+        missing = [suffix for suffix in suffixes if suffix not in matched]
+        if missing:
+            raise ValueError(
+                f"geometry '{os.path.relpath(root, base)}' is missing "
+                f"required files {missing}"
+            )
+        records.append((os.path.relpath(root, base), root, matched))
+    records = natsorted(records, key=lambda record: record[0])
+    if not records:
+        raise FileNotFoundError(
+            f"no complete geometry records found under '{base}'"
+        )
+    return records
+
+
+def compute_energy_from_fci_2rdm(basis=BASIS, molecule=None, backend=None):
     """
     For each geometry:
       - load FCI 2-RDM (NO basis), 1-RDM (NO basis), C_no, and reference energies
@@ -29,49 +100,28 @@ def compute_energy_from_fci_2rdm(basis=BASIS, molecule=None):
     """
     mol_name = get_calculation_name(TEMPLATE, molecule=molecule)
     base = get_calculation_directory(
-        TEMPLATE, molecule=molecule, basis=basis
+        TEMPLATE, molecule=molecule, basis=basis, backend=backend
     )
 
-    rdm2_files = []
-    rdm1_files = []
-    Cno_files = []
-    E_files = []
-
-    for root, _, files in os.walk(base):
-        for f in files:
-            path = os.path.join(root, f)
-            if f.endswith("_rdm2_no.npy"):
-                rdm2_files.append(path)
-            elif f.endswith("_rdm1_no.npy"):
-                rdm1_files.append(path)
-            elif f.endswith("_C_no.npy"):
-                Cno_files.append(path)
-            elif f.endswith("_energies.npy"):
-                E_files.append(path)
-
-    rdm2_files = natsorted(rdm2_files)
-    rdm1_files = natsorted(rdm1_files)
-    Cno_files  = natsorted(Cno_files)
-    E_files    = natsorted(E_files)
-
-    assert len(rdm2_files) == len(rdm1_files) == len(Cno_files) == len(E_files), \
-        "Mismatch in number of data files per geometry."
+    suffixes = (
+        "_rdm2_no.npy", "_rdm1_no.npy", "_C_no.npy", "_energies.npy"
+    )
+    records = _geometry_file_records(base, suffixes)
 
     R_list = []
     E_fci_ref = []
     E_from_2rdm = []
 
-    for f_rdm2, f_rdm1, f_Cno, f_E in zip(rdm2_files, rdm1_files, Cno_files, E_files):
-        folder = os.path.basename(os.path.dirname(f_rdm2))
-        R = _parse_R_from_folder(folder, mol_name)
+    for _, geometry_folder, files in records:
+        R = _geometry_parameter(geometry_folder, mol_name)
 
-        rdm2_no = np.load(f_rdm2)
-        rdm1_no = np.load(f_rdm1)
-        C_no = np.load(f_Cno)
-        E_arr = np.load(f_E)  # [E_rhf, E_fci]
+        rdm2_no = np.load(files["_rdm2_no.npy"])
+        rdm1_no = np.load(files["_rdm1_no.npy"])
+        C_no = np.load(files["_C_no.npy"])
+        E_arr = np.load(files["_energies.npy"])
 
-        E_nuc, h1_no, eri_no = _build_integrals_no(
-            R, C_no, mol_name, basis, molecule=molecule
+        E_nuc, h1_no, eri_no = _load_or_build_integrals(
+            geometry_folder, R, C_no, mol_name, basis, molecule=molecule
         )
         E_rec = _energy_from_rdm(E_nuc, h1_no, eri_no, rdm1_no, rdm2_no)
 
@@ -87,7 +137,7 @@ def compute_energy_from_fci_2rdm(basis=BASIS, molecule=None):
 
 
 def compute_energy_from_thresholded_fci_2rdm(
-        threshold, basis=BASIS, all_r=False, molecule=None):
+        threshold, basis=BASIS, all_r=False, molecule=None, backend=None):
     """
     For each geometry:
       - load the saved FullCI 1-RDM, 2-RDM, C_no, and reference energies
@@ -107,35 +157,17 @@ def compute_energy_from_thresholded_fci_2rdm(
 
     mol_name = get_calculation_name(TEMPLATE, molecule=molecule)
     base = get_calculation_directory(
-        TEMPLATE, molecule=molecule, basis=basis
+        TEMPLATE, molecule=molecule, basis=basis, backend=backend
     )
 
-    rdm2_files = []
-    rdm1_files = []
-    Cno_files = []
-    E_files = []
-
-    for root, _, files in os.walk(base):
-        for f in files:
-            path = os.path.join(root, f)
-            if f.endswith("_rdm2_no.npy"):
-                rdm2_files.append(path)
-            elif f.endswith("_rdm1_no.npy"):
-                rdm1_files.append(path)
-            elif f.endswith("_C_no.npy"):
-                Cno_files.append(path)
-            elif f.endswith("_energies.npy"):
-                E_files.append(path)
-
-    rdm2_files = natsorted(rdm2_files)
-    rdm1_files = natsorted(rdm1_files)
-    Cno_files = natsorted(Cno_files)
-    E_files = natsorted(E_files)
-
-    assert len(rdm2_files) == len(rdm1_files) == len(Cno_files) == len(E_files), \
-        "Mismatch in number of data files per geometry."
-
-    rdm2_tensor = np.array([np.load(f_rdm2) for f_rdm2 in rdm2_files])
+    suffixes = (
+        "_rdm2_no.npy", "_rdm1_no.npy", "_C_no.npy", "_energies.npy"
+    )
+    records = _geometry_file_records(base, suffixes)
+    rdm2_tensor = np.array([
+        np.load(files["_rdm2_no.npy"])
+        for _, _, files in records
+    ])
     if all_r:
         zero_masks = np.broadcast_to(
             np.all(np.abs(rdm2_tensor) < threshold, axis=0),
@@ -150,21 +182,20 @@ def compute_energy_from_thresholded_fci_2rdm(
     zeroed_counts = []
     total_counts = []
 
-    for i, (f_rdm1, f_Cno, f_E) in enumerate(zip(rdm1_files, Cno_files, E_files)):
-        folder = os.path.basename(os.path.dirname(f_rdm1))
-        R = _parse_R_from_folder(folder, mol_name)
+    for i, (_, geometry_folder, files) in enumerate(records):
+        R = _geometry_parameter(geometry_folder, mol_name)
 
         rdm2_no = rdm2_tensor[i]
-        rdm1_no = np.load(f_rdm1)
-        C_no = np.load(f_Cno)
-        E_arr = np.load(f_E)
+        rdm1_no = np.load(files["_rdm1_no.npy"])
+        C_no = np.load(files["_C_no.npy"])
+        E_arr = np.load(files["_energies.npy"])
 
         zero_mask = zero_masks[i]
         rdm2_thresholded = rdm2_no.copy()
         rdm2_thresholded[zero_mask] = 0.0
 
-        E_nuc, h1_no, eri_no = _build_integrals_no(
-            R, C_no, mol_name, basis, molecule=molecule
+        E_nuc, h1_no, eri_no = _load_or_build_integrals(
+            geometry_folder, R, C_no, mol_name, basis, molecule=molecule
         )
         E_rec = _energy_from_rdm(E_nuc, h1_no, eri_no, rdm1_no, rdm2_thresholded)
 
@@ -184,7 +215,7 @@ def compute_energy_from_thresholded_fci_2rdm(
 
 
 def compute_energy_from_predicted_2rdm(
-        Yhat_tensor, basis=BASIS, molecule=None):
+        Yhat_tensor, basis=BASIS, molecule=None, backend=None):
     """
     For each geometry i:
       - use predicted 2-RDM: Yhat_tensor[i]
@@ -196,42 +227,34 @@ def compute_energy_from_predicted_2rdm(
     """
     mol_name = get_calculation_name(TEMPLATE, molecule=molecule)
     base = get_calculation_directory(
-        TEMPLATE, molecule=molecule, basis=basis
+        TEMPLATE, molecule=molecule, basis=basis, backend=backend
     )
 
-    occ_files = []
-    Cno_files = []
-
-    for root, _, files in os.walk(base):
-        for f in files:
-            path = os.path.join(root, f)
-            if f.endswith("_occ_spin_summed.npy"):
-                occ_files.append(path)
-            elif f.endswith("_C_no.npy"):
-                Cno_files.append(path)
-
-    occ_files = natsorted(occ_files)
-    Cno_files = natsorted(Cno_files)
+    records = _geometry_file_records(
+        base, ("_occ_spin_summed.npy", "_C_no.npy")
+    )
 
     n_samples = Yhat_tensor.shape[0]
-    assert len(occ_files) == len(Cno_files) == n_samples, \
-        "Mismatch between prediction count and available occupation/C_no files."
+    if len(records) != n_samples:
+        raise ValueError(
+            f"prediction count {n_samples} != available geometry count "
+            f"{len(records)}"
+        )
 
     R_list = []
     E_pred = []
 
-    for i, (f_occ, f_Cno) in enumerate(zip(occ_files, Cno_files)):
-        folder = os.path.basename(os.path.dirname(f_occ))
-        R = _parse_R_from_folder(folder, mol_name)
+    for i, (_, geometry_folder, files) in enumerate(records):
+        R = _geometry_parameter(geometry_folder, mol_name)
 
-        occ = np.load(f_occ)        # spin-summed occupations [0..2]
-        C_no = np.load(f_Cno)
+        occ = np.load(files["_occ_spin_summed.npy"])
+        C_no = np.load(files["_C_no.npy"])
         rdm1_no_pred = np.diag(occ) # natural orbital basis
 
         rdm2_no_pred = Yhat_tensor[i]
 
-        E_nuc, h1_no, eri_no = _build_integrals_no(
-            R, C_no, mol_name, basis, molecule=molecule
+        E_nuc, h1_no, eri_no = _load_or_build_integrals(
+            geometry_folder, R, C_no, mol_name, basis, molecule=molecule
         )
         E_val = _energy_from_rdm(E_nuc, h1_no, eri_no, rdm1_no_pred, rdm2_no_pred)
 
@@ -241,7 +264,8 @@ def compute_energy_from_predicted_2rdm(
     return np.array(R_list), np.array(E_pred)
 
 
-def compute_frobenius_diff(Yhat_tensor, molecule=None, basis=BASIS):
+def compute_frobenius_diff(
+        Yhat_tensor, molecule=None, basis=BASIS, backend=None):
     """
     Frobenius norm || Γ_FCI - Γ_pred ||_F at each geometry.
     Assumes:
@@ -253,17 +277,14 @@ def compute_frobenius_diff(Yhat_tensor, molecule=None, basis=BASIS):
     """
     mol_name = get_calculation_name(TEMPLATE, molecule=molecule)
     base = get_calculation_directory(
-        TEMPLATE, molecule=molecule, basis=basis
+        TEMPLATE, molecule=molecule, basis=basis, backend=backend
     )
 
-    rdm2_files = []
-    for root, _, files in os.walk(base):
-        for f in files:
-            if f.endswith("_rdm2_no.npy"):
-                rdm2_files.append(os.path.join(root, f))
-
-    rdm2_files = natsorted(rdm2_files)
-    rdm2_fci = np.array([np.load(f) for f in rdm2_files])
+    records = _geometry_file_records(base, ("_rdm2_no.npy",))
+    rdm2_fci = np.array([
+        np.load(files["_rdm2_no.npy"])
+        for _, _, files in records
+    ])
 
     assert rdm2_fci.shape == Yhat_tensor.shape, \
         "Shape mismatch between FCI and predicted 2-RDM tensors."
@@ -271,9 +292,8 @@ def compute_frobenius_diff(Yhat_tensor, molecule=None, basis=BASIS):
     R_list = []
     diff_list = []
 
-    for i, f_rdm2 in enumerate(rdm2_files):
-        folder = os.path.basename(os.path.dirname(f_rdm2))
-        R = _parse_R_from_folder(folder, mol_name)
+    for i, (_, geometry_folder, _) in enumerate(records):
+        R = _geometry_parameter(geometry_folder, mol_name)
         R_list.append(R)
 
         diff = rdm2_fci[i] - Yhat_tensor[i]

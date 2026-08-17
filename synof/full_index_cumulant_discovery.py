@@ -47,7 +47,13 @@ from synof.regression import (
     rdm2_symmetry_groups,
 )
 from synof.template import TEMPLATE
-from synof.utils import get_calculation_directory, get_calculation_name
+from synof.utils import (
+    CALCULATION_MANIFEST,
+    get_calculation_directory,
+    get_calculation_name,
+    normalize_basis_name,
+    normalize_data_backend,
+)
 
 
 FULL_INDEX_FEATURE_NAMES = (
@@ -106,11 +112,13 @@ POSTFIT_TOPOLOGY_INTERPRETATION = {
 }
 
 
-def _full_index_output_subdirectory():
-    """Return one safe calculation-local directory name from config."""
-    value = str(getattr(
-        cfg, "FULL_INDEX_OUTPUT_SUBDIR", "full_index_cumulant"
-    )).strip()
+def _full_index_output_subdirectory(value=None):
+    """Return one safe calculation-local directory name."""
+    if value is None:
+        value = getattr(
+            cfg, "FULL_INDEX_OUTPUT_SUBDIR", "full_index_cumulant"
+        )
+    value = str(value).strip()
     if (
         not value
         or value in {".", ".."}
@@ -503,7 +511,7 @@ def _full_index_context_statistics(
     if not np.all(np.isin(deltas, (0.0, 1.0))):
         raise ValueError("context delta columns must contain only 0 and 1")
     context = X[:, FULL_INDEX_WEIGHT_CONTEXT_COLUMNS]
-    _, inverse, counts = np.unique(
+    unique_contexts, inverse, counts = np.unique(
         context, axis=0, return_inverse=True, return_counts=True
     )
     target_scale = float(np.max(np.abs(y)))
@@ -535,6 +543,7 @@ def _full_index_context_statistics(
         "y": y,
         "inverse": inverse,
         "counts": counts,
+        "unique_contexts": unique_contexts,
         "class_rms": class_rms,
         "class_relative_rms": class_relative_rms,
         "global_rms": global_rms,
@@ -588,6 +597,7 @@ def context_support_balanced_weights(
     y = statistics["y"]
     inverse = statistics["inverse"]
     counts = statistics["counts"]
+    unique_contexts = statistics["unique_contexts"]
     class_rms = statistics["class_rms"]
     class_relative_rms = statistics["class_relative_rms"]
     global_rms = statistics["global_rms"]
@@ -715,6 +725,7 @@ def context_relative_l2_weights(
     y = statistics["y"]
     inverse = statistics["inverse"]
     counts = statistics["counts"]
+    unique_contexts = statistics["unique_contexts"]
     class_rms = statistics["class_rms"]
     class_relative_rms = statistics["class_relative_rms"]
     global_rms = statistics["global_rms"]
@@ -761,6 +772,41 @@ def context_relative_l2_weights(
     positive_rms = class_rms[class_rms > 0.0]
     active_inverse_variance = inverse_relative_variance[active]
     coefficient_total = float(np.sum(class_coefficient))
+    context_weight_sum = np.bincount(
+        inverse, weights=weights, minlength=len(counts)
+    )
+    zero_candidate_loss_contribution = np.bincount(
+        inverse, weights=weights * y * y, minlength=len(counts)
+    ) / float(np.sum(weights))
+    context_records = []
+    for index, context_values in enumerate(unique_contexts):
+        context_records.append({
+            "context_index": int(index),
+            "values": {
+                name: int(value)
+                for name, value in zip(
+                    FULL_INDEX_WEIGHT_CONTEXT_NAMES, context_values
+                )
+            },
+            "rows": int(counts[index]),
+            "target_rms": float(class_rms[index]),
+            "relative_target_rms": float(class_relative_rms[index]),
+            "active": bool(active[index]),
+            "numerical_zero": bool(zero[index]),
+            "floor_capped": bool(weak_active[index]),
+            "class_coefficient_before_row_normalization": float(
+                class_coefficient[index]
+            ),
+            "normalized_row_weight": float(
+                context_weight_sum[index] / counts[index]
+            ),
+            "normalized_row_weight_fraction": float(
+                context_weight_sum[index] / np.sum(weights)
+            ),
+            "zero_candidate_weighted_mse_contribution": float(
+                zero_candidate_loss_contribution[index]
+            ),
+        })
     summary = {
         "mode": "context_relative_l2",
         "source": (
@@ -823,6 +869,7 @@ def context_relative_l2_weights(
         "zero_prediction_weighted_mse": float(np.average(
             y * y, weights=weights
         )),
+        "context_records": context_records,
     }
     return weights, summary
 
@@ -1637,7 +1684,15 @@ def _write_results(outdir, payload):
     equation_path = os.path.join(outdir, "full_index_cumulant_equation.log")
     with open(equation_path, "w") as handle:
         handle.write(f"status = {payload['status']}\n")
-        handle.write("PySR_settings_source = config.py + FULL_INDEX_*\n")
+        handle.write(
+            "PySR_settings_source = "
+            f"{payload.get('pysr_settings_source', 'config.py + FULL_INDEX_*')}\n"
+        )
+        if payload.get("feature_names"):
+            handle.write(
+                "PySR_features = "
+                f"{','.join(payload['feature_names'])}\n"
+            )
         weighting = payload.get("weighting", {})
         if weighting:
             handle.write(
@@ -2469,7 +2524,8 @@ def _generate_full_tensor_plot_suite(
 def _postprocess_variant(
         variant, expression, X, y, metadata, rows, n_data, rdm2_no_data,
         orbital_roles, molecule, basis, outdir, seed, tolerance,
-        positivity_tolerance, plot_all_elements, plot_cumulant_elements):
+        positivity_tolerance, plot_all_elements, plot_cumulant_elements,
+        backend=None):
     prediction = evaluate_index_expression(
         expression, X, FULL_INDEX_FEATURE_NAMES
     )
@@ -2592,10 +2648,10 @@ def _postprocess_variant(
         compute_energy_from_predicted_2rdm,
     )
     R, E_fci, E_from_fci_rdm = compute_energy_from_fci_2rdm(
-        basis=basis, molecule=molecule
+        basis=basis, molecule=molecule, backend=backend
     )
     R_prediction, E_prediction = compute_energy_from_predicted_2rdm(
-        gamma_prediction, basis=basis, molecule=molecule
+        gamma_prediction, basis=basis, molecule=molecule, backend=backend
     )
     if not np.allclose(R, R_prediction):
         raise ValueError("predicted and FCI energy grids do not align")
@@ -2719,6 +2775,7 @@ def postprocess_full_index_cumulant_payload(
             tolerance,
             positivity_tolerance, plot_all_elements,
             plot_cumulant_elements,
+            backend=payload.get("data_backend"),
         )
         postprocessing[variant] = variant_result
         independent_metrics = variant_result["independent_expression_metrics"]
@@ -2738,12 +2795,83 @@ def postprocess_full_index_cumulant_payload(
 
 
 def run_full_index_cumulant_discovery(
-        molecule=None, run_postprocessing=True):
+        molecule=None, run_postprocessing=True, basis=None, weighting=None,
+        output_subdirectory=None, model_selection=None, early_stop_loss=None,
+        disable_early_stop=False, batch_size=None,
+        compact_postprocessing=False, backend=None):
     """Fit one PySR tree to a closed-shell molecular cumulant dataset."""
     if molecule is None:
         molecule = cfg.MOLECULE
+    if basis is None:
+        basis = cfg.BASIS
+    basis = str(basis).strip()
+    if not basis:
+        raise ValueError("basis must be a non-empty string")
+    selected_backend = normalize_data_backend(backend)
 
-    n_data, rdm2_no_data, norb = load_regression_data(molecule=molecule)
+    explicit_weighting = weighting is not None
+    weighting_mode = str(
+        getattr(cfg, "FULL_INDEX_WEIGHTING", "topology_balanced")
+        if weighting is None else weighting
+    ).strip().lower()
+    valid_weightings = {
+        "global_mse", "context_relative_l2",
+        "context_support_balanced", "topology_balanced",
+    }
+    if weighting_mode not in valid_weightings:
+        raise ValueError(
+            "weighting must be 'global_mse', 'context_relative_l2', "
+            "'context_support_balanced', or 'topology_balanced'"
+        )
+    output_subdirectory = _full_index_output_subdirectory(
+        output_subdirectory
+    )
+    calculation_dir = get_calculation_directory(
+        TEMPLATE, molecule=molecule, basis=basis, backend=selected_backend
+    )
+    outdir_parts = [
+        calculation_dir, "index_discovery", output_subdirectory,
+    ]
+    if explicit_weighting:
+        outdir_parts.append(_full_index_output_subdirectory(weighting_mode))
+    outdir = os.path.join(*outdir_parts)
+    if explicit_weighting and os.path.exists(outdir):
+        raise FileExistsError(
+            f"The loss-specific output directory already exists: "
+            f"'{outdir}'. Choose another --output-subdir; existing "
+            "artifacts and partial runs are never overwritten automatically."
+        )
+    if compact_postprocessing and not run_postprocessing:
+        raise ValueError(
+            "compact_postprocessing and run_postprocessing=False are mutually "
+            "exclusive"
+        )
+    if early_stop_loss is not None and disable_early_stop:
+        raise ValueError(
+            "early_stop_loss and disable_early_stop are mutually exclusive"
+        )
+    if model_selection is not None:
+        model_selection = str(model_selection).strip().lower()
+        if model_selection not in {"accuracy", "best", "score"}:
+            raise ValueError(
+                "model_selection must be 'accuracy', 'best', or 'score'"
+            )
+    if early_stop_loss is not None and (
+        isinstance(early_stop_loss, (bool, np.bool_))
+        or not np.isfinite(early_stop_loss)
+        or float(early_stop_loss) <= 0.0
+    ):
+        raise ValueError("early_stop_loss must be finite and > 0")
+    if batch_size is not None and (
+        isinstance(batch_size, (bool, np.bool_))
+        or not isinstance(batch_size, (int, np.integer))
+        or int(batch_size) <= 0
+    ):
+        raise ValueError("batch_size must be a positive integer")
+
+    n_data, rdm2_no_data, norb = load_regression_data(
+        molecule=molecule, basis=basis, backend=selected_backend
+    )
     all_geometries = np.arange(len(n_data), dtype=int)
     role_threshold = float(getattr(cfg, "FULL_INDEX_ROLE_THRESHOLD", 1.0))
     electron_count, electron_counts = infer_constant_electron_count(n_data)
@@ -2762,13 +2890,15 @@ def run_full_index_cumulant_discovery(
         raise AssertionError("full-index feature names changed unexpectedly")
     if ordered_names != names:
         raise AssertionError("ordered and reduced feature schemas differ")
+    if batch_size is not None and int(batch_size) > len(ordered_y):
+        raise ValueError(
+            f"batch_size={int(batch_size)} exceeds the {len(ordered_y)} "
+            "ordered fit rows"
+        )
     full_rows = np.arange(len(y), dtype=int)
     ordered_full_rows = np.arange(len(ordered_y), dtype=int)
     signatures = metadata["equality_signature"]
     ordered_signatures = ordered_metadata["equality_signature"]
-    weighting_mode = str(getattr(
-        cfg, "FULL_INDEX_WEIGHTING", "topology_balanced"
-    )).strip().lower()
     if weighting_mode == "global_mse":
         ordered_training_weights = np.ones(len(ordered_y), dtype=float)
         fit_weights = None
@@ -2830,12 +2960,6 @@ def run_full_index_cumulant_discovery(
             "training_weight_max": float(np.max(ordered_training_weights)),
             "training_weight_mean": float(np.mean(ordered_training_weights)),
         }
-    else:
-        raise ValueError(
-            "FULL_INDEX_WEIGHTING must be 'global_mse', "
-            "'context_relative_l2', 'context_support_balanced', or "
-            "'topology_balanced'"
-        )
     if weighting_mode != "global_mse":
         fit_weights = ordered_training_weights
         weighting_summary["pysr_fit_weights_supplied"] = True
@@ -2883,18 +3007,31 @@ def run_full_index_cumulant_discovery(
         )
 
     dataset = get_calculation_name(TEMPLATE, molecule=molecule)
-    calculation_dir = get_calculation_directory(
-        TEMPLATE, molecule=molecule, basis=cfg.BASIS
-    )
-    outdir = os.path.join(
-        calculation_dir, "index_discovery",
-        _full_index_output_subdirectory(),
-    )
     pysr_root = os.path.join(outdir, "pysr_runs")
     started_at = datetime.now(timezone.utc)
     run_id = started_at.strftime("full_index_%Y%m%d_%H%M%S_%f")
     planned_run_directory = os.path.join(pysr_root, run_id)
     pysr_settings, settings_overrides = _effective_pysr_settings()
+    if model_selection is not None:
+        pysr_settings["model_selection"] = model_selection
+        settings_overrides["model_selection"] = model_selection
+    if disable_early_stop:
+        pysr_settings["early_stop_condition"] = None
+        settings_overrides["early_stop_condition"] = None
+    elif early_stop_loss is not None:
+        early_stop_condition = (
+            "f(loss, complexity) = (loss < "
+            f"{float(early_stop_loss):.17g})"
+        )
+        pysr_settings["early_stop_condition"] = early_stop_condition
+        settings_overrides["early_stop_condition"] = early_stop_condition
+    if batch_size is not None:
+        if not pysr_settings["batching"]:
+            raise ValueError(
+                "batch_size cannot be overridden while PySR batching is disabled"
+            )
+        pysr_settings["batch_size"] = int(batch_size)
+        settings_overrides["batch_size"] = int(batch_size)
     if (
         weighting_mode == "global_mse"
         and str(pysr_settings["elementwise_loss"]).replace(" ", "")
@@ -2921,13 +3058,38 @@ def run_full_index_cumulant_discovery(
         1e-10, float(getattr(cfg, "RDM2_SYM_TOL", 1e-8))
     )
     role_by_geometry = np.where(n_data >= role_threshold, 1.0, -1.0)
+    if explicit_weighting:
+        try:
+            os.makedirs(outdir, exist_ok=False)
+        except FileExistsError as exc:
+            raise FileExistsError(
+                f"The loss-specific output directory already exists: "
+                f"'{outdir}'. Choose another --output-subdir; existing "
+                "artifacts and partial runs are never overwritten "
+                "automatically."
+            ) from exc
+    manifest_path = os.path.join(calculation_dir, CALCULATION_MANIFEST)
+    calculation_manifest_snapshot = None
+    if os.path.isfile(manifest_path):
+        with open(manifest_path, encoding="utf-8") as handle:
+            calculation_manifest_snapshot = json.load(handle)
     payload = {
-        "schema_version": 6,
+        "schema_version": 7,
         "experiment": "full_index_cumulant_with_holes_and_amplitudes",
         "dataset": dataset,
-        "output_subdirectory": _full_index_output_subdirectory(),
+        "data_backend": selected_backend,
+        "calculation_manifest_snapshot": calculation_manifest_snapshot,
+        "creation_calculation_directory": calculation_dir,
+        "output_subdirectory": output_subdirectory,
+        "objective_subdirectory": (
+            weighting_mode if explicit_weighting else None
+        ),
+        "creation_output_directory": outdir,
+        "output_directory_relative_to_calculation": os.path.relpath(
+            outdir, calculation_dir
+        ),
         "geometry_mode": str(molecule),
-        "basis": str(cfg.BASIS),
+        "basis": basis,
         "status": "running",
         "started_at_utc": started_at.isoformat(),
         "finished_at_utc": None,
@@ -2953,6 +3115,11 @@ def run_full_index_cumulant_discovery(
             "reconstruction"
         ),
         "feature_names": names,
+        "feature_schema": {
+            "count": len(names),
+            "policy": "exact_22_input_holes_cp_schema",
+            "standalone_orbital_roles_supplied": True,
+        },
         "derived_one_orbital_features": {
             "holes": "h_a=1-n_a",
             "signed_amplitudes": "c_a=s_a*sqrt(n_a)",
@@ -3096,7 +3263,10 @@ def run_full_index_cumulant_discovery(
                 "pair_exchange_max_abs": float(symmetry["pair_exchange"]),
             },
         },
-        "pysr_settings_source": "config.py plus FULL_INDEX_* settings",
+        "pysr_settings_source": (
+            "config.py plus FULL_INDEX_* settings and explicit CLI/runner "
+            "overrides"
+        ),
         "pysr_settings": pysr_settings,
         "experiment_settings_overrides": settings_overrides,
         "sqrt_delta_search_policy": sqrt_delta_policy,
@@ -3109,12 +3279,17 @@ def run_full_index_cumulant_discovery(
             cfg, "RDM2_SDP_TOL", support_tolerance
         )),
         "plot_settings": {
-            "all_2rdm_elements": bool(getattr(
-                cfg, "FULL_INDEX_PLOT_ALL_ELEMENTS", True
-            )),
-            "all_cumulant_elements": bool(getattr(
-                cfg, "FULL_INDEX_PLOT_CUMULANT_ELEMENTS", True
-            )),
+            "all_2rdm_elements": (
+                False if compact_postprocessing else bool(getattr(
+                    cfg, "FULL_INDEX_PLOT_ALL_ELEMENTS", True
+                ))
+            ),
+            "all_cumulant_elements": (
+                False if compact_postprocessing else bool(getattr(
+                    cfg, "FULL_INDEX_PLOT_CUMULANT_ELEMENTS", True
+                ))
+            ),
+            "compact_postprocessing": bool(compact_postprocessing),
         },
         "expression": None,
         "partial_expression": None,
@@ -3135,6 +3310,8 @@ def run_full_index_cumulant_discovery(
         f"({len(metadata['index_table'])} per geometry)"
     )
     print(f"  features: {', '.join(names)}")
+    print(f"  basis: {basis}")
+    print(f"  output directory: {outdir}")
     print("  sqrt/delta search policy: unrestricted")
     print(f"  equality patterns: {len(unique_signatures)}")
     print(f"  orbital roles supplied individually: {roles.astype(int).tolist()}")
@@ -3366,26 +3543,47 @@ def run_full_index_cumulant_discovery(
 
 
 def run_full_index_h2_cumulant_discovery(
-        molecule=None, run_postprocessing=True):
+        molecule=None, run_postprocessing=True, backend=None):
     """Backward-compatible alias for the generic full-index runner."""
     return run_full_index_cumulant_discovery(
         molecule=molecule,
         run_postprocessing=run_postprocessing,
+        backend=backend,
     )
 
 
-def rerun_full_index_cumulant_postprocessing(molecule=None):
+def rerun_full_index_cumulant_postprocessing(
+        molecule=None, basis=None, weighting=None,
+        output_subdirectory=None, compact_postprocessing=None, backend=None):
     """Regenerate certifications/tensors/plots from a saved expression."""
     if molecule is None:
         molecule = cfg.MOLECULE
+    if basis is None:
+        basis = cfg.BASIS
+    basis = str(basis).strip()
+    if not basis:
+        raise ValueError("basis must be a non-empty string")
+    selected_backend = normalize_data_backend(backend)
+    if weighting is not None:
+        weighting = str(weighting).strip().lower()
+        if weighting not in {
+            "global_mse", "context_relative_l2",
+            "context_support_balanced", "topology_balanced",
+        }:
+            raise ValueError("unknown full-index weighting mode")
+    output_subdirectory = _full_index_output_subdirectory(
+        output_subdirectory
+    )
     dataset = get_calculation_name(TEMPLATE, molecule=molecule)
     calculation_dir = get_calculation_directory(
-        TEMPLATE, molecule=molecule, basis=cfg.BASIS
+        TEMPLATE, molecule=molecule, basis=basis, backend=selected_backend
     )
-    outdir = os.path.join(
-        calculation_dir, "index_discovery",
-        _full_index_output_subdirectory(),
-    )
+    outdir_parts = [
+        calculation_dir, "index_discovery", output_subdirectory,
+    ]
+    if weighting is not None:
+        outdir_parts.append(_full_index_output_subdirectory(weighting))
+    outdir = os.path.join(*outdir_parts)
     artifact = os.path.join(outdir, "full_index_cumulant_results.json")
     with open(artifact) as handle:
         payload = json.load(handle)
@@ -3399,7 +3597,49 @@ def rerun_full_index_cumulant_postprocessing(molecule=None):
         )
     if str(payload.get("geometry_mode")) != str(molecule):
         raise ValueError("saved geometry mode does not match the requested mode")
-    n_data, rdm2_no_data, norb = load_regression_data(molecule=molecule)
+    if normalize_basis_name(payload.get("basis", "")) != normalize_basis_name(
+            basis):
+        raise ValueError("saved basis does not match the requested basis")
+    if normalize_data_backend(
+            payload.get("data_backend", selected_backend)
+            ) != selected_backend:
+        raise ValueError("saved backend does not match the requested backend")
+    # Legacy payloads predate explicit backend provenance. Bind the replay to
+    # the backend selected above so energy postprocessing cannot fall back to a
+    # different current config value.
+    payload["data_backend"] = selected_backend
+    if (
+        weighting is not None
+        and payload.get("weighting", {}).get("mode") != weighting
+    ):
+        raise ValueError("saved weighting does not match the requested mode")
+    if int(payload.get("schema_version", 0)) >= 7:
+        if payload.get("output_subdirectory") != output_subdirectory:
+            raise ValueError(
+                "saved output subdirectory does not match the requested one"
+            )
+        if payload.get("objective_subdirectory") != weighting:
+            raise ValueError(
+                "saved objective subdirectory does not match the requested one"
+            )
+        feature_schema = payload.get("feature_schema", {})
+        if (
+            feature_schema.get("policy")
+            != "exact_22_input_holes_cp_schema"
+            or int(feature_schema.get("count", -1))
+            != len(FULL_INDEX_FEATURE_NAMES)
+        ):
+            raise ValueError("saved 22-input feature-schema metadata is invalid")
+    if compact_postprocessing is not None:
+        compact_postprocessing = bool(compact_postprocessing)
+        payload["plot_settings"] = {
+            "all_2rdm_elements": not compact_postprocessing,
+            "all_cumulant_elements": not compact_postprocessing,
+            "compact_postprocessing": compact_postprocessing,
+        }
+    n_data, rdm2_no_data, norb = load_regression_data(
+        molecule=molecule, basis=basis, backend=selected_backend
+    )
     if int(payload.get("norb", -1)) != int(norb):
         raise ValueError("saved orbital count does not match the current dataset")
     if int(payload.get("n_geometry", -1)) != len(n_data):

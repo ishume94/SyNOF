@@ -18,9 +18,39 @@ def main():
         "--molecule", default=None,
         help="geometry mode; default: MOLECULE from config.py",
     )
+    parser.add_argument(
+        "--basis", default=None,
+        help="basis set; default: BASIS from config.py",
+    )
+    parser.add_argument(
+        "--backend", choices=("quantum_package", "pyscf_fci"),
+        default=None,
+        help="reference-data backend; default: DATA_BACKEND from config.py",
+    )
+    parser.add_argument(
+        "--weighting",
+        choices=("global_mse", "context_relative_l2"),
+        default=None,
+        help="loss-specific child directory containing the saved result",
+    )
+    parser.add_argument(
+        "--output-subdir", default=None,
+        help="experiment directory; default: FULL_INDEX_OUTPUT_SUBDIR",
+    )
+    parser.add_argument(
+        "--compact-postprocessing", action="store_true",
+        help="skip individual tensor-element plots",
+    )
     args = parser.parse_args()
     payload = rerun_full_index_cumulant_postprocessing(
-        molecule=args.molecule
+        molecule=args.molecule,
+        basis=args.basis,
+        weighting=args.weighting,
+        output_subdirectory=args.output_subdir,
+        compact_postprocessing=(
+            True if args.compact_postprocessing else None
+        ),
+        backend=args.backend,
     )
     print(
         f"Full-index postprocessing complete for "

@@ -11,7 +11,11 @@ from synof.analysis import (
     compute_frobenius_diff,
 )
 from synof.template import TEMPLATE
-from synof.utils import get_calculation_directory, get_calculation_name
+from synof.utils import (
+    get_calculation_directory,
+    get_calculation_name,
+    walk_calculation_dataset,
+)
 
 
 def _threshold_tag(threshold):
@@ -38,11 +42,11 @@ def _rdm2_is_sdp(rdm2, tol):
 def _collect_fci_energy_and_rdm2_from_files(
         mol_name=None, basis=BASIS, molecule=None):
     """
-    Load FCI energies and FCI 2-RDM tensors directly from pipeline output files.
+    Load reference energies and 2-RDM tensors directly from pipeline files.
     Returns arrays sorted by geometry R:
       R_fci, E_fci_ref, rdm2_fci
     """
-    from .analysis import _parse_R_from_folder
+    from .analysis import _geometry_parameter
 
     if mol_name is None:
         mol_name = get_calculation_name(TEMPLATE, molecule=molecule)
@@ -51,7 +55,7 @@ def _collect_fci_energy_and_rdm2_from_files(
     )
     rows = []
 
-    for root, _, files in os.walk(base):
+    for root, _, files in walk_calculation_dataset(base):
         rdm2_file = None
         energies_file = None
         for filename in files:
@@ -64,9 +68,8 @@ def _collect_fci_energy_and_rdm2_from_files(
         if rdm2_file is None or energies_file is None:
             continue
 
-        folder = os.path.basename(root)
-        R = _parse_R_from_folder(folder, mol_name)
-        E_fci = float(np.load(energies_file)[1])  # [E_rhf, E_fci]
+        R = _geometry_parameter(root, mol_name)
+        E_fci = float(np.load(energies_file)[1])
         rdm2_fci = np.load(rdm2_file)
         rows.append((R, E_fci, rdm2_fci))
 
@@ -119,7 +122,7 @@ def _collect_trace_targets_from_occ_files(
       R_occ, trace_targets, n_electrons
     """
     from natsort import natsorted
-    from .analysis import _parse_R_from_folder
+    from .analysis import _geometry_parameter
 
     if mol_name is None:
         mol_name = get_calculation_name(TEMPLATE, molecule=molecule)
@@ -128,7 +131,7 @@ def _collect_trace_targets_from_occ_files(
     )
     occ_files = []
 
-    for root, _, files in os.walk(base):
+    for root, _, files in walk_calculation_dataset(base):
         for filename in files:
             if filename.endswith("_occ_spin_summed.npy"):
                 occ_files.append(os.path.join(root, filename))
@@ -138,8 +141,7 @@ def _collect_trace_targets_from_occ_files(
 
     rows = []
     for occ_file in natsorted(occ_files):
-        folder = os.path.basename(os.path.dirname(occ_file))
-        R = _parse_R_from_folder(folder, mol_name)
+        R = _geometry_parameter(os.path.dirname(occ_file), mol_name)
         occ = np.load(occ_file)
         n_electrons = float(np.sum(occ))
         trace_target = n_electrons * (n_electrons - 1.0)
@@ -214,7 +216,7 @@ def plot_predicted_energy_sdp(
             f.write(f"{i:4d} {R: .10f} {max_antiherm: .10e} {min_eig: .10e} {int(is_sdp)}\n")
     print(f"Saved: {diag_path}")
 
-    # FullCI reference data (loaded directly from pipeline files)
+    # Reference data (PySCF-FCI or QP-CIPSI, as selected by the backend)
     R_fci, E_fci_ref, rdm2_fci = _collect_fci_energy_and_rdm2_from_files(
         mol_name, basis=basis, molecule=molecule
     )
@@ -225,7 +227,7 @@ def plot_predicted_energy_sdp(
     plt.scatter(R_fci[~fci_sdp_flags], E_fci_ref[~fci_sdp_flags], c="red", label="Not SDP", s=20)
     plt.xlabel("R (Å)")
     plt.ylabel("Energy (Hartree)")
-    plt.title("FullCI 2-RDM Energy with SDP Status")
+    plt.title("Reference 2-RDM Energy with SDP Status")
     plt.legend()
     plt.tight_layout()
     fci_plot_path = os.path.join(plots_dir, "fci_energy_sdp.png")
@@ -242,9 +244,9 @@ def plot_predicted_energy_sdp(
             f.write(f"{i:4d} {R: .10f} {max_antiherm: .10e} {min_eig: .10e} {int(is_sdp)}\n")
     print(f"Saved: {fci_diag_path}")
 
-    # Trace condition diagnostics for predicted 2-RDM + FullCI reference trace
+    # Trace diagnostics for predicted and reference tensors
     if not np.allclose(R_pred, R_fci):
-        raise ValueError("Inconsistent R grids between predicted and FullCI datasets.")
+        raise ValueError("Inconsistent R grids between predicted and reference datasets.")
 
     R_occ, trace_targets, n_electrons = _collect_trace_targets_from_occ_files(
         mol_name, basis=basis, molecule=molecule
@@ -294,7 +296,7 @@ def plot_thresholded_fci_energy_and_error(
     basis=BASIS,
 ):
     """
-    Plot the FullCI PES and the threshold-pruned FullCI PES, and also save
+    Plot the reference PES and threshold-pruned reference PES, and save
     a separate absolute energy error plot.
     """
     R_values = np.asarray(R_values, dtype=float)
@@ -309,12 +311,12 @@ def plot_thresholded_fci_energy_and_error(
     os.makedirs(plots_dir, exist_ok=True)
 
     plt.figure()
-    plt.plot(R_values, E_fci_ref, label="E(FCI)", linewidth=3)
+    plt.plot(R_values, E_fci_ref, label="E(reference)", linewidth=3)
     plt.plot(
         R_values,
         E_thresholded,
         "--",
-        label=f"E(FCI, |Γ| >= {threshold:.1e})",
+        label=f"E(reference, |Γ| >= {threshold:.1e})",
         linewidth=3,
     )
     plt.xlabel("R (Å)")
@@ -332,7 +334,7 @@ def plot_thresholded_fci_energy_and_error(
     plt.plot(
         R_values,
         abs_error_plot,
-        label=f"|E(FCI) - E(FCI, |Γ| >= {threshold:.1e})|",
+        label=f"|E(reference) - E(pruned reference 2-RDM)|",
     )
     plt.xlabel("R (Å)")
     plt.ylabel("Error (Hartree)")
@@ -395,7 +397,7 @@ def plot_individual_rdm_elements(Yhat_tensor, eq_tensor=None, basis=BASIS):
     
     # Load FCI 2-RDM data
     rdm2_files = []
-    for root, _, files in os.walk(base):
+    for root, _, files in walk_calculation_dataset(base):
         for f in files:
             if f.endswith("_rdm2_no.npy"):
                 rdm2_files.append(os.path.join(root, f))
@@ -404,11 +406,10 @@ def plot_individual_rdm_elements(Yhat_tensor, eq_tensor=None, basis=BASIS):
     rdm2_fci = np.array([np.load(f) for f in rdm2_files])
     
     # Parse R values from folder names
-    from .analysis import _parse_R_from_folder
+    from .analysis import _geometry_parameter
     R_values = []
     for f in rdm2_files:
-        folder = os.path.basename(os.path.dirname(f))
-        R = _parse_R_from_folder(folder, mol_name)
+        R = _geometry_parameter(os.path.dirname(f), mol_name)
         R_values.append(R)
     R_values = np.array(R_values)
     
@@ -452,7 +453,7 @@ def plot_individual_rdm_elements(Yhat_tensor, eq_tensor=None, basis=BASIS):
                     else:
                         fig, ax = plt.subplots(figsize=(8, 6))
                     
-                    ax.plot(R_values, fci_values, '-', label='FCI', linewidth=4)
+                    ax.plot(R_values, fci_values, '-', label='Reference', linewidth=4)
                     ax.plot(R_values, pred_values, '--', label='SyNOF', linewidth=4)
                     ax.set_xlabel('R (Å)', fontsize=12)
                     ax.set_ylabel(f'$\\Gamma_{{{p}{q}{r}{s}}}$', fontsize=14)
@@ -505,7 +506,7 @@ def plot_diagonal_rdm_elements_only(Yhat_tensor, eq_tensor=None, basis=BASIS):
     
     # Load FCI 2-RDM data
     rdm2_files = []
-    for root, _, files in os.walk(base):
+    for root, _, files in walk_calculation_dataset(base):
         for f in files:
             if f.endswith("_rdm2_no.npy"):
                 rdm2_files.append(os.path.join(root, f))
@@ -514,11 +515,10 @@ def plot_diagonal_rdm_elements_only(Yhat_tensor, eq_tensor=None, basis=BASIS):
     rdm2_fci = np.array([np.load(f) for f in rdm2_files])
     
     # Parse R values
-    from .analysis import _parse_R_from_folder
+    from .analysis import _geometry_parameter
     R_values = []
     for f in rdm2_files:
-        folder = os.path.basename(os.path.dirname(f))
-        R = _parse_R_from_folder(folder, mol_name)
+        R = _geometry_parameter(os.path.dirname(f), mol_name)
         R_values.append(R)
     R_values = np.array(R_values)
     
@@ -554,7 +554,7 @@ def plot_diagonal_rdm_elements_only(Yhat_tensor, eq_tensor=None, basis=BASIS):
         else:
             fig, ax = plt.subplots(figsize=(8, 6))
         
-        ax.plot(R_values, fci_values, '-', label='FCI', linewidth=4)
+        ax.plot(R_values, fci_values, '-', label='Reference', linewidth=4)
         ax.plot(R_values, pred_values, '--', label='SyNOF', linewidth=4)
         ax.set_xlabel('R (Å)', fontsize=12)
         ax.set_ylabel(f'$\\Gamma_{{{p}{p}{p}{p}}}$', fontsize=14)
@@ -608,7 +608,7 @@ def plot_selected_rdm_elements(Yhat_tensor, element_indices=None, basis=BASIS):
     
     # Load FCI 2-RDM data
     rdm2_files = []
-    for root, _, files in os.walk(base):
+    for root, _, files in walk_calculation_dataset(base):
         for f in files:
             if f.endswith("_rdm2_no.npy"):
                 rdm2_files.append(os.path.join(root, f))
@@ -617,11 +617,10 @@ def plot_selected_rdm_elements(Yhat_tensor, element_indices=None, basis=BASIS):
     rdm2_fci = np.array([np.load(f) for f in rdm2_files])
     
     # Parse R values
-    from .analysis import _parse_R_from_folder
+    from .analysis import _geometry_parameter
     R_values = []
     for f in rdm2_files:
-        folder = os.path.basename(os.path.dirname(f))
-        R = _parse_R_from_folder(folder, mol_name)
+        R = _geometry_parameter(os.path.dirname(f), mol_name)
         R_values.append(R)
     R_values = np.array(R_values)
     
@@ -653,7 +652,7 @@ def plot_selected_rdm_elements(Yhat_tensor, element_indices=None, basis=BASIS):
         pred_values = Yhat_tensor[:, p, q, r, s]
         
         plt.figure(figsize=(8, 6))
-        plt.plot(R_values, fci_values, '-', label='FCI', linewidth=4)
+        plt.plot(R_values, fci_values, '-', label='Reference', linewidth=4)
         plt.plot(R_values, pred_values, '--', label='SyNOF', linewidth=4)
         plt.xlabel('R (Å)', fontsize=12)
         plt.ylabel(f'$\\Gamma_{{{p}{q}{r}{s}}}$', fontsize=14)
@@ -702,7 +701,7 @@ def plot_energies_and_frobenius(Yhat_tensor, eq_tensor=None, basis=BASIS, plot_a
 
     # Plot 1: energies
     plt.figure()
-    plt.plot(R_fci, E_fci_ref, label="E(FCI)", linewidth=3)
+    plt.plot(R_fci, E_fci_ref, label="E(reference)", linewidth=3)
     plt.plot(R_fci, E_pred, "--", label="E(SyNOF)", linewidth=3)
     plt.xlabel("R (Å)")
     plt.ylabel("Energy (Hartree)")
@@ -717,7 +716,7 @@ def plot_energies_and_frobenius(Yhat_tensor, eq_tensor=None, basis=BASIS, plot_a
     plt.figure()
     plt.plot(R_frob, frob)
     plt.xlabel("R (Å)")
-    plt.ylabel(r"$\|\Gamma_{\mathrm{FCI}} - \Gamma_{\mathrm{pred}}\|_F$")
+    plt.ylabel(r"$\|\Gamma_{\mathrm{ref}} - \Gamma_{\mathrm{pred}}\|_F$")
     plt.tight_layout()
     plot_path = os.path.join(plots_dir, "frobenius_comparison.png")
     plt.savefig(plot_path, dpi=300)
@@ -726,8 +725,8 @@ def plot_energies_and_frobenius(Yhat_tensor, eq_tensor=None, basis=BASIS, plot_a
 
     # Plot 3: Sanity Check (2RDM from FCI in NO calculated energy vs FCI energy)
     plt.figure()
-    plt.plot(R_fci, E_fci_ref, label="E(FCI) from PySCF", linewidth=3)
-    plt.plot(R_fci, E_from_2rdm, "--", label="E from FCI 2-RDM (NO)", linewidth=3)
+    plt.plot(R_fci, E_fci_ref, label="Saved reference energy", linewidth=3)
+    plt.plot(R_fci, E_from_2rdm, "--", label="E from reference 2-RDM (NO)", linewidth=3)
     plt.xlabel("R (Å)")
     plt.ylabel("Energy (Hartree)")
     plt.legend()
@@ -739,7 +738,7 @@ def plot_energies_and_frobenius(Yhat_tensor, eq_tensor=None, basis=BASIS, plot_a
 
     # Plot 4: Prediction errors
     plt.figure()
-    plt.plot(R_fci, np.abs(E_fci_ref-E_pred), label="|E(FCI) - E(SyNOF)|")
+    plt.plot(R_fci, np.abs(E_fci_ref-E_pred), label="|E(reference) - E(SyNOF)|")
     plt.xlabel("R (Å)")
     plt.ylabel("Error (Hartree)")
     plt.yscale("log")
@@ -752,7 +751,7 @@ def plot_energies_and_frobenius(Yhat_tensor, eq_tensor=None, basis=BASIS, plot_a
 
     # Plot 5: Sanity check errors
     plt.figure()
-    plt.plot(R_fci, np.abs(E_fci_ref-E_from_2rdm), label="|E(FCI) - E(2RDM_{NO})|")
+    plt.plot(R_fci, np.abs(E_fci_ref-E_from_2rdm), label="|E(reference) - E(2RDM_{NO})|")
     plt.xlabel("R (Å)")
     plt.ylabel("Error (Hartree)")
     plt.yscale("log")

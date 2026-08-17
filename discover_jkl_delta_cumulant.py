@@ -21,12 +21,37 @@ def main():
         help="molecule/geometry mode; default: MOLECULE from config.py",
     )
     parser.add_argument(
+        "--basis", default=None,
+        help="basis set; default: BASIS from config.py",
+    )
+    parser.add_argument(
+        "--weighting", choices=("global_mse", "pair_context_relative_l2"),
+        default=None,
+        help="training objective; default: JKL_DELTA_WEIGHTING from config.py",
+    )
+    parser.add_argument(
+        "--backend", choices=("quantum_package", "pyscf_fci"), default=None,
+        help="reference-data backend; default: DATA_BACKEND from config.py",
+    )
+    parser.add_argument(
+        "--model-selection", choices=("accuracy", "best", "score"),
+        default=None,
+        help="PySR equation selection; default: FULL_INDEX_MODEL_SELECTION",
+    )
+    parser.add_argument(
+        "--early-stop-loss", type=float, default=None,
+        help="override the PySR early-stop loss for this experiment",
+    )
+    parser.add_argument(
         "--skip-plots", action="store_true",
         help="save equations, predictions, and metrics without element plots",
     )
     args = parser.parse_args()
     run_jkl_delta_cumulant_discovery(
-        molecule=args.molecule, make_plots=not args.skip_plots,
+        molecule=args.molecule, basis=args.basis, weighting=args.weighting,
+        backend=args.backend, model_selection=args.model_selection,
+        early_stop_loss=args.early_stop_loss,
+        make_plots=not args.skip_plots,
     )
 
 

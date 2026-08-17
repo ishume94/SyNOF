@@ -1,11 +1,31 @@
 # All configuration parameters
+import os
+
+
 POINTS = 100
 R_MIN = 0.5
 R_MAX = 5.0
 # Changing BASIS automatically selects a separate calculation dataset. Existing
-# legacy <molecule>_calculations folders are reused only when their saved basis
-# matches this value.
-BASIS = "STO-3G"
+BASIS = "cc-pVDZ"
+
+# When disabled, ``main.py`` retains the historical elementwise 2-RDM path.
+CUMULANT = True
+
+# Electronic-structure data backend. Existing PySCF-FCI folders are preserved.
+DATA_BACKEND = "quantum_package"
+
+# Portable per-user default: /Users/<user>/Projects/qp2 on macOS and
+# /home/<user>/Projects/qp2 on Linux.  A runtime QP_ROOT environment variable
+# still takes precedence when Quantum Package is installed somewhere else.
+QUANTUM_PACKAGE_ROOT = os.path.expanduser("~/Projects/qp2")
+QP_N_DET_MAX = 1_000_000
+QP_PT2_MAX = 1e-8
+QP_CHARGE = 0
+QP_MULTIPLICITY = 1
+QP_N_STATES = 1
+QP_NIC = os.environ.get("QP_NIC", "lo0")
+QP_RDM_TOL = 1e-8
+QP_ENERGY_TOL = 1e-6
 
 # Geometry selection
 # Supported values for MOLECULE:
@@ -92,9 +112,7 @@ RANDOM_STATE = 0
 #
 # This is one scalar PySR tree over every ordered indexed cumulant row, using
 # occupations, holes, signed natural amplitudes, individual orbital phase roles,
-# and the six primitive Kronecker deltas. Predictions are copied over the exact
-# real spin-summed 2-RDM symmetry orbit only for final tensor reconstruction.
-# The remaining PySR controls come from the general settings above.
+# and the six primitive Kronecker deltas.
 FULL_INDEX_OUTPUT_SUBDIR = "full_index_cumulant_holes_cp"
 FULL_INDEX_ROLE_THRESHOLD = 1.0
 FULL_INDEX_MAXSIZE = 40
@@ -102,16 +120,14 @@ FULL_INDEX_MODEL_SELECTION = "best"
 FULL_INDEX_ELEMENTWISE_LOSS = "L2DistLoss()"
 FULL_INDEX_EARLY_STOP_CONDITION = "f(loss, complexity) = (loss < 1e-9)"
 FULL_INDEX_BINARY_OPERATORS = ["+", "-", "*"]
-# Square roots are unrestricted during evolution, including expressions which
-# depend on d_ij,...,d_kl. Boolean-delta simplification is post-processing.
 FULL_INDEX_UNARY_OPERATORS = ["sqrt"]
-# Select the full-index training objective here.  "global_mse" passes no row
-# weights to PySR and, together with L2DistLoss() above, minimizes the ordinary
-# mean squared error over every ordered tensor element.  The other available
+# Mean squared error over every ordered tensor element.  The other available
 # modes are "context_relative_l2", "context_support_balanced", and
 # "topology_balanced".
-FULL_INDEX_WEIGHTING = "context_relative_l2"
-# Build discrete contexts from the six primitive deltas and four individual
+FULL_INDEX_WEIGHTING = "global_mse"
+
+# The settings below are retained for an explicit context_relative_l2 run.
+# That mode builds discrete contexts from the six primitive deltas and four individual
 # orbital roles.  Mix 40% zero-context relative error with 60% active-context
 # relative error.  Each active context c contributes
 # MSE_c/max(RMS_c,floor)^2.  No J/K/L labels or assembled masks enter the

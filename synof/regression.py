@@ -4,7 +4,11 @@ import numpy as np
 import sympy as sp
 from fractions import Fraction
 
-from synof.utils import get_calculation_directory, get_calculation_name
+from synof.utils import (
+    get_calculation_directory,
+    get_calculation_name,
+    walk_calculation_dataset,
+)
 from synof.template import TEMPLATE
 from natsort import natsorted
 from synof import config as cfg
@@ -228,23 +232,53 @@ def _recover_best_equation(model):
         return None
 
 
-def load_regression_data(molecule=None, basis=None):
+def load_regression_data(molecule=None, basis=None, backend=None):
     calc_base_dir = get_calculation_directory(
-        TEMPLATE, molecule=molecule, basis=basis
+        TEMPLATE, molecule=molecule, basis=basis, backend=backend
     )
 
-    file_n_list = []
-    file_rdm2_no_list = []
+    occupation_by_geometry = {}
+    rdm2_by_geometry = {}
 
-    for root, dirs, files in os.walk(calc_base_dir):
+    for root, dirs, files in walk_calculation_dataset(calc_base_dir):
         for file in files:
             if file.endswith("_occ_spin_summed.npy"):
-                file_n_list.append(os.path.join(root, file))
+                key = os.path.relpath(root, calc_base_dir)
+                if key in occupation_by_geometry:
+                    raise ValueError(
+                        f"multiple occupation files for geometry '{key}'"
+                    )
+                occupation_by_geometry[key] = os.path.join(root, file)
             elif file.endswith("_rdm2_no.npy"):
-                file_rdm2_no_list.append(os.path.join(root, file))
+                key = os.path.relpath(root, calc_base_dir)
+                if key in rdm2_by_geometry:
+                    raise ValueError(f"multiple 2-RDM files for geometry '{key}'")
+                rdm2_by_geometry[key] = os.path.join(root, file)
 
-    file_n_list = natsorted(file_n_list)
-    file_rdm2_no_list = natsorted(file_rdm2_no_list)
+    occupation_keys = set(occupation_by_geometry)
+    rdm2_keys = set(rdm2_by_geometry)
+    if occupation_keys != rdm2_keys:
+        missing_occupations = natsorted(rdm2_keys - occupation_keys)
+        missing_rdm2 = natsorted(occupation_keys - rdm2_keys)
+        raise ValueError(
+            "occupation/2-RDM geometry sets differ: "
+            f"missing occupations={missing_occupations}, "
+            f"missing 2-RDMs={missing_rdm2}"
+        )
+    geometry_keys = natsorted(occupation_keys)
+    manifest_path = os.path.join(calc_base_dir, "calculation_dataset.json")
+    if os.path.isfile(manifest_path):
+        with open(manifest_path, encoding="utf-8") as handle:
+            manifest = json.load(handle)
+        expected_points = manifest.get("points")
+        if expected_points is not None and len(geometry_keys) != int(expected_points):
+            raise ValueError(
+                f"calculation dataset is incomplete: found "
+                f"{len(geometry_keys)} validated geometries, manifest expects "
+                f"{int(expected_points)}"
+            )
+    file_n_list = [occupation_by_geometry[key] for key in geometry_keys]
+    file_rdm2_no_list = [rdm2_by_geometry[key] for key in geometry_keys]
 
     print(f"Found {len(file_n_list)} occupation files")
     print(f"Found {len(file_rdm2_no_list)} 2-RDM files")
@@ -259,9 +293,17 @@ def load_regression_data(molecule=None, basis=None):
     n_data = np.array([np.load(fname) for fname in file_n_list])
     rdm2_no_data = np.array([np.load(fname) for fname in file_rdm2_no_list])
 
+    if rdm2_no_data.ndim != 5 or len(set(rdm2_no_data.shape[1:])) != 1:
+        raise ValueError(
+            f"2-RDM data must have shape (n,norb,norb,norb,norb); got "
+            f"{rdm2_no_data.shape}"
+        )
     n_samples, norb, _, _, _ = rdm2_no_data.shape
-    assert n_data.shape[0] == n_samples, "X and y sample counts differ"
-    assert n_data.shape[1] == norb, "Occupations length must match norb"
+    if n_data.shape != (n_samples, norb):
+        raise ValueError(
+            f"occupation data has shape {n_data.shape}; expected "
+            f"({n_samples}, {norb})"
+        )
 
     print(f"Data shape: {n_samples} samples, {norb} orbitals")
     return n_data, rdm2_no_data, norb
@@ -1022,7 +1064,7 @@ def _mutual_information_pairing(
     )
     files = []
     occ_files = []
-    for root, _, fs in os.walk(calculation_dir):
+    for root, _, fs in walk_calculation_dataset(calculation_dir):
         for fn in fs:
             if fn.endswith("_mutual_info.npy"):
                 files.append(os.path.join(root, fn))

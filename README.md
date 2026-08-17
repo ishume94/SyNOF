@@ -1,9 +1,11 @@
 # SyNOF: Symbolic regression for Density Matrix Functional Theory (`synof`)
 
-Symbolic regression for natural orbital functionals (SyNOF) from FCI 2-RDM data.
+Symbolic regression for natural orbital functionals (SyNOF) from reference
+1- and 2-RDM data.
 
 The code does three things:
-1. Generates and runs PySCF jobs across a geometry grid.
+1. Generates Quantum Package (CIPSI) or historical PySCF-FCI data across a
+   geometry grid.
 2. Fits symbolic models (PySR) for 2-RDM elements.
 3. Reconstructs energies and generates analysis/plot outputs.
 
@@ -20,6 +22,9 @@ Configuration for each run can be modified in `config.py`. This needs to be pres
 Main parameters:
 - `POINTS`, `R_MIN`, `R_MAX`, `BASIS`
 - `MOLECULE`
+- `CUMULANT` (`True` runs QP generation followed by the 22-feature full-index
+  cumulant regression with global MSE)
+- `DATA_BACKEND` (`"quantum_package"` by default, or `"pyscf_fci"`)
 - `H4_RECT_ASPECT`, `H2O_ANGLE_DEG`, `NH3_ANGLE_DEG`
 - `RDM2_SYM_TOL`, `RDM2_SDP_TOL`
 - `CUSTOM_OPERATORS`, `TIMEOUT_HOURS`, `PROCS`
@@ -39,10 +44,89 @@ Supported molecules in `synof/template.py`:
 ## Generate results
 
 ```bash
+# The default QP checkout is ~/Projects/qp2.  If yours is elsewhere, run:
+# source /path/to/quantum-package/quantum_package.rc
+conda activate synof
 python main.py
 ```
 
-This generrates the data for the requested molecule, performs the symbolic regression analysis and generates plots relevants for the analysis.
+With `CUMULANT=True`, this generates/validates the Quantum Package dataset and
+fits one full-index cumulant expression using the 22 inputs
+`(n_i..n_l,s_i..s_l,d_ij..d_kl,h_i..h_l,c_i..c_l)`. The objective is uniform
+global MSE (`L2DistLoss()` with no row weights). Compact postprocessing retains
+the reconstructed tensors, energy, trace, contraction, symmetry, and SDP
+diagnostics without producing tens of thousands of individual element plots.
+With `CUMULANT=False`, `main.py` retains the historical elementwise workflow.
+The main entrypoint checks for `pysr` and `natsort` before starting the QP scan,
+so a missing regression environment fails immediately rather than after the
+electronic-structure calculation.
+
+### Quantum Package reference data
+
+The dedicated generator is the recommended way to create a QP dataset:
+
+```bash
+# Quantum Package's setup script exports QP_ROOT for this machine/user.
+source /path/to/quantum-package/quantum_package.rc
+python -B generate_quantum_package_data.py \
+  --molecule H2 \
+  --basis cc-pVDZ \
+  --points 100 \
+  --r-min 0.5 \
+  --r-max 5.0 \
+  --n-det-max 1000000 \
+  --pt2-max 1e-8 \
+  --qp-nic lo0
+```
+
+The same setup is used by `python main.py`.  SyNOF uses the portable default
+`~/Projects/qp2`, not a username-specific absolute path.  An explicit
+`--qp-root` takes precedence, followed by runtime `QP_ROOT` (or
+`QUANTUM_PACKAGE_ROOT`), then the portable default.
+
+This bridge was validated with QP git SHA
+`4580e75fb505c4a794794fac15ae3aecbb8a0bc2` and its native TREXIO RDM
+export. QP's program named `fci` is normally a selected-CI/CIPSI calculation,
+not automatically exact FCI. Consequently:
+
+- `*_energies.npy` stores `[E_SCF, E_CIPSI_variational]`. The exported RDM
+  belongs to the variational energy, not to `E+PT2`.
+- determinant count, PT2, convergence information, tensor conventions, and
+  validation residuals are saved in each `geometry_result.json`.
+- only `n_states=1` is supported because QP's native exported 2-RDM is
+  state-averaged.
+- finite selected-CI runs are not promised to be bitwise reproducible from the
+  PySR seed; the QP build and runtime are separate provenance.
+- mutual information is not exported yet. Full-index and delta-based workflows
+  work; MI-paired block workflows require that missing capability.
+
+The adapter converts QP's physicist-order spin-traced tensor to SyNOF order as
+`Gamma_synof[p,q,r,s] = Gamma_QP[p,r,q,s]`, retaining trace `N(N-1)`. Every
+geometry must pass symmetry, trace, contraction, MO-orthogonality, and RDM
+energy checks before the completion marker is written. Resume/conversion also
+checks the exact nuclei and coordinates, basis, electron counts, state count,
+determinant cap, and PT2 threshold before accepting existing QP output; the
+consistent QP git SHA is recorded in the dataset manifest.
+The manifest also records whether that checkout was dirty and hashes its Git
+status, so a resumed scan cannot silently switch to a different checkout state.
+
+For the compact H2 PNOF5-style baseline, fit one joint delta-routed
+`J/K/|L|` expression with uniform global MSE:
+
+```bash
+conda run -n synof python -B discover_jkl_delta_cumulant.py \
+  --molecule H2 \
+  --basis cc-pVDZ \
+  --backend quantum_package \
+  --weighting global_mse \
+  --model-selection accuracy \
+  --early-stop-loss 1e-9
+```
+
+This regression sees only `(n_p,n_q,h_p,h_q)` and the six primitive
+Kronecker deltas. J and K retain their signed cumulant targets; L is fitted as
+`|L|`, so this magnitude experiment deliberately does not report a signed
+energy functional.
 
 ## Threshold check
 
@@ -66,22 +150,26 @@ Arguments:
 
 ## Outputs
 
-Calculation folders are basis-aware. Change only `BASIS` in `config.py`; data
-generation, regression, index discovery, postprocessing, and plots all select
-the same folder automatically. A legacy `X_calculations/` folder is reused only
-when its generated jobs record the requested basis. Other bases use a separate
-folder, for example:
+Calculation folders are basis- and manifest-aware. Existing PySCF/FCI folders
+are not deleted or reused by QP. The new QP hierarchy is:
 
 ```text
-BASIS = "6-31G"       -> H2_calculations/                 # existing legacy data
-BASIS = "aug-cc-pVDZ" -> H2__basis_augccpvdz_calculations/
+H2_calculations/
+└── H2_basis_ccpvdz_calculations/
 ```
 
-The resolver does not delete, rename, or mix earlier calculation folders.
+The inner manifest records `backend: quantum_package`; no backend suffix is
+needed in the name. Historical flat PySCF folders and earlier
+`*_quantum_package_calculations` folders are left untouched. Nested dataset
+boundaries are excluded from recursive legacy scans so their tensors cannot be
+mixed.
 
 Per-geometry folders contain saved arrays such as:
 - `*_rdm2_no.npy`, `*_rdm1_no.npy`, `*_C_no.npy`, `*_occ_spin_summed.npy`
-- `*_energies.npy` (`[E_rhf, E_fci]`)
+- `*_energies.npy` (`[E_RHF,E_FCI]` for PySCF or
+  `[E_SCF,E_CIPSI_variational]` for QP)
+- QP datasets additionally save `*_integrals_no.npz` and
+  `geometry_result.json`
 
 Main outputs include:
 - `Yhat_tensor.npy`

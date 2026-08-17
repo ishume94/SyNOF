@@ -7,6 +7,7 @@ from .utils import (
     ensure_calculation_manifest,
     get_calculation_directory,
     get_calculation_name,
+    normalize_data_backend,
 )
 from .template import TEMPLATE, generate_atom_geometry
 from .config import POINTS, R_MIN, R_MAX, BASIS, MOLECULE, RDM2_SYM_TOL
@@ -28,13 +29,21 @@ def _geometry_data_present(molecule_folder):
     )
 
 
-def run_files_organized():
+def run_files_organized(backend=None):
+    selected_backend = normalize_data_backend(backend)
+    if selected_backend == "quantum_package":
+        # Delayed import keeps the historical PySCF generator lightweight and
+        # avoids a module cycle through the shared geometry definitions.
+        from .quantum_package import run_quantum_package_scan
+        return run_quantum_package_scan()
+
     mol_name = get_calculation_name(TEMPLATE)
     main_results_folder = get_calculation_directory(
-        TEMPLATE, molecule=MOLECULE, basis=BASIS
+        TEMPLATE, molecule=MOLECULE, basis=BASIS, backend="pyscf_fci"
     )
     ensure_calculation_manifest(
         main_results_folder, TEMPLATE, molecule=MOLECULE, basis=BASIS,
+        backend="pyscf_fci",
         extra={
             "points": int(POINTS),
             "r_min_angstrom": float(R_MIN),
