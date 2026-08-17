@@ -349,13 +349,22 @@ def ensure_calculation_manifest(
         mismatched = {
             key: {"recorded": manifest.get(key), "requested": value}
             for key, value in extra.items()
-            if manifest.get(key) != value
+            if not _manifest_setting_is_compatible(
+                key, manifest.get(key), value
+            )
         }
         if mismatched:
             raise ValueError(
                 f"calculation manifest '{path}' has incompatible run "
                 f"settings: {mismatched}"
             )
+        upgraded = _upgrade_manifest_provenance(manifest, extra)
+        if upgraded != manifest:
+            temporary = f"{path}.tmp"
+            with open(temporary, "w", encoding="utf-8") as handle:
+                json.dump(upgraded, handle, indent=2, sort_keys=True)
+                handle.write("\n")
+            os.replace(temporary, path)
         return path
 
     payload = {
@@ -369,6 +378,68 @@ def ensure_calculation_manifest(
         handle.write("\n")
     os.replace(temporary, path)
     return path
+
+
+def _manifest_setting_is_compatible(key, recorded, requested):
+    """Compare immutable settings while tolerating volatile provenance.
+
+    A Quantum Package checkout acquires generated and untracked files during
+    configuration, compilation, and ordinary calculations.  Consequently the
+    raw ``git status`` fingerprint can change without changing the QP source
+    revision used by the dataset.  The commit SHA is the stable solver
+    identity.  A hash of the tracked source diff, when available, protects
+    against two different patched QP sources at the same commit.  The raw
+    dirty-status fields remain recorded provenance, not compatibility keys.
+    """
+    if key != "quantum_package_checkout":
+        return recorded == requested
+    if not isinstance(recorded, dict) or not isinstance(requested, dict):
+        return recorded == requested
+    recorded_sha = recorded.get("git_sha")
+    requested_sha = requested.get("git_sha")
+    if not recorded_sha or not requested_sha:
+        return recorded == requested
+    if recorded_sha != requested_sha:
+        return False
+    recorded_diff = recorded.get("git_diff_sha256")
+    requested_diff = requested.get("git_diff_sha256")
+    if recorded_diff is not None and requested_diff is not None:
+        return recorded_diff == requested_diff
+    if recorded_diff is not None:
+        return False
+    # Schema-2 manifests created before tracked-source fingerprints existed
+    # can only be compared by commit.  A previously clean checkout must not
+    # silently become source-modified; an old dirty checkout did not record
+    # enough content to distinguish patches, so it is accepted once and then
+    # upgraded after this check.
+    if (
+            recorded.get("worktree_dirty") is False and
+            requested.get("tracked_worktree_dirty") is True):
+        return False
+    return True
+
+
+def _upgrade_manifest_provenance(manifest, requested_extra):
+    """Add a stable tracked-source hash to a compatible legacy manifest."""
+    recorded = manifest.get("quantum_package_checkout")
+    requested = requested_extra.get("quantum_package_checkout")
+    if not isinstance(recorded, dict) or not isinstance(requested, dict):
+        return manifest
+    tracked_diff = requested.get("git_diff_sha256")
+    if (
+            tracked_diff is None or
+            recorded.get("git_diff_sha256") is not None or
+            recorded.get("git_sha") != requested.get("git_sha")):
+        return manifest
+    upgraded = dict(manifest)
+    checkout = dict(recorded)
+    checkout["git_diff_sha256"] = tracked_diff
+    checkout["tracked_worktree_dirty"] = requested.get(
+        "tracked_worktree_dirty"
+    )
+    checkout["git_diff_sha256_backfilled"] = True
+    upgraded["quantum_package_checkout"] = checkout
+    return upgraded
 
 
 def _canonical_formula_name(name):

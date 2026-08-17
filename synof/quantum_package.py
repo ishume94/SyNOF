@@ -86,16 +86,31 @@ def _quantum_package_checkout_provenance(qp_root):
             ["git", "-C", os.fspath(qp_root), "status", "--porcelain"],
             check=True, capture_output=True, text=True,
         ).stdout
+        tracked_diff = subprocess.run(
+            [
+                "git", "-C", os.fspath(qp_root), "diff", "--binary",
+                "--no-ext-diff", "--no-textconv", "--no-renames",
+                "--submodule=diff", "--ignore-submodules=untracked",
+                "HEAD", "--", ".",
+            ],
+            check=True, capture_output=True,
+        ).stdout
     except (OSError, subprocess.CalledProcessError):
         return {
             "git_sha": None,
             "worktree_dirty": None,
             "git_status_sha256": None,
+            "git_diff_sha256": None,
+            "tracked_worktree_dirty": None,
         }
     return {
         "git_sha": sha,
         "worktree_dirty": bool(status.strip()),
         "git_status_sha256": hashlib.sha256(status.encode("utf-8")).hexdigest(),
+        # Unlike ``git status``, this excludes untracked build/output files
+        # while still identifying modifications to tracked QP source files.
+        "git_diff_sha256": hashlib.sha256(tracked_diff).hexdigest(),
+        "tracked_worktree_dirty": bool(tracked_diff),
     }
 
 
