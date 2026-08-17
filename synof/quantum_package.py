@@ -22,6 +22,7 @@ import hashlib
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 from dataclasses import dataclass
@@ -45,6 +46,7 @@ from synof.utils import (
 BACKEND = "quantum_package"
 TREXIO_2RDM_ORDER = "qp_physicist"
 SYNOF_2RDM_ORDER = "Gamma[p,q,r,s]=<a_p^+ a_r^+ a_s a_q>"
+QP_RAW_WORK_DIRECTORIES = ("mol.ezfio", "mol.h5")
 
 
 class QuantumPackageError(RuntimeError):
@@ -353,6 +355,136 @@ def _expected_atom_identity(atom_spec):
     charges = np.asarray([gto.charge(symbol) for symbol in symbols], dtype=int)
     coordinates_bohr = np.asarray(coordinates_angstrom) / float(param.BOHR)
     return charges, coordinates_bohr
+
+
+def _read_xyz_atom_identity(path):
+    """Read the exact, human-readable geometry retained by compact mode."""
+    path = Path(path)
+    lines = path.read_text(encoding="utf-8").splitlines()
+    if len(lines) < 2:
+        raise QuantumPackageError(f"invalid XYZ geometry file '{path}'")
+    try:
+        atom_count = int(lines[0].strip())
+    except ValueError as exc:
+        raise QuantumPackageError(
+            f"invalid atom count in XYZ geometry file '{path}'"
+        ) from exc
+    atom_lines = [line for line in lines[2:] if line.strip()]
+    if len(atom_lines) != atom_count:
+        raise QuantumPackageError(
+            f"XYZ geometry '{path}' contains {len(atom_lines)} atoms; "
+            f"expected {atom_count}"
+        )
+    return _expected_atom_identity("\n".join(atom_lines))
+
+
+def _validate_retained_xyz_identity(
+        geometry_directory, expected_atom_spec, coordinate_tolerance=1e-7):
+    expected_charges, expected_coordinates = _expected_atom_identity(
+        expected_atom_spec
+    )
+    xyz_charges, xyz_coordinates = _read_xyz_atom_identity(
+        Path(geometry_directory) / "geometry.xyz"
+    )
+    if (not np.array_equal(xyz_charges, expected_charges) or
+            xyz_coordinates.shape != expected_coordinates.shape):
+        raise QuantumPackageError(
+            "retained XYZ nuclei do not match the requested geometry"
+        )
+    coordinate_error = float(np.max(np.abs(
+        xyz_coordinates - expected_coordinates
+    )))
+    if coordinate_error > float(coordinate_tolerance):
+        raise QuantumPackageError(
+            "retained XYZ coordinates do not match the requested geometry: "
+            f"max error {coordinate_error:.3e} Bohr"
+        )
+    return expected_charges, expected_coordinates
+
+
+def _validate_recorded_source_identity(
+        geometry_directory, mol, payload, expected_atom_spec, expected_basis,
+        charge, multiplicity, n_states, n_det_max, pt2_max,
+        coordinate_tolerance=1e-7):
+    """Validate a compact geometry after its raw QP database was removed.
+
+    The source identity was written only after the live EZFIO/TREXIO data had
+    passed the stricter validation in
+    :func:`_validate_quantum_package_source_identity`.  Compact resume checks
+    that immutable record, the retained exact XYZ input, and the Molden atom
+    identities against the requested calculation.
+    """
+    geometry_directory = Path(geometry_directory)
+    source_identity = payload.get("source_identity")
+    if not isinstance(source_identity, dict):
+        raise QuantumPackageError(
+            "compact Quantum Package result has no validated source identity"
+        )
+
+    expected_charges, expected_coordinates = _validate_retained_xyz_identity(
+        geometry_directory, expected_atom_spec, coordinate_tolerance
+    )
+
+    actual_charges = np.asarray(mol.atom_charges(), dtype=int)
+    if not np.array_equal(actual_charges, expected_charges):
+        raise QuantumPackageError(
+            "retained Molden nuclei do not match the requested geometry"
+        )
+
+    expected_basis_key = normalize_basis_name(
+        Path(expected_basis).stem
+        if os.path.isfile(os.fspath(expected_basis)) else str(expected_basis)
+    )
+    electron_number = int(np.sum(expected_charges)) - int(charge)
+    spin = int(multiplicity) - 1
+    if electron_number < 0 or spin < 0 or (electron_number + spin) % 2:
+        raise ValueError(
+            "charge/multiplicity are incompatible with the requested nuclei"
+        )
+    expected_alpha = (electron_number + spin) // 2
+    expected_beta = electron_number - expected_alpha
+    expected = {
+        "basis_normalized": expected_basis_key,
+        "charge": int(charge),
+        "multiplicity": int(multiplicity),
+        "electron_alpha": expected_alpha,
+        "electron_beta": expected_beta,
+        "n_states": int(n_states),
+        "n_det_max": int(n_det_max),
+        "nuclear_charges": expected_charges.tolist(),
+    }
+    mismatches = {
+        name: {"recorded": source_identity.get(name), "requested": value}
+        for name, value in expected.items()
+        if source_identity.get(name) != value
+    }
+    recorded_pt2 = source_identity.get("pt2_max_hartree")
+    if recorded_pt2 is None or not np.isclose(
+            float(recorded_pt2), float(pt2_max), rtol=1e-12, atol=0.0):
+        mismatches["pt2_max_hartree"] = {
+            "recorded": recorded_pt2,
+            "requested": float(pt2_max),
+        }
+    recorded_coordinate_error = source_identity.get(
+        "coordinate_max_abs_error_bohr"
+    )
+    if (recorded_coordinate_error is None or
+            float(recorded_coordinate_error) > float(coordinate_tolerance)):
+        mismatches["coordinate_max_abs_error_bohr"] = {
+            "recorded": recorded_coordinate_error,
+            "maximum_allowed": float(coordinate_tolerance),
+        }
+    if mismatches:
+        raise QuantumPackageError(
+            "compact Quantum Package source identity does not match the "
+            f"requested run: {mismatches}"
+        )
+
+    # Molden coordinates are deliberately lower precision than the QP input.
+    # Restore the exact retained XYZ coordinates before AO-overlap checks and
+    # before this geometry becomes the previous state for NO tracking.
+    mol = mol.set_geom_(expected_coordinates, unit="Bohr", inplace=False)
+    return mol, dict(source_identity)
 
 
 def _validate_quantum_package_source_identity(
@@ -682,6 +814,118 @@ def _atomic_json(path, payload):
     os.replace(temporary, path)
 
 
+def _raw_work_directory_state(geometry_directory):
+    geometry_directory = Path(geometry_directory)
+    return {
+        name: (geometry_directory / name).exists()
+        for name in QP_RAW_WORK_DIRECTORIES
+    }
+
+
+def _apply_quantum_package_storage_policy(
+        geometry_directory, payload, retain_raw_workfiles):
+    """Keep or remove only the explicitly named raw QP work directories.
+
+    The completion marker and every canonical artifact already exist when this
+    function is called.  A ``pending`` marker makes an interrupted cleanup
+    distinguishable from an unrelated partial QP calculation.
+    """
+    geometry_directory = Path(geometry_directory).resolve()
+    result_path = geometry_directory / "geometry_result.json"
+    updated = dict(payload)
+    if retain_raw_workfiles:
+        if _compact_storage_was_requested(payload):
+            # A completed compact geometry cannot regrow the discarded QP
+            # databases.  Finish any interrupted prior cleanup and keep its
+            # truthful compact marker; retain mode still applies to newly
+            # calculated geometries.
+            return _apply_quantum_package_storage_policy(
+                geometry_directory, payload, False
+            )
+        raw_state = _raw_work_directory_state(geometry_directory)
+        if not all(raw_state.values()):
+            missing = [name for name, exists in raw_state.items() if not exists]
+            raise QuantumPackageError(
+                "raw QP workfiles were already compacted and cannot be "
+                f"recreated from the canonical tensors: {missing}"
+            )
+        updated["storage_policy"] = {
+            "mode": "full_qp_workfiles",
+            "cleanup_status": "not_requested",
+            "raw_work_directories": list(QP_RAW_WORK_DIRECTORIES),
+            "raw_work_directories_retained": True,
+        }
+        _atomic_json(result_path, updated)
+        return updated
+
+    required_resume_files = (
+        "geometry.xyz", "mol.ezfio.mol", "scf.out", "fci.out",
+    )
+    for name in required_resume_files:
+        path = geometry_directory / name
+        if (path.is_symlink() or not path.is_file() or
+                path.stat().st_size == 0):
+            raise QuantumPackageError(
+                "cannot compact QP output because the retained resume "
+                f"artifact is missing, empty, or linked: '{path}'"
+            )
+    _read_xyz_atom_identity(geometry_directory / "geometry.xyz")
+
+    previous_policy = payload.get("storage_policy", {})
+    previously_removed = (
+        list(previous_policy.get("removed_work_directories", []))
+        if isinstance(previous_policy, dict) else []
+    )
+    for name in QP_RAW_WORK_DIRECTORIES:
+        target = geometry_directory / name
+        if target.is_symlink():
+            raise QuantumPackageError(
+                f"refusing to remove linked QP work directory '{target}'"
+            )
+        if target.exists() and (
+                not target.is_dir()
+                or target.parent.resolve() != geometry_directory):
+            raise QuantumPackageError(
+                f"unexpected QP work path; refusing cleanup of '{target}'"
+            )
+
+    updated["storage_policy"] = {
+        "mode": "canonical_compact",
+        "cleanup_status": "pending",
+        "raw_work_directories": list(QP_RAW_WORK_DIRECTORIES),
+        "raw_work_directories_retained": False,
+    }
+    _atomic_json(result_path, updated)
+
+    removed = []
+    for name in QP_RAW_WORK_DIRECTORIES:
+        target = geometry_directory / name
+        if not target.exists():
+            continue
+        shutil.rmtree(target)
+        if name not in removed:
+            removed.append(name)
+
+    updated["storage_policy"] = {
+        **updated["storage_policy"],
+        "cleanup_status": "complete",
+        "removed_work_directories": list(dict.fromkeys(
+            previously_removed + removed
+        )),
+    }
+    _atomic_json(result_path, updated)
+    return updated
+
+
+def _compact_storage_was_requested(payload):
+    policy = payload.get("storage_policy", {})
+    return (
+        isinstance(policy, dict)
+        and policy.get("mode") == "canonical_compact"
+        and policy.get("cleanup_status") in {"pending", "complete"}
+    )
+
+
 def _consistent_quantum_package_sha(current_sha, payload):
     observed = payload.get("energies", {}).get("quantum_package_git_sha")
     if observed is None:
@@ -721,19 +965,40 @@ def _validate_completed_quantum_package_geometry(
     ezfio_directory = geometry_directory / "mol.ezfio"
     molden_path = geometry_directory / "mol.ezfio.mol"
     mol, C_mo = _load_molden_orbitals(molden_path)
-    coordinates_bohr = _read_trexio_nuclear_coordinates(
-        trexio_directory, ezfio_directory
-    )
-    if coordinates_bohr.shape != (mol.natm, 3):
-        raise QuantumPackageError(
-            f"TREXIO geometry has shape {coordinates_bohr.shape}; expected "
-            f"({mol.natm}, 3) from the Molden basis"
+    raw_state = _raw_work_directory_state(geometry_directory)
+    if _compact_storage_was_requested(payload):
+        # A killed cleanup can leave both directory names present while one
+        # database is already incomplete.  Once a validated compact intent is
+        # recorded, the canonical artifacts are authoritative for resume.
+        mol, source_identity = _validate_recorded_source_identity(
+            geometry_directory, mol, payload, expected_atom_spec,
+            expected_basis, charge, multiplicity, n_states, n_det_max,
+            pt2_max,
         )
-    mol = mol.set_geom_(coordinates_bohr, unit="Bohr", inplace=False)
-    source_identity = _validate_quantum_package_source_identity(
-        geometry_directory, mol, coordinates_bohr, expected_atom_spec,
-        expected_basis, charge, multiplicity, n_states, n_det_max, pt2_max,
-    )
+    elif all(raw_state.values()):
+        coordinates_bohr = _read_trexio_nuclear_coordinates(
+            trexio_directory, ezfio_directory
+        )
+        if coordinates_bohr.shape != (mol.natm, 3):
+            raise QuantumPackageError(
+                f"TREXIO geometry has shape {coordinates_bohr.shape}; "
+                f"expected ({mol.natm}, 3) from the Molden basis"
+            )
+        mol = mol.set_geom_(coordinates_bohr, unit="Bohr", inplace=False)
+        source_identity = _validate_quantum_package_source_identity(
+            geometry_directory, mol, coordinates_bohr, expected_atom_spec,
+            expected_basis, charge, multiplicity, n_states, n_det_max,
+            pt2_max,
+        )
+        _validate_retained_xyz_identity(
+            geometry_directory, expected_atom_spec
+        )
+    else:
+        missing = [name for name, exists in raw_state.items() if not exists]
+        raise QuantumPackageError(
+            "completed Quantum Package geometry is missing raw solver data "
+            f"without a compact-storage marker: {missing}"
+        )
 
     prefix = geometry_directory / dataset_name
     paths = {
@@ -1108,7 +1373,7 @@ def run_quantum_package_scan(
         molecule=None, basis=None, points=None, r_min=None, r_max=None,
         qp_root=None, n_det_max=None, pt2_max=None, charge=None,
         multiplicity=None, n_states=None, qp_nic=None, execute=True,
-        parent=None):
+        parent=None, retain_raw_workfiles=None):
     """Generate or prepare a manifest-identified Quantum Package scan."""
     molecule = cfg.MOLECULE if molecule is None else str(molecule)
     basis = cfg.BASIS if basis is None else str(basis)
@@ -1139,6 +1404,10 @@ def run_quantum_package_scan(
     )
     rdm_tolerance = float(getattr(cfg, "QP_RDM_TOL", 1e-8))
     energy_tolerance = float(getattr(cfg, "QP_ENERGY_TOL", 1e-6))
+    retain_raw_workfiles = (
+        bool(getattr(cfg, "QP_RETAIN_RAW_WORKFILES", False))
+        if retain_raw_workfiles is None else bool(retain_raw_workfiles)
+    )
 
     if n_states != 1:
         raise ValueError(
@@ -1155,7 +1424,7 @@ def run_quantum_package_scan(
         TEMPLATE, molecule=molecule, basis=basis, backend=BACKEND,
         parent=parent, for_write=True,
     ))
-    ensure_calculation_manifest(
+    manifest_path = ensure_calculation_manifest(
         output_directory, TEMPLATE, molecule=molecule, basis=basis,
         backend=BACKEND,
         extra={
@@ -1180,10 +1449,19 @@ def run_quantum_package_scan(
     print(f"  geometries: {points} ({r_min} to {r_max} Angstrom)")
     print(f"  QP root: {qp_root}")
     print(f"  variational controls: n_det_max={n_det_max}, pt2_max={pt2_max}")
+    print(
+        "  storage: "
+        + ("retain raw EZFIO/TREXIO work directories"
+           if retain_raw_workfiles
+           else "compact canonical artifacts after validation")
+    )
     print(f"  output: {output_directory}")
 
     previous = None
-    dataset_solver_sha = None
+    manifest_payload = json.loads(
+        Path(manifest_path).read_text(encoding="utf-8")
+    )
+    dataset_solver_sha = manifest_payload.get("quantum_package_git_sha")
     prepared = 0
     completed = 0
     for geometry_index, R in enumerate(np.linspace(r_min, r_max, points), 1):
@@ -1216,6 +1494,10 @@ def run_quantum_package_scan(
             dataset_solver_sha = _consistent_quantum_package_sha(
                 dataset_solver_sha, payload
             )
+            if execute:
+                payload = _apply_quantum_package_storage_policy(
+                    geometry_directory, payload, retain_raw_workfiles
+                )
             print(f"[{geometry_index}/{points}] existing validated geometry: R={R:.6f}")
             completed += 1
             continue
@@ -1266,6 +1548,9 @@ def run_quantum_package_scan(
             dataset_solver_sha = _consistent_quantum_package_sha(
                 dataset_solver_sha, payload
             )
+            payload = _apply_quantum_package_storage_policy(
+                geometry_directory, payload, retain_raw_workfiles
+            )
             print(
                 f"  saved {payload['energies']['method_label']}: "
                 f"E={payload['energies']['variational_energy_hartree']:.12f}, "
@@ -1307,6 +1592,9 @@ def run_quantum_package_scan(
         )
         dataset_solver_sha = _consistent_quantum_package_sha(
             dataset_solver_sha, payload
+        )
+        payload = _apply_quantum_package_storage_policy(
+            geometry_directory, payload, retain_raw_workfiles
         )
         print(
             f"  saved {payload['energies']['method_label']}: "

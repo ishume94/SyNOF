@@ -84,6 +84,19 @@ The same setup is used by `python main.py`.  SyNOF uses the portable default
 `--qp-root` takes precedence, followed by runtime `QP_ROOT` (or
 `QUANTUM_PACKAGE_ROOT`), then the portable default.
 
+By default, `QP_RETAIN_RAW_WORKFILES=False` keeps each completed geometry in
+canonical compact form. Quantum Package still creates `mol.ezfio/` and
+`mol.h5/` while solving; SyNOF removes exactly those two raw work directories
+only after the RDM, symmetry, contraction, orbital, and energy validations
+have passed. The canonical arrays, NO integrals, `geometry_result.json`, exact
+XYZ, Molden orbitals, and SCF/CIPSI logs remain, so `main.py` can validate and
+reuse the compact dataset. Use either
+`QP_RETAIN_RAW_WORKFILES=True` in `config.py` or
+`generate_quantum_package_data.py --retain-raw-workfiles` when the EZFIO
+determinant database must remain available for QP-level continuation or
+re-export. Deleted raw work directories cannot be reconstructed from the
+canonical tensors without rerunning QP.
+
 This bridge was validated with QP git SHA
 `4580e75fb505c4a794794fac15ae3aecbb8a0bc2` and its native TREXIO RDM
 export. QP's program named `fci` is normally a selected-CI/CIPSI calculation,

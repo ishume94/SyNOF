@@ -30,6 +30,11 @@ QP_NIC = os.environ.get(
 )
 QP_RDM_TOL = 1e-8
 QP_ENERGY_TOL = 1e-6
+# Quantum Package needs its EZFIO/TREXIO directories while it is running, but
+# SyNOF no longer needs them after the canonical arrays and energy have passed
+# all validation checks.  False keeps a compact, portable dataset; True keeps
+# the raw QP work directories for solver-level debugging/restarts.
+QP_RETAIN_RAW_WORKFILES = False
 
 # Geometry selection
 # Supported values for MOLECULE:

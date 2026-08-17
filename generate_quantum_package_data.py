@@ -37,6 +37,17 @@ def main():
         "--prepare-only", action="store_true",
         help="write XYZ/job scripts and manifest without executing QP",
     )
+    storage = parser.add_mutually_exclusive_group()
+    storage.add_argument(
+        "--retain-raw-workfiles", dest="retain_raw_workfiles",
+        action="store_true",
+        help="keep mol.ezfio/ and mol.h5/ after canonical validation",
+    )
+    storage.add_argument(
+        "--compact", dest="retain_raw_workfiles", action="store_false",
+        help="remove mol.ezfio/ and mol.h5/ after canonical validation",
+    )
+    parser.set_defaults(retain_raw_workfiles=None)
     args = parser.parse_args()
     run_quantum_package_scan(
         molecule=args.molecule,
@@ -51,9 +62,9 @@ def main():
         multiplicity=args.multiplicity,
         qp_nic=args.qp_nic,
         execute=not args.prepare_only,
+        retain_raw_workfiles=args.retain_raw_workfiles,
     )
 
 
 if __name__ == "__main__":
     main()
-
