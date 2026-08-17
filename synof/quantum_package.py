@@ -23,6 +23,7 @@ import os
 import re
 import shlex
 import subprocess
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -1131,7 +1132,11 @@ def run_quantum_package_scan(
         getattr(cfg, "QP_N_STATES", 1)
         if n_states is None else int(n_states)
     )
-    qp_nic = getattr(cfg, "QP_NIC", "lo0") if qp_nic is None else qp_nic
+    default_qp_nic = "lo" if sys.platform.startswith("linux") else "lo0"
+    qp_nic = (
+        getattr(cfg, "QP_NIC", default_qp_nic)
+        if qp_nic is None else qp_nic
+    )
     rdm_tolerance = float(getattr(cfg, "QP_RDM_TOL", 1e-8))
     energy_tolerance = float(getattr(cfg, "QP_ENERGY_TOL", 1e-6))
 

@@ -1,5 +1,6 @@
 # All configuration parameters
 import os
+import sys
 
 
 POINTS = 100
@@ -23,7 +24,10 @@ QP_PT2_MAX = 1e-8
 QP_CHARGE = 0
 QP_MULTIPLICITY = 1
 QP_N_STATES = 1
-QP_NIC = os.environ.get("QP_NIC", "lo0")
+# Linux names its loopback interface ``lo``; macOS uses ``lo0``.
+QP_NIC = os.environ.get(
+    "QP_NIC", "lo" if sys.platform.startswith("linux") else "lo0"
+)
 QP_RDM_TOL = 1e-8
 QP_ENERGY_TOL = 1e-6
 
