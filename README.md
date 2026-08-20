@@ -82,7 +82,9 @@ python -B generate_quantum_package_data.py \
 The same setup is used by `python main.py`.  SyNOF uses the portable default
 `~/Projects/qp2`, not a username-specific absolute path.  An explicit
 `--qp-root` takes precedence, followed by runtime `QP_ROOT` (or
-`QUANTUM_PACKAGE_ROOT`), then the portable default.
+`QUANTUM_PACKAGE_ROOT`). Without an explicit setting, cluster installations
+are discovered at `$SCRATCH/qp2` or `/scratch/$USER/qp2` before falling back
+to `~/Projects/qp2`.
 
 By default, `QP_RETAIN_RAW_WORKFILES=False` keeps each completed geometry in
 canonical compact form. Quantum Package still creates `mol.ezfio/` and

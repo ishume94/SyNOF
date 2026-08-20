@@ -54,27 +54,52 @@ class QuantumPackageError(RuntimeError):
 
 
 def _resolve_quantum_package_root(qp_root=None):
-    """Resolve a portable QP checkout with explicit-over-environment priority."""
-    if qp_root is None:
-        qp_root = (
-            os.environ.get("QP_ROOT")
-            or os.environ.get("QUANTUM_PACKAGE_ROOT")
-            or getattr(cfg, "QUANTUM_PACKAGE_ROOT", None)
-        )
-    if qp_root is None or not str(qp_root).strip():
-        raise FileNotFoundError(
-            "Quantum Package environment not found. Source "
-            "'/path/to/quantum-package/quantum_package.rc', set QP_ROOT, "
-            "or pass --qp-root explicitly."
-        )
-    resolved = Path(qp_root).expanduser().resolve()
-    if not (resolved / "quantum_package.rc").is_file():
-        raise FileNotFoundError(
-            f"Quantum Package root {resolved} does not contain "
-            "quantum_package.rc. Source the correct quantum_package.rc, set "
-            "QP_ROOT, or pass --qp-root explicitly."
-        )
-    return resolved
+    """Resolve a portable QP checkout with explicit-over-automatic priority."""
+    explicit_sources = (
+        ("explicit --qp-root", qp_root),
+        ("QP_ROOT", os.environ.get("QP_ROOT")),
+        ("QUANTUM_PACKAGE_ROOT", os.environ.get("QUANTUM_PACKAGE_ROOT")),
+    )
+    for source, value in explicit_sources:
+        if value is None or not str(value).strip():
+            continue
+        resolved = Path(value).expanduser().resolve()
+        if not (resolved / "quantum_package.rc").is_file():
+            raise FileNotFoundError(
+                f"Quantum Package root from {source}, {resolved}, does not "
+                "contain quantum_package.rc. Source the correct "
+                "quantum_package.rc or update that setting."
+            )
+        return resolved
+
+    automatic_candidates = []
+    scratch = os.environ.get("SCRATCH")
+    if scratch and str(scratch).strip():
+        automatic_candidates.append(Path(scratch).expanduser() / "qp2")
+    user = os.environ.get("USER")
+    if user and str(user).strip():
+        automatic_candidates.append(Path("/scratch") / str(user) / "qp2")
+    configured = getattr(cfg, "QUANTUM_PACKAGE_ROOT", None)
+    if configured is not None and str(configured).strip():
+        automatic_candidates.append(Path(configured).expanduser())
+    automatic_candidates.append(Path.home() / "Projects" / "qp2")
+
+    checked = []
+    for candidate in automatic_candidates:
+        resolved = candidate.resolve()
+        if resolved in checked:
+            continue
+        checked.append(resolved)
+        if (resolved / "quantum_package.rc").is_file():
+            return resolved
+
+    checked_text = ", ".join(os.fspath(path) for path in checked)
+    raise FileNotFoundError(
+        "Quantum Package environment not found. Source "
+        "'/path/to/quantum-package/quantum_package.rc', set QP_ROOT, or "
+        "pass --qp-root explicitly. Automatic locations checked: "
+        f"{checked_text or '<none>'}."
+    )
 
 
 def _quantum_package_checkout_provenance(qp_root):

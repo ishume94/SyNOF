@@ -15,9 +15,8 @@ CUMULANT = True
 # Electronic-structure data backend. Existing PySCF-FCI folders are preserved.
 DATA_BACKEND = "quantum_package"
 
-# Portable per-user default: /Users/<user>/Projects/qp2 on macOS and
-# /home/<user>/Projects/qp2 on Linux.  A runtime QP_ROOT environment variable
-# still takes precedence when Quantum Package is installed somewhere else.
+# Portable workstation fallback.  The resolver first honors QP_ROOT, then
+# automatically checks $SCRATCH/qp2 and /scratch/$USER/qp2 on a cluster.
 QUANTUM_PACKAGE_ROOT = os.path.expanduser("~/Projects/qp2")
 QP_N_DET_MAX = 1_000_000
 QP_PT2_MAX = 1e-8
