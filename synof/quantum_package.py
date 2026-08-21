@@ -40,6 +40,7 @@ from synof.utils import (
     get_calculation_directory,
     get_calculation_name,
     normalize_basis_name,
+    walk_calculation_dataset,
 )
 
 
@@ -140,6 +141,122 @@ def _quantum_package_checkout_provenance(qp_root):
         "git_diff_sha256": hashlib.sha256(tracked_diff).hexdigest(),
         "tracked_worktree_dirty": bool(tracked_diff),
     }
+
+
+def _quantum_package_runtime_preflight(qp_root):
+    """Check the QP runtime used by the generated driver without modifying it.
+
+    Configuration alone does not guarantee that the OCaml helpers and QP
+    programs were built, registered, or can find the compiler/BLAS libraries
+    which were loaded at build time.  Run these checks in the same Bash process
+    that sources ``quantum_package.rc`` so its PATH and library paths apply.
+    """
+    qp_root = Path(qp_root).resolve()
+    script = r'''
+selected_root=$1
+source "${selected_root}/quantum_package.rc" >/dev/null 2>&1 || {
+  printf 'environment: failed to source %s/quantum_package.rc\n' \
+    "${selected_root}" >&2
+  exit 1
+}
+if [[ "$(cd "${QP_ROOT}" 2>/dev/null && pwd -P)" != \
+      "$(cd "${selected_root}" 2>/dev/null && pwd -P)" ]]; then
+  printf 'environment: quantum_package.rc selected QP_ROOT=%s, expected %s\n' \
+    "${QP_ROOT:-<unset>}" "${selected_root}" >&2
+  exit 1
+fi
+
+failed=0
+for command_name in qp ezfio qp_create_ezfio qp_run qp_set_mo_class qp_edit \
+    qp_stop; do
+  if ! command -v "${command_name}" >/dev/null 2>&1; then
+    printf 'missing command: %s\n' "${command_name}" >&2
+    failed=1
+  fi
+done
+
+registry="${selected_root}/data/executables"
+if [[ ! -f "${registry}" ]]; then
+  printf 'missing QP executable registry: %s\n' "${registry}" >&2
+  failed=1
+fi
+
+binaries=()
+for specification in \
+    'scf:src/hartree_fock/scf' \
+    'fci:src/fci/fci' \
+    'molden:src/tools/molden' \
+    'export_trexio:src/trexio/export_trexio'; do
+  program=${specification%%:*}
+  relative_path=${specification#*:}
+  program_path="${selected_root}/${relative_path}"
+  if [[ ! -x "${program_path}" ]]; then
+    printf 'missing executable: %s (%s)\n' "${program}" "${program_path}" >&2
+    failed=1
+    continue
+  fi
+  binaries+=("${program_path}")
+  if [[ -f "${registry}" ]] && \
+      ! awk -v name="${program}" '$1 == name { found=1 } END { exit !found }' \
+        "${registry}"; then
+    printf 'unregistered QP executable: %s in %s\n' \
+      "${program}" "${registry}" >&2
+    failed=1
+  fi
+done
+
+for helper in qp_create_ezfio qp_run qp_set_mo_class qp_edit qp_stop; do
+  helper_path=$(command -v "${helper}" 2>/dev/null || true)
+  if [[ -n "${helper_path}" && -f "${helper_path}" ]]; then
+    if [[ ! -x "${helper_path}" ]]; then
+      printf 'helper is not executable: %s (%s)\n' \
+        "${helper}" "${helper_path}" >&2
+      failed=1
+    else
+      binaries+=("${helper_path}")
+      if [[ "${helper}" != qp_stop ]]; then
+        "${helper_path}" --help >/dev/null 2>&1
+        helper_status=$?
+        if [[ ${helper_status} -eq 126 || ${helper_status} -eq 127 ]]; then
+          printf 'helper cannot be launched: %s (%s), status %s\n' \
+            "${helper}" "${helper_path}" "${helper_status}" >&2
+          failed=1
+        fi
+      fi
+    fi
+  fi
+done
+
+if command -v ldd >/dev/null 2>&1; then
+  for binary in "${binaries[@]}"; do
+    linker_output=$(ldd "${binary}" 2>&1 || true)
+    missing_libraries=$(printf '%s\n' "${linker_output}" | \
+      awk '/=> not found/ { print $1 }')
+    if [[ -n "${missing_libraries}" ]]; then
+      printf 'runtime linker failure: %s is missing: %s\n' \
+        "${binary}" "$(printf '%s' "${missing_libraries}" | tr '\n' ' ')" >&2
+      failed=1
+    fi
+  done
+fi
+exit "${failed}"
+'''
+    completed = subprocess.run(
+        ["bash", "-c", script, "synof-qp-preflight", os.fspath(qp_root)],
+        text=True, capture_output=True,
+    )
+    if completed.returncode:
+        details = "\n".join(
+            part.strip() for part in (completed.stdout, completed.stderr)
+            if part.strip()
+        )
+        raise QuantumPackageError(
+            "Quantum Package runtime preflight failed before launching any "
+            "geometry. " + (details or "No diagnostic output was produced.")
+            + " Load the same compiler/BLAS modules used to build QP, source "
+            "quantum_package.rc, and finish building the listed helpers and "
+            "programs."
+        )
 
 
 @dataclass
@@ -427,6 +544,15 @@ def _validate_retained_xyz_identity(
     return expected_charges, expected_coordinates
 
 
+def _set_molecule_geometry_bohr(mol, coordinates_bohr):
+    """Replace coordinates already expressed in Bohr without unit warnings."""
+    # PySCF stores molecular coordinates internally in Bohr.  Molden loading
+    # leaves the input-unit label as Angstrom, so changing that metadata before
+    # an explicit-Bohr replacement suppresses a misleading conversion warning.
+    mol.unit = "Bohr"
+    return mol.set_geom_(coordinates_bohr, unit="Bohr", inplace=False)
+
+
 def _validate_recorded_source_identity(
         geometry_directory, mol, payload, expected_atom_spec, expected_basis,
         charge, multiplicity, n_states, n_det_max, pt2_max,
@@ -508,7 +634,7 @@ def _validate_recorded_source_identity(
     # Molden coordinates are deliberately lower precision than the QP input.
     # Restore the exact retained XYZ coordinates before AO-overlap checks and
     # before this geometry becomes the previous state for NO tracking.
-    mol = mol.set_geom_(expected_coordinates, unit="Bohr", inplace=False)
+    mol = _set_molecule_geometry_bohr(mol, expected_coordinates)
     return mol, dict(source_identity)
 
 
@@ -983,7 +1109,7 @@ def _record_dataset_solver_build(output_directory, quantum_package_git_sha):
 def _validate_completed_quantum_package_geometry(
         geometry_directory, dataset_name, R, payload, expected_atom_spec,
         expected_basis, charge, multiplicity, n_states, n_det_max, pt2_max,
-        rdm_tolerance, energy_tolerance):
+        rdm_tolerance, energy_tolerance, *, write_refreshed_payload=True):
     """Revalidate a completion marker instead of trusting filenames alone."""
     geometry_directory = Path(geometry_directory)
     trexio_directory = geometry_directory / "mol.h5"
@@ -991,10 +1117,23 @@ def _validate_completed_quantum_package_geometry(
     molden_path = geometry_directory / "mol.ezfio.mol"
     mol, C_mo = _load_molden_orbitals(molden_path)
     raw_state = _raw_work_directory_state(geometry_directory)
-    if _compact_storage_was_requested(payload):
+    compact_storage = _compact_storage_was_requested(payload)
+    recorded_orthonormality_error = None
+    if compact_storage:
         # A killed cleanup can leave both directory names present while one
         # database is already incomplete.  Once a validated compact intent is
         # recorded, the canonical artifacts are authoritative for resume.
+        recorded_orthonormality_error = payload.get(
+            "mo_orthonormality_max_abs_error"
+        )
+        if (recorded_orthonormality_error is None or
+                not np.isfinite(recorded_orthonormality_error) or
+                float(recorded_orthonormality_error) < 0.0 or
+                float(recorded_orthonormality_error) > float(rdm_tolerance)):
+            raise QuantumPackageError(
+                "compact QP data lack a strict pre-cleanup natural-orbital "
+                "orthonormality validation"
+            )
         mol, source_identity = _validate_recorded_source_identity(
             geometry_directory, mol, payload, expected_atom_spec,
             expected_basis, charge, multiplicity, n_states, n_det_max,
@@ -1009,7 +1148,7 @@ def _validate_completed_quantum_package_geometry(
                 f"TREXIO geometry has shape {coordinates_bohr.shape}; "
                 f"expected ({mol.natm}, 3) from the Molden basis"
             )
-        mol = mol.set_geom_(coordinates_bohr, unit="Bohr", inplace=False)
+        mol = _set_molecule_geometry_bohr(mol, coordinates_bohr)
         source_identity = _validate_quantum_package_source_identity(
             geometry_directory, mol, coordinates_bohr, expected_atom_spec,
             expected_basis, charge, multiplicity, n_states, n_det_max,
@@ -1095,10 +1234,19 @@ def _validate_completed_quantum_package_geometry(
     orthonormality_error = float(np.max(np.abs(
         C_no.T @ overlap @ C_no - np.eye(norb)
     )))
-    if orthonormality_error > float(rdm_tolerance):
+    # Compact datasets reconstruct the AO metric from rounded Molden/XYZ text
+    # after the exact TREXIO coordinates have been removed.  The strict value
+    # measured before cleanup remains mandatory above; 1e-7 only bounds this
+    # text round-trip and does not relax any RDM validation.
+    orthonormality_tolerance = (
+        max(float(rdm_tolerance), 1e-7)
+        if compact_storage else float(rdm_tolerance)
+    )
+    if orthonormality_error > orthonormality_tolerance:
         raise QuantumPackageError(
             "completed natural orbitals are not orthonormal: "
-            f"{orthonormality_error:.3e}"
+            f"{orthonormality_error:.3e} > "
+            f"{orthonormality_tolerance:.3e}"
         )
     with np.load(paths["integrals"]) as integrals:
         required = {"E_nuc", "h1_no", "eri_no"}
@@ -1134,17 +1282,121 @@ def _validate_completed_quantum_package_geometry(
         )
 
     refreshed_payload = dict(payload)
-    refreshed_payload.update({
+    refreshed_fields = {
         "energies": parsed_energies,
         "source_identity": source_identity,
         "natural_orbital_validation": no_stats,
-        "mo_orthonormality_max_abs_error": orthonormality_error,
         "rdm_reconstructed_energy_hartree": reconstructed_energy,
         "rdm_energy_max_abs_error_hartree": energy_error,
-    })
-    if refreshed_payload != payload:
+    }
+    if compact_storage:
+        refreshed_fields.update({
+            "mo_orthonormality_max_abs_error": float(
+                recorded_orthonormality_error
+            ),
+            "compact_roundtrip_mo_orthonormality_max_abs_error": (
+                orthonormality_error
+            ),
+        })
+    else:
+        refreshed_fields["mo_orthonormality_max_abs_error"] = (
+            orthonormality_error
+        )
+    refreshed_payload.update(refreshed_fields)
+    if write_refreshed_payload and refreshed_payload != payload:
         _atomic_json(geometry_directory / "geometry_result.json", refreshed_payload)
     return NaturalOrbitalState(mol=mol, C_no=C_no), refreshed_payload
+
+
+def _validate_complete_quantum_package_dataset_for_reuse(
+        output_directory, dataset_name, molecule, basis, points, r_min,
+        r_max, charge, multiplicity, n_states, n_det_max, pt2_max,
+        rdm_tolerance, energy_tolerance):
+    """Validate a complete foreign-checkout dataset without changing it.
+
+    The current QP checkout is execution provenance.  It is irrelevant when
+    every requested geometry already has validated canonical tensors, but a
+    partial scan must never be continued with a different patched solver.
+    """
+    output_directory = Path(output_directory)
+    manifest_path = output_directory / "calculation_dataset.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    checkout = manifest.get("quantum_package_checkout")
+    checkout_sha = (
+        checkout.get("git_sha") if isinstance(checkout, dict) else None
+    )
+    dataset_sha = manifest.get("quantum_package_git_sha")
+    if not checkout_sha or not dataset_sha or checkout_sha != dataset_sha:
+        raise QuantumPackageError(
+            "a read-only QP dataset reuse requires matching nonempty producer "
+            "commit identifiers in quantum_package_checkout and "
+            "quantum_package_git_sha"
+        )
+
+    expected_directories = []
+    seen_labels = set()
+    for R in np.linspace(r_min, r_max, points):
+        label = f"{dataset_name}_{R:.4f}".replace(".", "_")
+        if label in seen_labels:
+            raise QuantumPackageError(
+                "the requested geometry grid is not unique at the four-"
+                f"decimal folder precision: duplicate {label}"
+            )
+        seen_labels.add(label)
+        geometry_directory = output_directory / label
+        expected_directories.append(geometry_directory.resolve())
+        result_path = geometry_directory / "geometry_result.json"
+        if not result_path.is_file():
+            raise QuantumPackageError(
+                f"read-only reuse is unavailable: missing '{result_path}'"
+            )
+        payload = json.loads(result_path.read_text(encoding="utf-8"))
+        if (payload.get("status") != "complete" or
+                payload.get("backend") != BACKEND or
+                not np.isclose(payload.get("R_angstrom", np.nan), R,
+                               rtol=0.0, atol=1e-12)):
+            raise QuantumPackageError(
+                f"read-only reuse found an invalid completion marker in "
+                f"'{geometry_directory}'"
+            )
+        atom_spec = generate_atom_geometry(float(R), molecule=molecule)
+        _, validated = _validate_completed_quantum_package_geometry(
+            geometry_directory, dataset_name, float(R), payload, atom_spec,
+            basis, charge, multiplicity, n_states, n_det_max, pt2_max,
+            rdm_tolerance, energy_tolerance,
+            write_refreshed_payload=False,
+        )
+        geometry_sha = validated.get("energies", {}).get(
+            "quantum_package_git_sha"
+        )
+        if not geometry_sha or geometry_sha != dataset_sha:
+            raise QuantumPackageError(
+                f"read-only reuse found QP commit {geometry_sha!r} in "
+                f"'{geometry_directory}', expected {dataset_sha!r}"
+            )
+
+    expected_set = set(expected_directories)
+    canonical_suffixes = (
+        "_occ_spin_summed.npy", "_rdm1_no.npy", "_rdm2_no.npy",
+        "_C_no.npy", "_energies.npy", "_integrals_no.npz",
+    )
+    discovered = {suffix: [] for suffix in canonical_suffixes}
+    for root, _, files in walk_calculation_dataset(output_directory):
+        root_path = Path(root).resolve()
+        for filename in files:
+            for suffix in canonical_suffixes:
+                if filename.endswith(suffix):
+                    discovered[suffix].append(root_path)
+                    break
+    for suffix, directories in discovered.items():
+        if len(directories) != points or set(directories) != expected_set:
+            raise QuantumPackageError(
+                "read-only reuse refuses an incomplete or mixed canonical "
+                f"dataset for {dataset_name}{suffix}: expected exactly "
+                f"{points} requested geometry directories, found "
+                f"{len(directories)}"
+            )
+    return manifest
 
 
 def convert_quantum_package_geometry(
@@ -1168,7 +1420,7 @@ def convert_quantum_package_geometry(
             f"TREXIO geometry has shape {coordinates_bohr.shape}; expected "
             f"({mol.natm}, 3) from the Molden basis"
         )
-    mol = mol.set_geom_(coordinates_bohr, unit="Bohr", inplace=False)
+    mol = _set_molecule_geometry_bohr(mol, coordinates_bohr)
     if expected_atom_spec is None or expected_basis is None:
         raise ValueError(
             "expected_atom_spec and expected_basis are required to validate "
@@ -1359,28 +1611,40 @@ run_qp() {{
   return 1
 }}
 
+mark_stage() {{
+  printf '%s\n' "$1" > quantum_package_stage.status
+}}
+
+mark_stage create_ezfio
 qp create_ezfio -b {basis} -c {charge} -m {multiplicity} \
   {xyz} -o {ezfio} > create.out 2>&1
+mark_stage ezfio_setup
 qp set_file {ezfio}
 # Some development QP builds do not materialize this documented EZFIO
 # default during ``create_ezfio``.  Setting it explicitly is harmless on
 # release builds and avoids an otherwise opaque SCF startup failure.
 qp set scf_utils mo_guess_type Huckel
+mark_stage scf
 run_qp scf.out scf
+mark_stage mo_class
 NMO=$(qp get mo_basis mo_num)
 qp set_mo_class --act="[1-${{NMO}}]"
 qp set determinants n_states {n_states}
 qp set determinants n_det_max {n_det_max}
 qp set perturbation pt2_max {pt2_max:.17g}
+mark_stage fci
 run_qp fci.out fci
 
+mark_stage trexio_setup
 qp set trexio backend 1
 qp set trexio trexio_file {trexio}
 qp set trexio export_basis True
 qp set trexio export_mos True
 qp set trexio export_cartesian True
 qp set trexio export_rdm True
+mark_stage molden
 run_qp molden.out molden
+mark_stage export_trexio
 set +e
 qp run export_trexio > export_trexio.out 2>&1
 TREXIO_STATUS=$?
@@ -1391,7 +1655,35 @@ printf '%s\n' "${{TREXIO_STATUS}}" > export_trexio.status
 if [[ ! -s {trexio}/rdm_2e.txt ]]; then
   exit "${{TREXIO_STATUS}}"
 fi
+mark_stage complete
 """.format(**values)
+
+
+def _quantum_package_failure_diagnostic(geometry_directory):
+    """Return the failed driver stage and a bounded relevant log excerpt."""
+    geometry_directory = Path(geometry_directory)
+    stage_path = geometry_directory / "quantum_package_stage.status"
+    stage = (
+        stage_path.read_text(encoding="utf-8").strip()
+        if stage_path.is_file() else "environment_or_unknown"
+    )
+    stage_logs = {
+        "create_ezfio": "create.out",
+        "scf": "scf.out",
+        "fci": "fci.out",
+        "molden": "molden.out",
+        "export_trexio": "export_trexio.out",
+    }
+    log_name = stage_logs.get(stage, "quantum_package_driver.out")
+    log_path = geometry_directory / log_name
+    excerpt = ""
+    if log_path.is_file():
+        text = log_path.read_text(encoding="utf-8", errors="replace")
+        excerpt = text[-4000:].strip()
+    result = f"failed stage: {stage}; diagnostic log: '{log_path}'"
+    if excerpt:
+        result += f"\n--- {log_name} tail ---\n{excerpt}"
+    return result
 
 
 def run_quantum_package_scan(
@@ -1449,24 +1741,70 @@ def run_quantum_package_scan(
         TEMPLATE, molecule=molecule, basis=basis, backend=BACKEND,
         parent=parent, for_write=True,
     ))
-    manifest_path = ensure_calculation_manifest(
-        output_directory, TEMPLATE, molecule=molecule, basis=basis,
-        backend=BACKEND,
-        extra={
-            "points": points,
-            "r_min_angstrom": r_min,
-            "r_max_angstrom": r_max,
-            "solver": "Quantum Package",
-            "solver_driver": "fci (CIPSI selected CI)",
-            "quantum_package_checkout": qp_checkout,
-            "n_states": n_states,
-            "n_det_max": n_det_max,
-            "pt2_max_hartree": pt2_max,
-            "charge": charge,
-            "multiplicity": multiplicity,
-            "rdm_transport": "TREXIO text backend",
-        },
-    )
+    manifest_extra = {
+        "points": points,
+        "r_min_angstrom": r_min,
+        "r_max_angstrom": r_max,
+        "solver": "Quantum Package",
+        "solver_driver": "fci (CIPSI selected CI)",
+        "quantum_package_checkout": qp_checkout,
+        "n_states": n_states,
+        "n_det_max": n_det_max,
+        "pt2_max_hartree": pt2_max,
+        "charge": charge,
+        "multiplicity": multiplicity,
+        "rdm_transport": "TREXIO text backend",
+    }
+    try:
+        manifest_path = ensure_calculation_manifest(
+            output_directory, TEMPLATE, molecule=molecule, basis=basis,
+            backend=BACKEND, extra=manifest_extra,
+        )
+    except ValueError as strict_manifest_error:
+        # A complete transferred dataset remains valid reference data even if
+        # the machine doing regression has another QP source patch.  Validate
+        # every non-checkout setting and every canonical artifact before
+        # bypassing the executor-only checkout comparison.  Any partial scan
+        # still raises the original error and cannot mix solver builds.
+        reuse_extra = {
+            key: value for key, value in manifest_extra.items()
+            if key != "quantum_package_checkout"
+        }
+        try:
+            manifest_path = ensure_calculation_manifest(
+                output_directory, TEMPLATE, molecule=molecule, basis=basis,
+                backend=BACKEND, extra=reuse_extra,
+            )
+            recorded_manifest = (
+                _validate_complete_quantum_package_dataset_for_reuse(
+                    output_directory, dataset_name, molecule, basis, points,
+                    r_min, r_max, charge, multiplicity, n_states, n_det_max,
+                    pt2_max, rdm_tolerance, energy_tolerance,
+                )
+            )
+        except Exception as reuse_error:
+            raise strict_manifest_error from reuse_error
+        recorded_checkout = recorded_manifest.get(
+            "quantum_package_checkout", {}
+        )
+        print("Quantum Package reference-data scan")
+        print(f"  output: {output_directory}")
+        print(
+            "  read-only reuse: all canonical geometries were fully "
+            "validated; no QP execution, conversion, manifest rewrite, or "
+            "storage cleanup was performed"
+        )
+        print(
+            "  producer checkout retained: "
+            f"{recorded_checkout.get('git_sha')} / "
+            f"{recorded_checkout.get('git_diff_sha256')}"
+        )
+        print(
+            "  current executor checkout differs: "
+            f"{qp_checkout.get('git_sha')} / "
+            f"{qp_checkout.get('git_diff_sha256')}"
+        )
+        return os.fspath(output_directory)
 
     print("Quantum Package reference-data scan")
     print(f"  molecule: {molecule}")
@@ -1487,6 +1825,7 @@ def run_quantum_package_scan(
         Path(manifest_path).read_text(encoding="utf-8")
     )
     dataset_solver_sha = manifest_payload.get("quantum_package_git_sha")
+    runtime_preflight_complete = False
     prepared = 0
     completed = 0
     for geometry_index, R in enumerate(np.linspace(r_min, r_max, points), 1):
@@ -1585,6 +1924,9 @@ def run_quantum_package_scan(
             continue
 
         print(f"[{geometry_index}/{points}] running QP at R={R:.6f} ...")
+        if not runtime_preflight_complete:
+            _quantum_package_runtime_preflight(qp_root)
+            runtime_preflight_complete = True
         completed_process = subprocess.run(
             ["bash", os.fspath(script_path)],
             cwd=geometry_directory,
@@ -1598,10 +1940,12 @@ def run_quantum_package_scan(
             encoding="utf-8",
         )
         if completed_process.returncode != 0:
+            diagnostic = _quantum_package_failure_diagnostic(
+                geometry_directory
+            )
             raise QuantumPackageError(
                 f"Quantum Package failed at R={R:.6f} with return code "
-                f"{completed_process.returncode}; see "
-                f"'{geometry_directory / 'quantum_package_driver.out'}'"
+                f"{completed_process.returncode}; {diagnostic}"
             )
         previous, payload = convert_quantum_package_geometry(
             geometry_directory, dataset_name, float(R), previous=previous,

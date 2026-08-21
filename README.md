@@ -86,6 +86,23 @@ The same setup is used by `python main.py`.  SyNOF uses the portable default
 are discovered at `$SCRATCH/qp2` or `/scratch/$USER/qp2` before falling back
 to `~/Projects/qp2`.
 
+On module-based clusters, load the same compiler and BLAS runtime used to
+build QP in every new login shell or batch job *before* sourcing QP.  For
+example, on the tested Compute Canada environment:
+
+```bash
+module load gcc/14.3
+module load flexiblas
+source "$SCRATCH/qp2/quantum_package.rc"
+python main.py
+```
+
+Before the first geometry that actually needs a solver launch, SyNOF checks
+the required QP helpers, the `scf`, `fci`, `molden`, and `export_trexio`
+executables, their registry entries, and missing dynamic libraries. This turns
+the otherwise opaque shell status 127 into an immediate named installation or
+runtime-library error.
+
 By default, `QP_RETAIN_RAW_WORKFILES=False` keeps each completed geometry in
 canonical compact form. Quantum Package still creates `mol.ezfio/` and
 `mol.h5/` while solving; SyNOF removes exactly those two raw work directories
@@ -122,8 +139,12 @@ energy checks before the completion marker is written. Resume/conversion also
 checks the exact nuclei and coordinates, basis, electron counts, state count,
 determinant cap, and PT2 threshold before accepting existing QP output; the
 consistent QP git SHA is recorded in the dataset manifest.
-The manifest also records whether that checkout was dirty and hashes its Git
-status, so a resumed scan cannot silently switch to a different checkout state.
+The manifest also records the commit and a fingerprint of tracked QP source
+changes, so a partial scan cannot silently continue with another patched
+solver. A fully complete transferred dataset is a different case: all
+canonical tensors and logs are validated and may be reused read-only even when
+the current machine has a different QP source patch. Its original producer
+fingerprint is preserved; QP is not launched and the manifest is not rewritten.
 
 For the compact H2 PNOF5-style baseline, fit one joint delta-routed
 `J/K/|L|` expression with uniform global MSE:
