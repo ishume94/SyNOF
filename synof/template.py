@@ -70,7 +70,12 @@ H  {x}  0.000000  {z}"""
         return _two_h2_rectangle(R, H4_RECT_ASPECT * R)
 
     if mol == "H4_square_to_2H2":
-        return _two_h2_rectangle(H4_SQUARE_TO_2H2_BOND, R)
+        # Each H2 bond lies along z; the two fragments are pushed apart along
+        # x, i.e. R is the horizontal separation. This is the 90-degree
+        # rotation of the earlier vertical-separation path, so every energy and
+        # occupation is unchanged; only the atom ordering differs, which makes
+        # the dissociated fragments (0,2) and (1,3) instead of (0,1) and (2,3).
+        return _two_h2_rectangle(R, H4_SQUARE_TO_2H2_BOND)
 
     if mol in {"H4_2H2", "H4_two_h2", "H4_two_H2"}:
         return _two_h2_rectangle(R, H4_2H2_SEPARATION)

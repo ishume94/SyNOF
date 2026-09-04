@@ -1,10 +1,16 @@
 """Reconstruct and diagnose the 2-RDM after fitting the J/K/L block laws.
 
-The predicted 2-RDM starts from the FCI tensor; the fitted blocks (transfer
-Gamma[p,q,p,q], direct Gamma[p,p,q,q], exchange Gamma[p,q,q,p], p!=q) are
-overwritten with mean-field + 2*Delta. Each law is evaluated once for p < q and
-copied to every tensor-equivalent slot. The diagonal and non-block elements stay
-FCI-exact, so the diagnostics isolate the recovered block laws.
+The fitted blocks (transfer Gamma[p,q,p,q], direct Gamma[p,p,q,q], exchange
+Gamma[p,q,q,p], p!=q) are rebuilt as mean-field + 2*Delta. Each law is evaluated
+once for p < q and copied to every tensor-equivalent slot.
+
+config.JKL_RECONSTRUCTION selects what fills the rest of the tensor:
+  "pnof"   the PNOF ansatz -- analytic n_p*h_p diagonal and zero outside the
+           J/K/L patterns, so the energy is a genuine functional prediction that
+           borrows no reference values. Exact for two electrons; beyond that the
+           neglected elements are a real approximation.
+  "hybrid" reference (FCI/QP) values outside the fitted blocks, which isolates
+           the block laws but reports an energy that is not a prediction.
 
 The post-processing checks tensor symmetry, pair-normalized trace, contraction,
 D/P positivity, energies and Frobenius error, and writes per-element 2-RDM and
@@ -108,11 +114,34 @@ def _equations_from_results(results, expression_variant="raw"):
     return equations
 
 
-def _reconstruct_block_2rdm(eqs, n_data, rdm2_no_data, same_pair, sgn, active):
-    """Evaluate each p < q law once and copy it to all equivalent block slots."""
+def _reconstruct_block_2rdm(eqs, n_data, rdm2_no_data, same_pair, sgn, active,
+                            ansatz="pnof"):
+    """Evaluate each p < q law once and copy it to all equivalent block slots.
+
+    ansatz="pnof" keeps the reconstruction self-contained: the PNOF 2-RDM is
+    nonzero only in the J/K/L patterns, and the mean field already has exactly
+    that structure, so seeding from it sets every non-J/K/L element to zero
+    instead of borrowing the reference value. The p==q diagonal takes its
+    analytic cumulant n_p*h_p, which is exact for two electrons. Unlearned
+    p != q pairs keep the mean field, i.e. zero cumulant.
+
+    ansatz="hybrid" seeds from the reference 2-RDM, so every element outside the
+    fitted blocks stays FCI/QP-exact. That isolates the block laws for
+    diagnosis, but its energy is not a functional prediction.
+    """
     n_samples, norb = n_data.shape
     hf = hf_rdm2(n_data)
-    Yhat = np.array(rdm2_no_data, dtype=float)
+    if ansatz == "pnof":
+        n = n_data / 2.0
+        Yhat = np.array(hf, dtype=float)
+        for p in range(norb):
+            Yhat[:, p, p, p, p] = (
+                hf[:, p, p, p, p] + 2.0 * n[:, p] * (1.0 - n[:, p])
+            )
+    elif ansatz == "hybrid":
+        Yhat = np.array(rdm2_no_data, dtype=float)
+    else:
+        raise ValueError(f"unknown reconstruction ansatz '{ansatz}'")
     active_indices = (list(range(norb)) if active is None else sorted(active))
     for offset, p in enumerate(active_indices):
         for q in active_indices[offset + 1:]:
@@ -276,8 +305,18 @@ def _write_pnof5_limit_outputs(R, pred, fci, plots_dir, tag):
 def run_jkl_block_postprocessing(
         results=None, *, molecule=None, same_pair=None, sgn=None,
         output_tag="", basis=None, tolerance=None,
-        expression_variant="raw"):
-    """Reconstruct fitted blocks for an explicit dataset and generate plots."""
+        expression_variant="raw", ansatz=None):
+    """Reconstruct fitted blocks for an explicit dataset and generate plots.
+
+    ansatz="pnof" (default, from cfg.JKL_RECONSTRUCTION) makes the reconstructed
+    2-RDM a genuine functional prediction: mean field plus learned cumulant, with
+    every non-J/K/L element zero. ansatz="hybrid" keeps the reference values
+    outside the fitted blocks, which isolates the block laws but reports an
+    energy that is not a prediction."""
+    if ansatz is None:
+        ansatz = str(getattr(cfg, "JKL_RECONSTRUCTION", "pnof"))
+    if ansatz not in {"pnof", "hybrid"}:
+        raise ValueError("ansatz must be 'pnof' or 'hybrid'")
     geometry_mode = cfg.MOLECULE if molecule is None else str(molecule)
     basis = cfg.BASIS if basis is None else str(basis)
     tol = cfg.RDM2_SDP_TOL if tolerance is None else float(tolerance)
@@ -357,8 +396,9 @@ def run_jkl_block_postprocessing(
             "Missing fitted block equations: " + ", ".join(missing_keys)
         )
 
+    print(f"reconstruction ansatz: {ansatz}")
     Yhat, hf = _reconstruct_block_2rdm(
-        eqs, n_data, rdm2_no_data, same_pair, sgn, active
+        eqs, n_data, rdm2_no_data, same_pair, sgn, active, ansatz=ansatz
     )
 
     R, E_fci_ref, E_from_fci_rdm = compute_energy_from_fci_2rdm(

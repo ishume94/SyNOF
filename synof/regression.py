@@ -1,5 +1,6 @@
 import os
 import re
+import inspect
 import json
 import shutil
 import time
@@ -413,6 +414,12 @@ def _get_pysr_settings():
     )
     procs = int(getattr(cfg, "PROCS", getattr(cfg, "PYSR_PROCS", 192)))
     random_state = getattr(cfg, "RANDOM_STATE", getattr(cfg, "PYSR_RANDOM_STATE", None))
+    complexity_of_constants = getattr(cfg, "COMPLEXITY_OF_CONSTANTS", 1)
+    complexity_of_variables = getattr(cfg, "COMPLEXITY_OF_VARIABLES", 1)
+    complexity_of_operators = getattr(cfg, "COMPLEXITY_OF_OPERATORS", None)
+    should_optimize_constants = bool(
+        getattr(cfg, "SHOULD_OPTIMIZE_CONSTANTS", True)
+    )
 
     if not isinstance(model_selection, str) or not model_selection:
         raise TypeError("MODEL_SELECTION must be a non-empty string.")
@@ -454,6 +461,21 @@ def _get_pysr_settings():
         raise ValueError("WARMUP_MAXSIZE_BY must be >= 0.")
     if procs <= 0:
         raise ValueError("PROCS must be > 0.")
+    for name, value in (("COMPLEXITY_OF_CONSTANTS", complexity_of_constants),
+                        ("COMPLEXITY_OF_VARIABLES", complexity_of_variables)):
+        if not isinstance(value, (int, np.integer)) or value < 1:
+            raise ValueError(f"{name} must be an integer >= 1.")
+    if complexity_of_operators is not None:
+        if not isinstance(complexity_of_operators, dict):
+            raise TypeError(
+                "COMPLEXITY_OF_OPERATORS must be None or a dict mapping "
+                "operator strings to their complexity."
+            )
+        for op, value in complexity_of_operators.items():
+            if not isinstance(value, (int, float)) or value < 1:
+                raise ValueError(
+                    f"COMPLEXITY_OF_OPERATORS['{op}'] must be a number >= 1."
+                )
 
     timeout_seconds = int(round(timeout_hours * 3600.0))
 
@@ -479,6 +501,10 @@ def _get_pysr_settings():
         "warmup_maxsize_by": warmup_maxsize_by,
         "procs": procs,
         "random_state": random_state,
+        "complexity_of_constants": int(complexity_of_constants),
+        "complexity_of_variables": int(complexity_of_variables),
+        "complexity_of_operators": complexity_of_operators,
+        "should_optimize_constants": should_optimize_constants,
     }
 
 
@@ -505,6 +531,13 @@ def _print_pysr_settings(settings):
     print(f"  PySR early_stop_condition: {settings['early_stop_condition']}")
     print(f"  PySR warmup_maxsize_by: {settings['warmup_maxsize_by']}")
     print(f"  PySR procs: {settings['procs']}")
+    print(f"  PySR complexity_of_constants: {settings['complexity_of_constants']}")
+    print(f"  PySR complexity_of_variables: {settings['complexity_of_variables']}")
+    print(f"  PySR complexity_of_operators: {settings['complexity_of_operators']}")
+    print(
+        "  PySR should_optimize_constants: "
+        f"{settings['should_optimize_constants']}"
+    )
     if settings["random_state"] is None:
         print("  PySR execution: parallel/stochastic")
     else:
@@ -556,6 +589,25 @@ def _fit_symbolic_regression(X, Y, loss_function=None, variable_names=None,
         warmup_maxsize_by=settings["warmup_maxsize_by"],
         random_state=settings["random_state"],
     )
+
+    # Complexity accounting. Raising complexity_of_constants makes every fitted
+    # number cost more of the size budget, so the Pareto front favours laws
+    # built from the features (-2*n_p*n_q) over numerically tuned ones
+    # (n_p*n_q/(-0.50000475)). Passed only when the installed PySR accepts them,
+    # so an older version degrades instead of failing a long run.
+    supported = set(inspect.signature(PySRRegressor.__init__).parameters)
+    optional = {
+        "complexity_of_constants": settings["complexity_of_constants"],
+        "complexity_of_variables": settings["complexity_of_variables"],
+        "should_optimize_constants": settings["should_optimize_constants"],
+    }
+    if settings["complexity_of_operators"] is not None:
+        optional["complexity_of_operators"] = settings["complexity_of_operators"]
+    for name, value in optional.items():
+        if name in supported:
+            kwargs[name] = value
+        else:
+            print(f"  WARNING: installed PySR ignores '{name}'")
 
     if loss_function is None:
         kwargs["elementwise_loss"] = settings["elementwise_loss"]
