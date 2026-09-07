@@ -863,6 +863,26 @@ def _snap_constant(c, tol):
     return None
 
 
+def _expression_l1_loss(eq_str, X, names, y):
+    """Mean |prediction - target| of an expression on the data it was fitted to.
+
+    Returns None when the expression cannot be parsed or evaluated, so a failed
+    measurement is reported as missing rather than as a suspiciously good score.
+    """
+    try:
+        syms = [sp.Symbol(nm) for nm in names]
+        f = sp.lambdify(syms, sp.sympify(eq_str, locals=dict(zip(names, syms))),
+                        "numpy")
+        pred = np.asarray(f(*[X[:, k] for k in range(X.shape[1])]), dtype=float)
+        if pred.ndim == 0:
+            pred = np.full(y.shape, float(pred))
+        if pred.shape != y.shape or not np.all(np.isfinite(pred)):
+            return None
+        return float(np.mean(np.abs(pred - y)))
+    except Exception:
+        return None
+
+
 def _snap_equation(eq_str, tol=1e-2):
     """Snap the float constants in an SR equation to 0 / integers / small
     fractions (denominator <= 16), e.g. n_p*n_q/(-0.50000475) -> -2*n_p*n_q.
@@ -1126,7 +1146,6 @@ def _mutual_information_pairing(
         molecule = cfg.MOLECULE
     if basis is None:
         basis = cfg.BASIS
-    mol_name = get_calculation_name(TEMPLATE, molecule=molecule)
     calculation_dir = get_calculation_directory(
         TEMPLATE, molecule=molecule, basis=basis
     )
@@ -1159,18 +1178,6 @@ def _mutual_information_pairing(
             "Mutual-information geometry ordering does not match regression data."
         )
     pairing_dirs = geometry_dirs
-    if mol_name == "H4_square_to_2H2":
-        fraction = float(cfg.H4_SQUARE_TO_2H2_PAIRING_TAIL_FRACTION)
-        if not 0.0 < fraction <= 1.0:
-            raise ValueError(
-                "H4_SQUARE_TO_2H2_PAIRING_TAIL_FRACTION must be in (0,1]."
-            )
-        first = max(0, len(geometry_dirs) - int(np.ceil(fraction * len(geometry_dirs))))
-        pairing_dirs = geometry_dirs[first:]
-        print(
-            "square-to-2H2 pairing: averaging mutual information over "
-            f"the last {len(pairing_dirs)}/{len(geometry_dirs)} geometries"
-        )
     I = np.mean([np.load(mi_by_geometry[d]) for d in pairing_dirs], axis=0)
     norb = n_data.shape[1]
     if I.shape != (norb, norb):
@@ -1303,6 +1310,15 @@ def _write_block_expression_artifact(
             "training_rows": job_details.get(key, {}).get("training_rows"),
             "raw": str(raw),
             "clean": str(clean),
+            "raw_l1_loss": job_details.get(key, {}).get("raw_l1_loss"),
+            "clean_l1_loss": job_details.get(key, {}).get("clean_l1_loss"),
+            "clean_minus_raw_l1_loss":
+                job_details.get(key, {}).get("clean_minus_raw_l1_loss"),
+            "clean_relative_l1_loss_increase":
+                job_details.get(key, {}).get("clean_relative_l1_loss_increase"),
+            "target_mean_abs": job_details.get(key, {}).get("target_mean_abs"),
+            "snapping_changed_expression":
+                job_details.get(key, {}).get("snapping_changed_expression"),
         }
     payload = {
         "schema_version": 2,
@@ -1318,12 +1334,6 @@ def _write_block_expression_artifact(
         "occupation_convention": "n_p = occupation_spin_summed / 2 in [0,1]",
         "pair_order": "p < q; predictions copied to tensor-equivalent slots",
         "pairing": "orbital mutual information",
-        "square_to_2h2_pairing_tail_fraction": (
-            float(cfg.H4_SQUARE_TO_2H2_PAIRING_TAIL_FRACTION)
-            if get_calculation_name(TEMPLATE, molecule=molecule)
-            == "H4_square_to_2H2"
-            else None
-        ),
         "orbital_subspaces": [list(map(int, group)) for group in (pairs or [])],
         "active_orbitals": list(map(int, active or [])),
         "inactive_orbitals": list(map(int, inactive)),
@@ -1440,8 +1450,18 @@ def run_jkl_block_discovery(molecule=None, basis=None):
             for k, _, _, _ in jobs:
                 if k in results:
                     raw, clean = results[k]
+                    detail = job_details.get(k, {})
                     f.write(f"Delta[{k}] = {raw}\n")
                     f.write(f"Delta_clean[{k}] = {clean}\n")
+                    rl, cl = detail.get("raw_l1_loss"), detail.get("clean_l1_loss")
+                    if rl is not None and cl is not None:
+                        rel = detail.get("clean_relative_l1_loss_increase")
+                        f.write(
+                            f"# L1[{k}] raw = {rl:.6e}, clean = {cl:.6e}"
+                            + (f", clean/raw - 1 = {rel:+.4%}" if rel is not None
+                               else "")
+                            + f", target mean|y| = {detail.get('target_mean_abs'):.6e}\n"
+                        )
         _write_block_expression_artifact(
             artifact_path, results, jobs, pairs, active, inactive, job_details,
             molecule=molecule, basis=basis, status=status, run_id=run_id,
@@ -1488,9 +1508,35 @@ def run_jkl_block_discovery(molecule=None, basis=None):
                 output_directory=pysr_root, run_id=pysr_run_id,
             )
             raw = best_equation_strings(model)[0]
-            results[key] = (raw, _snap_equation(raw))
+            clean = _snap_equation(raw)
+            results[key] = (raw, clean)
+            # Constant snapping can delete whole terms (any |c| <= 1e-2 becomes
+            # zero), so record what the more compact form actually costs.
+            raw_loss = _expression_l1_loss(raw, X, names, y)
+            clean_loss = _expression_l1_loss(clean, X, names, y)
+            scale = float(np.mean(np.abs(y)))
+            job_details[key].update({
+                "raw_l1_loss": raw_loss,
+                "clean_l1_loss": clean_loss,
+                "target_mean_abs": scale,
+                "clean_minus_raw_l1_loss": (
+                    None if raw_loss is None or clean_loss is None
+                    else clean_loss - raw_loss
+                ),
+                "clean_relative_l1_loss_increase": (
+                    None if not raw_loss or clean_loss is None
+                    else (clean_loss - raw_loss) / raw_loss
+                ),
+                "snapping_changed_expression": clean != raw,
+            })
             print(f"  [{key}] raw:   {raw}")
-            print(f"  [{key}] clean: {results[key][1]}")
+            print(f"  [{key}] clean: {clean}")
+            if raw_loss is not None and clean_loss is not None:
+                extra = ("" if not raw_loss else
+                         f"  ({100*(clean_loss-raw_loss)/raw_loss:+.2f}% vs raw)")
+                print(f"  [{key}] L1 loss raw {raw_loss:.3e} -> "
+                      f"clean {clean_loss:.3e}{extra}"
+                      f"   [target mean|y| = {scale:.3e}]")
             _save(results, "running")
     except (KeyboardInterrupt, Exception) as err:
         partial = _recover_best_equation(sink.get("model"))

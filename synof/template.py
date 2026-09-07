@@ -234,7 +234,14 @@ mf.conv_tol = 1e-10
 mf.kernel()
 
 # --- FCI on RHF MOs ---
+# A dissociating symmetric system develops a near-degenerate excited state (for
+# 2H2 the gap falls to ~5e-6 Ha), and the default Davidson tolerance then leaves
+# the ground-state vector under-converged. The ENERGY hides this -- the states
+# differ by ~0.04 mHa -- while the 2-RDM is visibly corrupted, so the tolerance
+# is tightened here rather than being checked on the energy.
 cisolver = fci.FCI(mol, mf.mo_coeff)
+cisolver.conv_tol = 1e-12
+cisolver.max_cycle = 500
 e_fci, fcivec = cisolver.kernel()
 
 norb = mf.mo_coeff.shape[1]

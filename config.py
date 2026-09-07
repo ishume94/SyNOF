@@ -6,7 +6,7 @@ POINTS = 100
 R_MIN = 0.5
 R_MAX = 5.0
 # Changing BASIS automatically selects a separate calculation dataset.
-BASIS = "STO-3G"
+BASIS = "sto3g"
 
 # What `python main.py` learns after the data exists.
 #   "element"  : historical independent regression of each 2-RDM element.
@@ -44,7 +44,7 @@ QP_RETAIN_RAW_WORKFILES = False
 # Geometry selection
 # Supported values for MOLECULE:
 #   H2, LiH, He2, Be2, H4_linear, H6_linear, H8_linear,H4_rectangular, H4_square_to_2H2, H4_2H2,H8_cube, H20_cube, H2O, NH3
-MOLECULE = "H4_linear"
+MOLECULE = "H4_2H2"
 
 # Geometry-specific parameters (R is used as the bond length/scale)
 # H4_rectangular: original fixed-aspect path. R is the short side and the long
@@ -61,9 +61,6 @@ MOLECULE = "H4_linear"
 H4_RECT_ASPECT = 1.5
 H4_SQUARE_TO_2H2_BOND = 1.4
 H4_2H2_SEPARATION = 8.0
-# Freeze square-to-2H2 subspaces from the most separated tail of the scan,
-# where the two H2 fragments define the intended independent pairs.
-H4_SQUARE_TO_2H2_PAIRING_TAIL_FRACTION = 0.25
 
 # How the 2-RDM is rebuilt from the fitted J/K/L laws for the diagnostics.
 #   "pnof"   : functional prediction. Mean field + learned cumulant, analytic
@@ -87,7 +84,7 @@ NH3_ANGLE_DEG = 107.0
 # Sequential MOM: project the previous geometry's MOs as the SCF guess and track
 # the natural orbitals by maximum overlap. False = every geometry is an
 # independent RHF with NOs in the raw eigh order.
-USE_MOM = False
+USE_MOM = True
 
 # 2-RDM symmetry validation tolerance (max absolute deviation)
 RDM2_SYM_TOL = 1e-8
@@ -135,7 +132,7 @@ COMPLEXITY_OF_VARIABLES = 1
 COMPLEXITY_OF_OPERATORS = None
 # False disables constant optimization entirely: PySR may then only use numbers
 # it stumbles upon, not tuned ones. Blunt, but the strongest possible penalty.
-SHOULD_OPTIMIZE_CONSTANTS = True
+SHOULD_OPTIMIZE_CONSTANTS = False
 
 BINARY_OPERATORS = ["+", "-", "*", "/"]
 MAXSIZE = 30 
