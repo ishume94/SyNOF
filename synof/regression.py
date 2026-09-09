@@ -15,6 +15,10 @@ from natsort import natsorted
 from synof import config as cfg
 
 RDM2_SYM_TOL = cfg.RDM2_SYM_TOL
+# Occupations below this are numerically empty and carry no correlation, so
+# they stay out of a single-geminal subspace.
+# Below this the pair-transfer element carries no usable sign information.
+LS_SIGN_TOL = 1e-13
 
 def _equivalent_indices(p, q, r, s):
     # Symmetries for spin-summed spatial 2-RDM in chemist's notation:
@@ -297,6 +301,15 @@ def load_regression_data(molecule=None, rmin=None, rmax=None, basis=None):
     n_data = np.array([np.load(fname) for fname in file_n_list])
     rdm2_no_data = np.array([np.load(fname) for fname in file_rdm2_no_list])
 
+    # Occupations are 1-RDM eigenvalues, so non-negative; eigh returns -1e-17
+    # for empty orbitals, which makes sqrt(n_p*n_q) NaN and puts the exact law
+    # out of reach of the search.
+    stray = n_data[(n_data < 0.0) | (n_data > 2.0)]
+    if stray.size:
+        print(f"  clipped {stray.size} occupation(s) outside [0,2] into range "
+              f"(worst {stray[np.argmax(np.abs(stray - np.clip(stray, 0.0, 2.0)))]:.3e})")
+    n_data = np.clip(n_data, 0.0, 2.0)
+
     n_samples, norb, _, _, _ = rdm2_no_data.shape
     assert n_data.shape[0] == n_samples, "X and y sample counts differ"
     assert n_data.shape[1] == norb, "Occupations length must match norb"
@@ -420,7 +433,15 @@ def _get_pysr_settings():
     should_optimize_constants = bool(
         getattr(cfg, "SHOULD_OPTIMIZE_CONSTANTS", True)
     )
+    batching = getattr(cfg, "BATCHING", "auto")
+    batch_size = getattr(cfg, "BATCH_SIZE", None)
 
+    if not (batching is True or batching is False or batching == "auto"):
+        raise ValueError('BATCHING must be True, False, or "auto".')
+    if batch_size is not None and (
+        not isinstance(batch_size, (int, np.integer)) or batch_size < 1
+    ):
+        raise ValueError("BATCH_SIZE must be None or an integer >= 1.")
     if not isinstance(model_selection, str) or not model_selection:
         raise TypeError("MODEL_SELECTION must be a non-empty string.")
     if not isinstance(elementwise_loss, str) or not elementwise_loss:
@@ -505,6 +526,8 @@ def _get_pysr_settings():
         "complexity_of_variables": int(complexity_of_variables),
         "complexity_of_operators": complexity_of_operators,
         "should_optimize_constants": should_optimize_constants,
+        "batching": batching,
+        "batch_size": None if batch_size is None else int(batch_size),
     }
 
 
@@ -537,6 +560,10 @@ def _print_pysr_settings(settings):
     print(
         "  PySR should_optimize_constants: "
         f"{settings['should_optimize_constants']}"
+    )
+    print(
+        f"  PySR batching: {settings['batching']}  "
+        f"batch_size: {settings['batch_size'] if settings['batch_size'] is not None else 'auto'}"
     )
     if settings["random_state"] is None:
         print("  PySR execution: parallel/stochastic")
@@ -601,6 +628,12 @@ def _fit_symbolic_regression(X, Y, loss_function=None, variable_names=None,
         "complexity_of_variables": settings["complexity_of_variables"],
         "should_optimize_constants": settings["should_optimize_constants"],
     }
+    # "auto" means "leave it to PySR": older versions type this keyword as
+    # Union{Nothing,Bool} and reject the string, so omit it rather than pass it.
+    if settings["batching"] != "auto":
+        optional["batching"] = bool(settings["batching"])
+        if settings["batch_size"] is not None:
+            optional["batch_size"] = settings["batch_size"]
     if settings["complexity_of_operators"] is not None:
         optional["complexity_of_operators"] = settings["complexity_of_operators"]
     for name, value in optional.items():
@@ -1132,6 +1165,75 @@ def _active_orbitals(same_pair):
     return [p for p in range(norb) if np.any((same_pair[p] > 0.5) & off[p])]
 
 
+def _subspace_groups(same_pair):
+    """Connected components of the same-subspace matrix (one per geminal)."""
+    norb = same_pair.shape[0]
+    seen, groups = set(), []
+    for p in range(norb):
+        if p in seen:
+            continue
+        stack, comp = [p], []
+        while stack:
+            a = stack.pop()
+            if a in seen:
+                continue
+            seen.add(a)
+            comp.append(a)
+            stack.extend(q for q in range(norb)
+                         if q not in seen and same_pair[a, q] > 0.5)
+        groups.append(sorted(comp))
+    return groups
+
+
+def _ls_signs(n_data, rdm2_no_data, same_pair):
+    """Per-geometry Loewdin-Shull orbital signs s_p in {-1,+1}.
+
+    c_p = s_p*sqrt(n_p), so Gamma_pqpq goes as c_p*c_q and its sign factorises
+    as s_p*s_q. Occupations fix the magnitude but not the sign -- two orbitals
+    can share an occupation and carry opposite signs -- so it is read off the
+    2-RDM, per geometry. Phase is fixed by anchoring each subspace's most
+    occupied orbital to +1.
+    """
+    n_samples, norb = n_data.shape
+    signs = np.ones((n_samples, norb))
+    for group in _subspace_groups(same_pair):
+        if len(group) < 2:
+            continue
+        for s in range(n_samples):
+            # Gate on the coupling, not the occupation: sqrt amplifies, so
+            # n ~ 1e-8 still gives sqrt(n_p*n_q) ~ 5e-5 against a half-filled
+            # partner, and an occupancy gate would leave that sign at +1.
+            anchor = max(group, key=lambda p: n_data[s, p])
+            for q in group:
+                if q == anchor:
+                    continue
+                v = rdm2_no_data[s, anchor, q, anchor, q]
+                if abs(v) > LS_SIGN_TOL:
+                    signs[s, q] = 1.0 if v > 0.0 else -1.0
+    return signs
+
+
+def _ls_sign_consistency(n_data, rdm2_no_data, same_pair, ls_sign):
+    """Count of pair signs that fail to factorise as s_p*s_q.
+
+    Exact for two electrons; per-geminal it is PNOF5's ansatz. Nonzero means
+    folding the sign out of the regression loses information.
+    """
+    n_samples, norb = n_data.shape
+    checked = bad = 0
+    for group in _subspace_groups(same_pair):
+        for s in range(n_samples):
+            for i, a in enumerate(group):
+                for b in group[i + 1:]:
+                    v = rdm2_no_data[s, a, b, a, b]
+                    if abs(v) <= LS_SIGN_TOL:
+                        continue
+                    checked += 1
+                    if np.sign(v) != ls_sign[s, a] * ls_sign[s, b]:
+                        bad += 1
+    return bad, checked
+
+
 def _mutual_information_pairing(
         n_data, threshold=1e-2, molecule=None, basis=None):
     """Derive orbital subspaces from orbital mutual information.
@@ -1192,13 +1294,16 @@ def _mutual_information_pairing(
         raise ValueError(
             "Mutual-information pairing found no orbital with mean occupation > 1."
         )
+    # Every orbital joins the head it is most correlated with. No occupation
+    # threshold: a geminal holds one electron pair, so its per-spin occupations
+    # must sum to 1, and any cutoff truncates that sum. Dropping weak orbitals
+    # cost 50 mHa on H2/cc-pVDZ, and on H4_2H2/cc-pVDZ it left 2 orbitals per
+    # geminal, where n_q == h_p identically and no law is identifiable.
     groups = {h: [h] for h in heads}
     for q in range(norb):
-        if q in heads or occ_mean[q] < 1e-3:
+        if q in heads:
             continue
-        h = max(heads, key=lambda hh: I[hh, q])
-        if I[h, q] > threshold:
-            groups[h].append(q)
+        groups[max(heads, key=lambda hh: I[hh, q])].append(q)
     pairs = [sorted(g) for g in groups.values() if len(g) > 1]
     return pairs or None
 
@@ -1218,7 +1323,87 @@ def _block_equivalent_indices(pattern, p, q):
     return tuple(dict.fromkeys(_equivalent_indices(*representative)))
 
 
-def _block_dataset(n_data, rdm2_no_data, same_pair, sgn, pattern, subset):
+def _jkl_target():
+    """Which J/K/L target to fit: 'element' or 'blockinvariant'."""
+    value = str(getattr(cfg, "JKL_TARGET", "element")).strip().lower()
+    if value not in {"element", "blockinvariant"}:
+        raise ValueError(
+            f"JKL_TARGET must be 'element' or 'blockinvariant', got {value!r}")
+    return value
+
+
+def _degenerate_orbital_blocks(occ_mean, rtol):
+    """Partition orbitals into blocks of equal occupation (singletons allowed).
+
+    Occupations are sorted descending and grouped while each stays within a
+    relative tolerance of the group's ANCHOR -- its first member, not the running
+    last one, which would let a slow drift chain into one spurious group.
+    """
+    order = np.argsort(-occ_mean)
+    blocks, cur = [], [int(order[0])]
+    for p in order[1:]:
+        p = int(p)
+        if abs(occ_mean[p] - occ_mean[cur[0]]) <= rtol * max(abs(occ_mean[cur[0]]), 1e-12):
+            cur.append(p)
+        else:
+            blocks.append(sorted(cur)); cur = [p]
+    blocks.append(sorted(cur))
+    return sorted(blocks, key=lambda b: -occ_mean[b[0]])
+
+
+def _block_invariant_dataset(n_data, rdm2_no_data, pairs, pattern, rtol):
+    """Gauge-invariant block-contraction target.
+
+    An individual NO-basis 2-RDM element is not well defined when occupations are
+    degenerate: any rotation inside that eigenspace changes it while leaving the
+    1-RDM alone. Summed over a whole block it IS defined, because
+    sum_p V_ap V_bp = delta_ab. With singleton blocks the sum has one term and
+    reduces exactly to the elementwise target, so one formulation covers both.
+
+    Target is S_AB / N_intra, comparable to the elementwise law. N_intra counts
+    the intra-geminal pairs between the two blocks; for a degenerate block the
+    assignment of one orbital is gauge dependent but the COUNT is not.
+    """
+    gem = {p: gi for gi, grp in enumerate(pairs or []) for p in grp}
+    n = n_data / 2.0
+    delta = 0.5 * rdm2_no_data - 0.5 * hf_rdm2(n_data)
+    blocks = _degenerate_orbital_blocks(n_data.mean(0), rtol)
+    nblk, ngeo = len(blocks), n_data.shape[0]
+
+    # Loewdin-Shull sign per block per geometry, anchored on the most occupied
+    # block. Only sign(S_AB) = s_A s_B is observable, and it changes along a
+    # scan, so a single sign per block pair is not enough.
+    bsign = np.ones((ngeo, nblk))
+    for b in range(1, nblk):
+        v = sum(delta[:, p, q, p, q]
+                for p in blocks[0] for q in blocks[b] if p != q)
+        bsign[:, b] = np.where(np.abs(v) > 1e-13, np.sign(v), 1.0)
+
+    Xs, ys, tags = [], [], []
+    for i in range(nblk):
+        for j in range(i + 1, nblk):
+            A, B = blocks[i], blocks[j]
+            cross = [(p, q) for p in A for q in B if p != q]
+            nintra = sum(1 for p, q in cross if gem.get(p, -1) == gem.get(q, -2))
+            if nintra == 0:
+                continue                      # purely inter-geminal: PNOF5 -> 0
+            slots = {"ppqq": lambda p, q: (p, p, q, q),
+                     "pqqp": lambda p, q: (p, q, q, p),
+                     "pqpq": lambda p, q: (p, q, p, q)}[pattern]
+            y = sum(delta[(slice(None),) + slots(p, q)] for p, q in cross) / nintra
+            if pattern == "pqpq":
+                y = y * bsign[:, i] * bsign[:, j]
+            nA, nB = n[:, A].mean(1), n[:, B].mean(1)
+            Xs.append(np.column_stack([nA, nB, 1.0 - nA, 1.0 - nB]))
+            ys.append(y)
+            tags += [f"{A}x{B}"] * ngeo
+    if not Xs:
+        return None, None, None, blocks
+    return (np.vstack(Xs), np.concatenate(ys),
+            ["n_p", "n_q", "h_p", "h_q"], blocks)
+
+
+def _block_dataset(n_data, rdm2_no_data, same_pair, ls_sign, pattern, subset):
     """Build one signed cumulant dataset for an off-diagonal J/K/L block.
 
     Pools every geometry and canonical orbital pair p < q. The target uses
@@ -1231,8 +1416,8 @@ def _block_dataset(n_data, rdm2_no_data, same_pair, sgn, pattern, subset):
         raise ValueError(f"unknown block subset '{subset}'")
     if same_pair is None:
         raise ValueError("intra/inter block fitting requires orbital subspaces")
-    if sgn is None:
-        raise ValueError("every J/K/L block fit requires the sgn descriptor")
+    if ls_sign is None:
+        raise ValueError("every J/K/L block fit requires Loewdin-Shull signs")
     n = n_data / 2.0
     sep = 0.5 * hf_rdm2(n_data)
     D = 0.5 * rdm2_no_data
@@ -1264,10 +1449,13 @@ def _block_dataset(n_data, rdm2_no_data, same_pair, sgn, pattern, subset):
                     f"{max_symmetry_error:.3e} > {RDM2_SYM_TOL:.3e}"
                 )
             y = target_slots.mean(axis=1)
+            if pattern == "pqpq":
+                # Only block linear in c, so the only one whose sign the
+                # occupations cannot express: regress the magnitude and
+                # reapply s_p*s_q at reconstruction. J/K go as |c|^2.
+                y = y * ls_sign[:, p] * ls_sign[:, q]
             cols = [n[:, p], n[:, q], 1.0 - n[:, p], 1.0 - n[:, q]]
             names = ["n_p", "n_q", "h_p", "h_q"]
-            cols.append(np.full(n_samples, sgn[p, q]))
-            names.append("sgn")
             Xs.append(np.column_stack(cols))
             ys.append(y)
     if not Xs:
@@ -1339,6 +1527,8 @@ def _write_block_expression_artifact(
         "inactive_orbitals": list(map(int, inactive)),
         "symbolic_regression": {
             "model_selection": pysr_settings["model_selection"],
+            "batching": pysr_settings["batching"],
+            "batch_size": pysr_settings["batch_size"],
             "elementwise_loss": pysr_settings["elementwise_loss"],
             "precision": int(pysr_settings["precision"]),
             "binary_operators": list(pysr_settings["binary_operators"]),
@@ -1392,6 +1582,16 @@ def run_jkl_block_discovery(molecule=None, basis=None):
     )
     print(f"auto-derived orbital subspaces (mutual information): {pairs}")
     same_pair, sgn = _orbital_pairing(n_data.mean(0), pairs)
+    ls_sign = _ls_signs(n_data, rdm2_no_data, same_pair)
+    bad, checked = _ls_sign_consistency(n_data, rdm2_no_data, same_pair, ls_sign)
+    print(f"Loewdin-Shull signs: {checked} pair signs checked, "
+          f"{bad} not reproduced by s_p*s_q "
+          f"({100.0 * bad / max(checked, 1):.2f}%)")
+    if bad:
+        print("  WARNING: the sign structure does not factorise; folding it "
+              "out of the pqpq target discards information")
+    flips = int(np.count_nonzero(np.any(np.diff(ls_sign, axis=0) != 0, axis=1)))
+    print(f"  s_p changes at {flips} of {ls_sign.shape[0] - 1} geometry steps")
     active = _active_orbitals(same_pair)
     print(f"active orbitals (in a subspace): {active}")
     inactive = sorted(set(range(norb)) - set(active))
@@ -1489,9 +1689,28 @@ def run_jkl_block_discovery(molecule=None, basis=None):
     try:
         for key, pattern, subset, note in jobs:
             sink.clear()
-            X, y, names = _block_dataset(
-                n_data, rdm2_no_data, same_pair, sgn, pattern, subset
-            )
+            if _jkl_target() == "blockinvariant":
+                # The block contraction has no intra/inter split: each block pair
+                # carries N_intra copies of the intra law and the inter pairs
+                # contribute zero, so the sum divided by N_intra IS the intra
+                # law. Inter jobs are therefore skipped, and the reconstruction
+                # leaves those pairs at the mean field -- exactly PNOF5's
+                # inter = 0.
+                if subset == "inter":
+                    X = y = names = None
+                    blocks = None
+                else:
+                    X, y, names, blocks = _block_invariant_dataset(
+                        n_data, rdm2_no_data, pairs, pattern,
+                        float(getattr(cfg, "JKL_BLOCK_RTOL", 1e-5))
+                    )
+                    if X is not None:
+                        print(f"  {key}: blocks {[len(b) for b in blocks]} "
+                              f"-> {X.shape[0]} gauge-invariant rows")
+            else:
+                X, y, names = _block_dataset(
+                    n_data, rdm2_no_data, same_pair, ls_sign, pattern, subset
+                )
             if X is None:
                 job_details[key] = {"skipped": True, "training_rows": 0}
                 _save(results, "running")

@@ -328,6 +328,107 @@ else:
     perm = np.arange(norb)
 _report_rdm2_symmetry("NO (tracked)", rdm2_no_tr, RDM2_SYM_TOL)
 
+# --- Gauge fixing inside degenerate NO subspaces ---
+# When two natural occupations coincide the NOs spanning that eigenspace are
+# defined only up to a unitary rotation: the 1-RDM is invariant under it, the
+# 2-RDM is not, so "the 2-RDM in the NO basis" is not well defined until a basis
+# is chosen (Giesbertz, Phys. Rev. A 102, 052814 (2020)). Choose it by
+# Pipek-Mezey localisation on atomic Mulliken populations, which uses only
+# orbitals and nuclei and never the 2-RDM, so it cannot bias a test of the
+# J/K/L laws. PM alone leaves the labelling free -- orbital i on fragment A
+# versus the swap is equally localised -- so each block is then ordered by its
+# population-weighted atomic centroid, which keeps the basis continuous along a
+# scan.
+GAUGE_FIX_DEGENERATE = {GAUGE_FIX_DEGENERATE}
+GAUGE_DEGENERACY_RTOL = {GAUGE_DEGENERACY_RTOL}
+
+
+def _degenerate_blocks(occ_vec, rtol):
+    order = np.argsort(-occ_vec)
+    blocks = []
+    cur = [int(order[0])]
+    for p in order[1:]:
+        p = int(p)
+        if abs(occ_vec[p] - occ_vec[cur[0]]) <= rtol * max(abs(occ_vec[cur[0]]), 1e-12):
+            cur.append(p)
+        else:
+            blocks.append(sorted(cur))
+            cur = [p]
+    blocks.append(sorted(cur))
+    return [b for b in blocks if len(b) > 1]
+
+
+def _pm_gauge(C, occ_vec, S_ovlp, ao_atom, rtol, sweeps=40):
+    nmo = C.shape[1]
+    natom = int(ao_atom.max()) + 1
+    V = np.eye(nmo)
+    SC = S_ovlp @ C
+    Q = np.empty((natom, nmo, nmo))
+    for A in range(natom):
+        sel = ao_atom == A
+        M = C[sel].T @ SC[sel]
+        Q[A] = 0.5 * (M + M.T)
+    blocks = _degenerate_blocks(occ_vec, rtol)
+    for blk in blocks:
+        for _ in range(sweeps):
+            shift = 0.0
+            for a in range(len(blk)):
+                for b in range(a + 1, len(blk)):
+                    i, j = blk[a], blk[b]
+                    Qi, Qj, Qij = Q[:, i, i], Q[:, j, j], Q[:, i, j]
+                    num = np.sum(Qij * (Qi - Qj))
+                    den = np.sum(Qij ** 2 - 0.25 * (Qi - Qj) ** 2)
+                    t = 0.25 * np.arctan2(num, -den)
+                    if abs(t) < 1e-14:
+                        continue
+                    shift = max(shift, abs(t))
+                    cth, sth = np.cos(t), np.sin(t)
+                    Rj = np.eye(nmo)
+                    Rj[i, i] = cth
+                    Rj[j, j] = cth
+                    Rj[i, j] = -sth
+                    Rj[j, i] = sth
+                    V = V @ Rj
+                    Q = np.einsum("ai,Aab,bj->Aij", Rj, Q, Rj, optimize=True)
+            if shift < 1e-12:
+                break
+    for blk in blocks:
+        cen = []
+        for i in blk:
+            q = np.abs(np.array([Q[A][i, i] for A in range(natom)]))
+            cen.append(float((np.arange(natom) * q).sum() / max(q.sum(), 1e-300)))
+        order = [blk[t] for t in np.argsort(cen)]
+        if order != blk:
+            P = np.eye(nmo)
+            eye = np.eye(nmo)
+            for dst, src in zip(blk, order):
+                P[:, dst] = eye[:, src]
+            V = V @ P
+    return V, blocks
+
+
+gauge_blocks = []
+if GAUGE_FIX_DEGENERATE:
+    _ao_atom = np.empty(mol.nao, dtype=int)
+    for _a, _sl in enumerate(mol.aoslice_by_atom()):
+        _ao_atom[_sl[2]:_sl[3]] = _a
+    V_gauge, gauge_blocks = _pm_gauge(
+        C_no_tr, occ_tr, mol.intor("int1e_ovlp"), _ao_atom, GAUGE_DEGENERACY_RTOL
+    )
+    if gauge_blocks:
+        print("Gauge fix: degenerate NO blocks " + repr(gauge_blocks))
+        C_no_tr = C_no_tr @ V_gauge
+        rdm1_no_tr = V_gauge.T @ rdm1_no_tr @ V_gauge
+        rdm2_no_tr = np.einsum(
+            "pi,qj,rk,sl,pqrs->ijkl",
+            V_gauge, V_gauge, V_gauge, V_gauge, rdm2_no_tr, optimize=True
+        )
+        U_tr = U_tr @ V_gauge
+        occ_tr = np.real(np.diag(rdm1_no_tr))
+        _report_rdm2_symmetry("NO (gauge-fixed)", rdm2_no_tr, RDM2_SYM_TOL)
+    else:
+        print("Gauge fix: no degenerate NO block at this geometry")
+
 # --- Orbital mutual information I_ij in the tracked NO basis ---
 # Fermionic two-orbital von Neumann entropies from the FCI vector:
 #   I_ij = s(1)_i + s(1)_j - s(2)_ij  (total correlation between orbitals i,j).
@@ -386,8 +487,13 @@ def _mutual_information(ci, norb, nelec):
             I[p, q] = I[q, p] = s1[p] + s1[q] - _ent([p, norb + p, q, norb + q])
     return I
 
-ci_no_diag = fci.addons.transform_ci_for_orbital_rotation(fcivec, norb, nelec, U_diag)
-mutual_info = _mutual_information(ci_no_diag, norb, nelec)[np.ix_(perm, perm)]
+# U_tr carries the tracking permutation, the phase AND the gauge rotation, so
+# the CI vector goes straight to the final basis. Permuting a mutual-information
+# matrix computed in the raw basis would be stale once the gauge has mixed
+# orbitals inside a degenerate block -- which is why this cannot be a
+# post-processing step.
+ci_no_final = fci.addons.transform_ci_for_orbital_rotation(fcivec, norb, nelec, U_tr)
+mutual_info = _mutual_information(ci_no_final, norb, nelec)
 
 # --- Energies ---
 E_rhf = mf.e_tot

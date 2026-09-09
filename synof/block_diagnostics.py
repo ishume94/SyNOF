@@ -101,8 +101,17 @@ def pnof5_limit_diagnostics(D, occupations, same_pair, sgn):
     if occupations.shape != D.shape[:2]:
         raise ValueError("occupations must have shape (n_geometry,norb).")
     norb = D.shape[1]
-    if same_pair.shape != (norb, norb) or sgn.shape != (norb, norb):
-        raise ValueError("same_pair and sgn must have shape (norb,norb).")
+    if same_pair.shape != (norb, norb):
+        raise ValueError("same_pair must have shape (norb,norb).")
+    # sgn may be the legacy static (norb,norb) descriptor or per-geometry
+    # Loewdin-Shull signs of shape (n_geometry,norb). The static form assigns
+    # s_p from an occupation threshold, which cannot separate orbitals that
+    # share an occupation, so it misstates the PNOF5 reference in larger bases.
+    per_geometry = sgn.shape == D.shape[:2] and sgn.shape != (norb, norb)
+    if not per_geometry and sgn.shape != (norb, norb):
+        raise ValueError(
+            "sgn must have shape (norb,norb) or (n_geometry,norb)."
+        )
 
     n = 0.5 * occupations
     blocks = extract_jkl(D)
@@ -132,7 +141,8 @@ def pnof5_limit_diagnostics(D, occupations, same_pair, sgn):
                 expected = {
                     "J": -2.0 * product,
                     "K": product,
-                    "L": sgn[p, q] * np.sqrt(np.maximum(product, 0.0)),
+                    "L": (sgn[:, p] * sgn[:, q] if per_geometry
+                          else sgn[p, q]) * np.sqrt(np.maximum(product, 0.0)),
                 }
                 for name in ("J", "K", "L"):
                     intra_errors[name].append(np.abs(delta[name] - expected[name]))

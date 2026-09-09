@@ -230,10 +230,17 @@ def get_calculation_directory(
         for_write=False):
     """Resolve the basis- and solver-aware dataset directory.
 
-    The historical PySCF-FCI name is intentionally unchanged. Quantum Package
-    writes to ``<dataset>_calculations/<dataset>_basis_<basis>_calculations``.
-    Its manifest, rather than a solver suffix in the folder name, identifies
-    the backend. Earlier solver-suffixed QP datasets remain a read fallback.
+    Every run of one molecule lives under a single ``<dataset>_Results``
+    folder, with the basis (and, for Quantum Package, the solver) in the leaf
+    name::
+
+        <dataset>_Results/<dataset>_basis_<basis>_calculations
+        <dataset>_Results/<dataset>_basis_<basis>_quantum_package_calculations
+
+    Datasets written before this grouping existed sit directly beside the
+    repository root, or under ``<dataset>_calculations`` for Quantum Package.
+    Those remain read fallbacks, so existing scans keep resolving; only new
+    datasets are created inside ``<dataset>_Results``.
     """
     if basis is None:
         from synof.config import BASIS
@@ -252,34 +259,40 @@ def get_calculation_directory(
         geometry_source, geometry_source
     )
 
+    results_root = _calculation_path(parent, f"{dataset}_Results")
+    basis_leaf = f"{dataset}_basis_{basis_directory_slug(basis)}_calculations"
+
     if selected_backend == "quantum_package":
-        molecule_directory = _calculation_path(
-            parent, f"{dataset}_calculations"
-        )
-        canonical = _calculation_path(
-            molecule_directory,
-            f"{dataset}_basis_{basis_directory_slug(basis)}_calculations",
-        )
-        legacy_qp = _calculation_path(
-            parent,
+        qp_leaf = (
             f"{dataset}_basis_{basis_directory_slug(basis)}"
-            "_quantum_package_calculations",
+            "_quantum_package_calculations"
         )
-        canonical_valid = _validated_manifest_directory(
-            canonical, dataset, geometry_mode, requested, selected_backend
+        canonical = _calculation_path(results_root, qp_leaf)
+        # Layouts predating the <dataset>_Results grouping, newest first.
+        fallbacks = (
+            _calculation_path(
+                _calculation_path(parent, f"{dataset}_calculations"),
+                basis_leaf,
+            ),
+            _calculation_path(parent, qp_leaf),
         )
-        if for_write or canonical_valid:
-            return canonical
-        if _validated_manifest_directory(
-                legacy_qp, dataset, geometry_mode, requested,
+        if for_write or _validated_manifest_directory(
+                canonical, dataset, geometry_mode, requested,
                 selected_backend):
-            return legacy_qp
+            return canonical
+        for candidate in fallbacks:
+            if _validated_manifest_directory(
+                    candidate, dataset, geometry_mode, requested,
+                    selected_backend):
+                return candidate
         return canonical
 
-    basis_directory = _calculation_path(
-        parent,
-        f"{dataset}_basis_{basis_directory_slug(basis)}_calculations",
-    )
+    basis_directory = _calculation_path(results_root, basis_leaf)
+    if not for_write and not os.path.isdir(basis_directory):
+        # Pre-grouping PySCF datasets sat directly under the repository root.
+        flat = _calculation_path(parent, basis_leaf)
+        if os.path.isdir(flat) and _directory_has_entries(flat):
+            basis_directory = flat
     basis_directory_exists = os.path.isdir(basis_directory)
     basis_manifest = os.path.join(
         basis_directory, CALCULATION_MANIFEST

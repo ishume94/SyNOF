@@ -11,7 +11,7 @@ from synof.analysis import (
     compute_frobenius_diff,
 )
 from synof.template import TEMPLATE
-from synof.utils import get_calculation_name
+from synof.utils import get_calculation_name, get_calculation_directory
 
 
 def _threshold_tag(threshold):
@@ -35,7 +35,7 @@ def _rdm2_is_sdp(rdm2, tol):
     return is_sdp, min_eig, max_antiherm
 
 
-def _collect_fci_energy_and_rdm2_from_files(mol_name):
+def _collect_fci_energy_and_rdm2_from_files(mol_name, basis=None):
     """
     Load FCI energies and FCI 2-RDM tensors directly from pipeline output files.
     Returns arrays sorted by geometry R:
@@ -43,7 +43,7 @@ def _collect_fci_energy_and_rdm2_from_files(mol_name):
     """
     from .analysis import _parse_R_from_folder
 
-    base = f"{mol_name}_calculations"
+    base = get_calculation_directory(TEMPLATE, basis=basis)
     rows = []
 
     for root, _, files in os.walk(base):
@@ -106,7 +106,7 @@ def _rdm2_trace(rdm2):
     return float(np.real(np.einsum("pprr->", rdm2)))
 
 
-def _collect_trace_targets_from_occ_files(mol_name):
+def _collect_trace_targets_from_occ_files(mol_name, basis=None):
     """
     Build trace targets N(N-1) from spin-summed occupations for each geometry.
     Returns arrays sorted by geometry R:
@@ -115,7 +115,7 @@ def _collect_trace_targets_from_occ_files(mol_name):
     from natsort import natsorted
     from .analysis import _parse_R_from_folder
 
-    base = f"{mol_name}_calculations"
+    base = get_calculation_directory(TEMPLATE, basis=basis)
     occ_files = []
 
     for root, _, files in os.walk(base):
@@ -169,7 +169,8 @@ def plot_predicted_energy_sdp(Yhat_tensor, basis=BASIS, tol=RDM2_SDP_TOL):
     print("=" * 60)
 
     mol_name = get_calculation_name(TEMPLATE)
-    plots_dir = os.path.join(f"{mol_name}_calculations", "plots")
+    plots_dir = os.path.join(
+        get_calculation_directory(TEMPLATE, basis=basis), "plots")
     os.makedirs(plots_dir, exist_ok=True)
 
     R_pred, E_pred = compute_energy_from_predicted_2rdm(Yhat_tensor, basis=basis)
@@ -199,7 +200,7 @@ def plot_predicted_energy_sdp(Yhat_tensor, basis=BASIS, tol=RDM2_SDP_TOL):
     print(f"Saved: {diag_path}")
 
     # FullCI reference data (loaded directly from pipeline files)
-    R_fci, E_fci_ref, rdm2_fci = _collect_fci_energy_and_rdm2_from_files(mol_name)
+    R_fci, E_fci_ref, rdm2_fci = _collect_fci_energy_and_rdm2_from_files(mol_name, basis=basis)
     fci_sdp_flags, fci_min_eigs, fci_max_antiherms = _compute_sdp_diagnostics(rdm2_fci, tol)
 
     plt.figure()
@@ -228,7 +229,7 @@ def plot_predicted_energy_sdp(Yhat_tensor, basis=BASIS, tol=RDM2_SDP_TOL):
     if not np.allclose(R_pred, R_fci):
         raise ValueError("Inconsistent R grids between predicted and FullCI datasets.")
 
-    R_occ, trace_targets, n_electrons = _collect_trace_targets_from_occ_files(mol_name)
+    R_occ, trace_targets, n_electrons = _collect_trace_targets_from_occ_files(mol_name, basis=basis)
     if not np.allclose(R_pred, R_occ):
         raise ValueError("Inconsistent R grids between predicted tensors and occupation files.")
 
@@ -265,7 +266,8 @@ def plot_predicted_energy_sdp(Yhat_tensor, basis=BASIS, tol=RDM2_SDP_TOL):
 
 
 def plot_thresholded_fci_energy_and_error(
-    R_values, E_fci_ref, E_thresholded, threshold, plots_dir=None, output_tag=""
+    R_values, E_fci_ref, E_thresholded, threshold, plots_dir=None, output_tag="",
+    basis=None
 ):
     """
     Plot the FullCI PES and the threshold-pruned FullCI PES, and also save
@@ -279,7 +281,8 @@ def plot_thresholded_fci_energy_and_error(
 
     if plots_dir is None:
         mol_name = get_calculation_name(TEMPLATE)
-        plots_dir = os.path.join(f"{mol_name}_calculations", "plots")
+        plots_dir = os.path.join(
+            get_calculation_directory(TEMPLATE, basis=basis), "plots")
     os.makedirs(plots_dir, exist_ok=True)
 
     plt.figure()
@@ -323,7 +326,8 @@ def plot_thresholded_fci_energy_and_error(
 
 
 def plot_thresholded_fci_pruning_fraction(
-    R_values, zeroed_fraction, threshold, plots_dir=None, output_tag=""
+    R_values, zeroed_fraction, threshold, plots_dir=None, output_tag="",
+    basis=None
 ):
     """
     Plot the fraction of zeroed FullCI 2-RDM elements along the PES.
@@ -333,7 +337,8 @@ def plot_thresholded_fci_pruning_fraction(
 
     if plots_dir is None:
         mol_name = get_calculation_name(TEMPLATE)
-        plots_dir = os.path.join(f"{mol_name}_calculations", "plots")
+        plots_dir = os.path.join(
+            get_calculation_directory(TEMPLATE, basis=basis), "plots")
     os.makedirs(plots_dir, exist_ok=True)
 
     plt.figure()
@@ -360,7 +365,7 @@ def plot_individual_rdm_elements(Yhat_tensor, eq_tensor=None, basis=BASIS):
     from natsort import natsorted
     
     mol_name = get_calculation_name(TEMPLATE)
-    base = f"{mol_name}_calculations"
+    base = get_calculation_directory(TEMPLATE, basis=basis)
     
     # Load FCI 2-RDM data
     rdm2_files = []
@@ -470,7 +475,7 @@ def plot_diagonal_rdm_elements_only(Yhat_tensor, eq_tensor=None, basis=BASIS):
     from natsort import natsorted
     
     mol_name = get_calculation_name(TEMPLATE)
-    base = f"{mol_name}_calculations"
+    base = get_calculation_directory(TEMPLATE, basis=basis)
     
     # Load FCI 2-RDM data
     rdm2_files = []
@@ -573,7 +578,7 @@ def plot_selected_rdm_elements(Yhat_tensor, element_indices=None, basis=BASIS):
     from natsort import natsorted
     
     mol_name = get_calculation_name(TEMPLATE)
-    base = f"{mol_name}_calculations"
+    base = get_calculation_directory(TEMPLATE, basis=basis)
     
     # Load FCI 2-RDM data
     rdm2_files = []
@@ -653,7 +658,8 @@ def plot_energies_and_frobenius(Yhat_tensor, eq_tensor=None, basis=BASIS, plot_a
     
     # Get molecule name and create plots subdirectory
     mol_name = get_calculation_name(TEMPLATE)
-    plots_dir = os.path.join(f"{mol_name}_calculations", "plots")
+    plots_dir = os.path.join(
+        get_calculation_directory(TEMPLATE, basis=basis), "plots")
     os.makedirs(plots_dir, exist_ok=True)
     
     R_fci, E_fci_ref, E_from_2rdm = compute_energy_from_fci_2rdm(basis=basis)

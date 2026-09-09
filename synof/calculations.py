@@ -12,6 +12,7 @@ from .utils import (
 from .template import TEMPLATE, generate_atom_geometry
 from .config import POINTS, R_MIN, R_MAX, BASIS, MOLECULE, RDM2_SYM_TOL
 from .config import USE_MOM
+from .config import GAUGE_FIX_DEGENERATE, GAUGE_DEGENERACY_RTOL
 
 R_values = np.linspace(R_MIN, R_MAX, POINTS)
 
@@ -77,7 +78,9 @@ def run_files_organized(backend=None):
                     NAME=filename,
                     BASIS=BASIS,
                     RDM2_SYM_TOL=RDM2_SYM_TOL,
-                    USE_MOM=USE_MOM
+                    USE_MOM=USE_MOM,
+                    GAUGE_FIX_DEGENERATE=GAUGE_FIX_DEGENERATE,
+                    GAUGE_DEGENERACY_RTOL=GAUGE_DEGENERACY_RTOL
                 ))
             total_new_files += 1
 

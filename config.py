@@ -6,7 +6,7 @@ POINTS = 100
 R_MIN = 0.5
 R_MAX = 5.0
 # Changing BASIS automatically selects a separate calculation dataset.
-BASIS = "sto3g"
+BASIS = "ccpvdz"
 
 # What `python main.py` learns after the data exists.
 #   "element"  : historical independent regression of each 2-RDM element.
@@ -44,7 +44,7 @@ QP_RETAIN_RAW_WORKFILES = False
 # Geometry selection
 # Supported values for MOLECULE:
 #   H2, LiH, He2, Be2, H4_linear, H6_linear, H8_linear,H4_rectangular, H4_square_to_2H2, H4_2H2,H8_cube, H20_cube, H2O, NH3
-MOLECULE = "H4_2H2"
+MOLECULE = "LiH"
 
 # Geometry-specific parameters (R is used as the bond length/scale)
 # H4_rectangular: original fixed-aspect path. R is the short side and the long
@@ -61,6 +61,25 @@ MOLECULE = "H4_2H2"
 H4_RECT_ASPECT = 1.5
 H4_SQUARE_TO_2H2_BOND = 1.4
 H4_2H2_SEPARATION = 8.0
+
+# What the J/K/L regression fits.
+#   "element"        : one row per orbital pair (the historical target). Correct
+#                      where occupations are non-degenerate. Where they are
+#                      degenerate the individual 2-RDM element is not well
+#                      defined -- any rotation inside that eigenspace changes it
+#                      while leaving the 1-RDM alone -- so the law it learns is
+#                      gauge dependent. On H4_2H2 it converges to PNOF5/2 with
+#                      spurious inter-geminal terms rather than PNOF5.
+#   "blockinvariant" : sum each pattern over pairs of degenerate blocks and fit
+#                      that. The sum is gauge invariant; with singleton blocks it
+#                      reduces EXACTLY to "element", so it is a strict
+#                      generalisation, not an alternative. Recovers PNOF5 on
+#                      H4_2H2 from the raw data with no gauge fixing.
+JKL_TARGET = "blockinvariant"
+# Occupations within this relative tolerance are treated as degenerate. Below
+# the smallest accidental near-degeneracy and above the largest symmetry-enforced
+# one; 1e-5 is the only value tested safe on H2, H4_2H2 and H4_linear.
+JKL_BLOCK_RTOL = 1e-5
 
 # How the 2-RDM is rebuilt from the fitted J/K/L laws for the diagnostics.
 #   "pnof"   : functional prediction. Mean field + learned cumulant, analytic
@@ -86,11 +105,38 @@ NH3_ANGLE_DEG = 107.0
 # independent RHF with NOs in the raw eigh order.
 USE_MOM = True
 
+# Degenerate natural orbitals are defined only up to a unitary rotation, which
+# leaves the 1-RDM alone but changes the 2-RDM. True picks a basis by
+# Pipek-Mezey localisation so the stored 2-RDM is well defined; it is a no-op
+# wherever no occupations coincide, so H2 and H4_linear are untouched.
+# Without it, H4_2H2 elements are PNOF5/2 with the other half in the pairs the
+# ansatz calls inter, and the reconstructed energy is off by ~350 mHa.
+# RTOL must sit BELOW the smallest accidental near-degeneracy and ABOVE the
+# largest symmetry-enforced one; 1e-5 is the only value tested safe on H2,
+# H4_2H2 and H4_linear in every basis on disk.
+GAUGE_FIX_DEGENERATE = True
+GAUGE_DEGENERACY_RTOL = 1e-5
+
 # 2-RDM symmetry validation tolerance (max absolute deviation)
 RDM2_SYM_TOL = 1e-8
 
-# 2-RDM positive semidefinite check tolerance (min eigenvalue >= -tol)
-RDM2_SDP_TOL = 1e-4
+# 2-RDM positive semidefinite check tolerance (min eigenvalue >= -tol).
+# GROUNDED, not guessed. The 2-RDM is truncated at RDM2_TRUNCATION_TOL when it
+# is written, and that truncation -- not FCI convergence -- sets the floor of the
+# D-condition spectrum: a perturbation of size d with ~norb nonzeros per row
+# shifts eigenvalues by at most ~norb*d. Measured on the EXACT FCI 2-RDM, which
+# is N-representable by construction so every negative value is numerical:
+#     norb= 2 (H2/sto3g)        min eig -5.7e-16   (1.3 x machine epsilon)
+#     norb= 4 (H4_2H2/sto3g)    min eig -7.9e-16
+#     norb= 8 (H4_linear/631g)  min eig -5.4e-10
+#     norb=20 (H4_2H2/ccpvdz)   min eig -1.2e-09   vs bound norb*1e-10 = 2.0e-09
+# 1e-8 is ~10x the worst observed floor and covers norb up to ~20. Raise it in
+# proportion to norb for larger systems. The per-geometry spectrum is written to
+# sdp_spectrum_<variant>.json so the actual margin can be inspected rather than
+# trusted.
+RDM2_SDP_TOL = 1e-8
+# Must match the truncation applied in synof/template.py when the 2-RDM is saved.
+RDM2_TRUNCATION_TOL = 1e-10
 
 # Symbolic regression (PySR) settings
 # Unary operators used in `unary_operators` for PySRRegressor
@@ -132,7 +178,14 @@ COMPLEXITY_OF_VARIABLES = 1
 COMPLEXITY_OF_OPERATORS = None
 # False disables constant optimization entirely: PySR may then only use numbers
 # it stumbles upon, not tuned ones. Blunt, but the strongest possible penalty.
-SHOULD_OPTIMIZE_CONSTANTS = False
+SHOULD_OPTIMIZE_CONSTANTS = True
+
+# Mini-batching speeds up the search only: PySR still scores against the full
+# dataset for the hall of fame, so Pareto losses and MODEL_SELECTION stay exact.
+# Installed PySR 1.5.10 takes a bool (default False) and batch_size int
+# (default 50); "auto" here means "omit the flag and let PySR decide".
+BATCHING = False
+BATCH_SIZE = 50
 
 BINARY_OPERATORS = ["+", "-", "*", "/"]
 MAXSIZE = 30 
@@ -140,7 +193,7 @@ MAXDEPTH = 20
 POPULATIONS = 200
 POPULATION_SIZE = 30
 NITERATIONS = 1000
-EARLY_STOP_CONDITION = "f(loss, complexity) = (loss < 1e-6)"
+EARLY_STOP_CONDITION = "f(loss, complexity) = (loss < 1e-5)"
 # Warmup until 2% finished
 WARMUP_MAXSIZE_BY = 0.2 * 0.001
 

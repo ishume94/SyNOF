@@ -20,6 +20,7 @@ cumulant plots for the saved raw and clean expressions.
 """
 import json
 import os
+import math
 import numpy as np
 import sympy as sp
 import matplotlib.pyplot as plt
@@ -28,6 +29,7 @@ from synof.utils import get_calculation_directory, get_calculation_name
 from synof.template import TEMPLATE
 from synof import config as cfg
 from synof.regression import (load_regression_data, _orbital_pairing,
+                              _ls_signs,
                               _active_orbitals, hf_rdm2,
                               _mutual_information_pairing,
                               _block_equivalent_indices,
@@ -57,6 +59,49 @@ def _sdp_diagnostics(Yhat, tol):
         flags.append(max_antiherm <= tol and me >= -tol)
     return (np.array(flags, dtype=bool), np.array(mins, dtype=float),
             np.array(antiherm, dtype=float))
+
+
+def _sdp_spectrum(Yhat):
+    """Per-geometry D-matrix spectrum plus the closed-form per-block margins.
+
+    D[(p,r),(q,s)] = Gamma_pqrs must be positive semidefinite. Each J/K/L pattern
+    occupies a 2x2 sector of D, so each has a closed form:
+      J/K, basis {|pq>,|qp>} : [[J,K],[K,J]] -> eigenvalues J +/- K -> J >= |K|
+      L,   basis {|pp>,|qq>} : [[d_p,L],[L,d_q]]    -> sqrt(d_p d_q) >= |L|
+      diagonal                                       -> d_p >= 0
+    These are necessary, not sufficient, so min_eig of the full D is kept too.
+    """
+    ns, norb = Yhat.shape[0], Yhat.shape[1]
+    out = []
+    for i in range(ns):
+        mat = Yhat[i].transpose(0, 2, 1, 3).reshape(norb * norb, norb * norb)
+        w = np.linalg.eigvalsh(0.5 * (mat + mat.conj().T))
+        jk = np.inf
+        lb = np.inf
+        dg = np.inf
+        for p in range(norb):
+            dg = min(dg, float(Yhat[i, p, p, p, p]))
+            for q in range(norb):
+                if p == q:
+                    continue
+                J = float(Yhat[i, p, p, q, q])
+                K = float(Yhat[i, p, q, q, p])
+                L = float(Yhat[i, p, q, p, q])
+                jk = min(jk, J - abs(K))
+                dp = float(Yhat[i, p, p, p, p])
+                dq = float(Yhat[i, q, q, q, q])
+                lb = min(lb, math.sqrt(max(dp * dq, 0.0)) - abs(L))
+        out.append({
+            "min_eig": float(w.min()),
+            "max_eig": float(w.max()),
+            "relative_min_eig": float(w.min() / w.max()) if w.max() else float("nan"),
+            "n_negative_beyond_floor": int(np.count_nonzero(w < -norb * cfg.RDM2_TRUNCATION_TOL)),
+            "margin_J_minus_absK": float(jk),
+            "margin_sqrt_dd_minus_absL": float(lb),
+            "margin_diagonal": float(dg),
+            "eigenvalues_smallest_10": [float(x) for x in np.sort(w)[:10]],
+        })
+    return out
 
 
 def _read_block_eqs(log_path, expression_variant="raw"):
@@ -115,7 +160,7 @@ def _equations_from_results(results, expression_variant="raw"):
 
 
 def _reconstruct_block_2rdm(eqs, n_data, rdm2_no_data, same_pair, sgn, active,
-                            ansatz="pnof"):
+                            ansatz="pnof", ls_sign=None):
     """Evaluate each p < q law once and copy it to all equivalent block slots.
 
     ansatz="pnof" keeps the reconstruction self-contained: the PNOF 2-RDM is
@@ -152,6 +197,13 @@ def _reconstruct_block_2rdm(eqs, n_data, rdm2_no_data, same_pair, sgn, active,
                 delta = _eval_block(
                     eq, p, q, n_data, same_pair, sgn, n_samples
                 )
+                if pattern == "pqpq" and ls_sign is not None \
+                        and "sgn" not in eq:
+                    # The pqpq law was trained on the sign-folded magnitude, so
+                    # the Loewdin-Shull sign is reapplied here. Equations that
+                    # still reference `sgn` come from a pre-fold run and have it
+                    # baked in already -- reapplying would cancel it.
+                    delta = delta * ls_sign[:, p] * ls_sign[:, q]
                 for idx in _block_equivalent_indices(pattern, p, q):
                     Yhat[(slice(None),) + idx] = (
                         hf[(slice(None),) + idx] + 2.0 * delta
@@ -305,7 +357,7 @@ def _write_pnof5_limit_outputs(R, pred, fci, plots_dir, tag):
 def run_jkl_block_postprocessing(
         results=None, *, molecule=None, same_pair=None, sgn=None,
         output_tag="", basis=None, tolerance=None,
-        expression_variant="raw", ansatz=None):
+        expression_variant="raw", ansatz=None, eqs_override=None):
     """Reconstruct fitted blocks for an explicit dataset and generate plots.
 
     ansatz="pnof" (default, from cfg.JKL_RECONSTRUCTION) makes the reconstructed
@@ -320,7 +372,7 @@ def run_jkl_block_postprocessing(
     geometry_mode = cfg.MOLECULE if molecule is None else str(molecule)
     basis = cfg.BASIS if basis is None else str(basis)
     tol = cfg.RDM2_SDP_TOL if tolerance is None else float(tolerance)
-    if expression_variant not in {"raw", "clean"}:
+    if eqs_override is None and expression_variant not in {"raw", "clean"}:
         raise ValueError("expression_variant must be 'raw' or 'clean'")
     if (output_tag and not output_tag.startswith("_")) or any(
             token in output_tag for token in ("/", "\\", "..")):
@@ -375,8 +427,13 @@ def run_jkl_block_postprocessing(
     if results is None and not os.path.isfile(log_path) and os.path.isfile(legacy_log_path):
         print(f"Using legacy block-equation log: {legacy_log_path}")
         log_path = legacy_log_path
-    eqs = (_read_block_eqs(log_path, expression_variant) if results is None
-           else _equations_from_results(results, expression_variant))
+    # eqs_override lets a caller supply equations re-selected from the saved
+    # Pareto fronts under a different criterion. expression_variant is then only
+    # a folder label, so the output lands beside the raw/clean runs instead of
+    # overwriting them.
+    eqs = (dict(eqs_override) if eqs_override is not None
+           else (_read_block_eqs(log_path, expression_variant) if results is None
+                 else _equations_from_results(results, expression_variant)))
     if not eqs:
         raise ValueError("No fitted block equations are available for reconstruction.")
     active_indices = (list(range(norb)) if active is None else sorted(active))
@@ -391,14 +448,29 @@ def run_jkl_block_postprocessing(
         for regime in regimes
     }
     missing_keys = sorted(required_keys - set(eqs))
+    if missing_keys and str(getattr(cfg, "JKL_TARGET", "element")).lower() \
+            == "blockinvariant":
+        # The block-invariant target has no inter jobs by construction: a block
+        # pair carries N_intra copies of the intra law and the inter pairs
+        # contribute zero, so S_AB/N_intra IS the intra law. A missing inter
+        # equation therefore means "zero cumulant", which _pick_eq already
+        # delivers by leaving those pairs at the mean field -- exactly PNOF5's
+        # inter = 0. Only a missing INTRA law is a real failure.
+        dropped = [k for k in missing_keys if k.endswith("|inter")]
+        missing_keys = [k for k in missing_keys if not k.endswith("|inter")]
+        if dropped:
+            print(f"inter-subspace laws absent ({len(dropped)}, block-invariant "
+                  "target): those pairs keep the mean field, i.e. zero cumulant")
     if missing_keys:
         raise ValueError(
             "Missing fitted block equations: " + ", ".join(missing_keys)
         )
 
     print(f"reconstruction ansatz: {ansatz}")
+    ls_sign = _ls_signs(n_data, rdm2_no_data, same_pair)
     Yhat, hf = _reconstruct_block_2rdm(
-        eqs, n_data, rdm2_no_data, same_pair, sgn, active, ansatz=ansatz
+        eqs, n_data, rdm2_no_data, same_pair, sgn, active, ansatz=ansatz,
+        ls_sign=ls_sign
     )
 
     R, E_fci_ref, E_from_fci_rdm = compute_energy_from_fci_2rdm(
@@ -482,6 +554,7 @@ def run_jkl_block_postprocessing(
     print(f"Wrote {gamma_path}")
     print(f"Wrote {d_path}")
 
+    spectrum_pred = _sdp_spectrum(Yhat)
     sdp_flags, min_eigs, max_antiherm = _sdp_diagnostics(
         Dhat, tol
     )
@@ -511,8 +584,8 @@ def run_jkl_block_postprocessing(
 
     pnof5_pred = pnof5_fci = None
     if mol_name in {"H4_square_to_2H2", "H4_2H2"}:
-        pnof5_pred = pnof5_limit_diagnostics(Dhat, n_data, same_pair, sgn)
-        pnof5_fci = pnof5_limit_diagnostics(Dfci, n_data, same_pair, sgn)
+        pnof5_pred = pnof5_limit_diagnostics(Dhat, n_data, same_pair, ls_sign)
+        pnof5_fci = pnof5_limit_diagnostics(Dfci, n_data, same_pair, ls_sign)
         pnof5_path = _write_pnof5_limit_outputs(
             R, pnof5_pred, pnof5_fci, plots_dir, tag
         )
@@ -609,6 +682,37 @@ def run_jkl_block_postprocessing(
     with open(summary_path, "w") as fh:
         json.dump(summary, fh, indent=2, sort_keys=True)
     print(f"Wrote {summary_path}")
+
+    # Full D-condition spectrum, per geometry, in its own file. The pass/fail
+    # flag alone hides the margin; this lets the check be audited rather than
+    # trusted. derived_floor is the truncation-induced bound norb*RDM2_TRUNCATION_TOL
+    # below which a negative eigenvalue is numerical rather than physical.
+    spectrum_fci = _sdp_spectrum(rdm2_no_data)
+    derived_floor = float(norb * cfg.RDM2_TRUNCATION_TOL)
+    spectrum_path = os.path.join(
+        output_dir, f"sdp_spectrum_{expression_variant}{tag}.json"
+    )
+    with open(spectrum_path, "w") as fh:
+        json.dump({
+            "dataset": get_calculation_name(TEMPLATE, molecule=geometry_mode),
+            "basis": basis,
+            "norb": int(norb),
+            "expression_variant": expression_variant,
+            "ansatz": ansatz,
+            "tolerance_used": float(tol),
+            "rdm2_truncation_tol": float(cfg.RDM2_TRUNCATION_TOL),
+            "derived_floor_norb_times_truncation": derived_floor,
+            "condition_definitions": {
+                "D": "D[(p,r),(q,s)] = Gamma_pqrs must be PSD",
+                "margin_J_minus_absK": "2x2 sector {|pq>,|qp>}: eigenvalues J +/- K, needs J >= |K|",
+                "margin_sqrt_dd_minus_absL": "2x2 sector {|pp>,|qq>}: needs sqrt(G_pppp G_qqqq) >= |L|",
+                "margin_diagonal": "Gamma_pppp >= 0",
+            },
+            "R": [float(x) for x in R],
+            "predicted": spectrum_pred,
+            "fci": spectrum_fci,
+        }, fh, indent=2)
+    print(f"Wrote {spectrum_path}")
 
     R = np.asarray(R)
     plt.figure()
