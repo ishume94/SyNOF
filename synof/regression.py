@@ -577,7 +577,8 @@ def _print_pysr_settings(settings):
 def _fit_symbolic_regression(X, Y, loss_function=None, variable_names=None,
                              extra_unary_operators=None, binary_operators=None,
                              weights=None, sink=None, print_settings=True,
-                             output_directory=None, run_id=None):
+                             output_directory=None, run_id=None,
+                             expression_spec=None):
     # Import lazily so diagnostics and expression post-processing do not start
     # Julia when no symbolic-regression fit is requested.
     from pysr import PySRRegressor
@@ -662,6 +663,10 @@ def _fit_symbolic_regression(X, Y, loss_function=None, variable_names=None,
         kwargs["run_id"] = "trajectory"
         print("  [trajectory] logged L1 loss_function + deterministic serial")
 
+    if expression_spec is not None:
+        # Template fits combine several sub-expressions under one loss, so
+        # nested-operator limits keyed to a single tree do not apply.
+        kwargs["expression_spec"] = expression_spec
     if "sqrt" in settings["unary_operators"]:
         kwargs["nested_constraints"] = {"sqrt": {"sqrt": 0}}
     if output_directory is not None:
@@ -1403,6 +1408,77 @@ def _block_invariant_dataset(n_data, rdm2_no_data, pairs, pattern, rtol):
             ["n_p", "n_q", "h_p", "h_q"], blocks)
 
 
+def _joint_jkl_dataset(n_data, rdm2_no_data, pairs, rtol, constraint_weight):
+    """Stack J, K and L into ONE dataset, plus D-condition rows targeting zero.
+
+    Row type is selected by indicator columns, not a conditional: the template
+    combine function operates on whole vectors, so a ternary raises
+    "non-boolean used in boolean context".
+    """
+    parts, targets, weights = [], [], []
+    sizes = {}
+    elementwise = _jkl_target() == "element"
+    if elementwise:
+        # With the gauge fixed the elementwise target is already well posed, and
+        # it avoids the averaging error the block sum carries: blocks are
+        # degenerate only to ~1e-6, so a block-mean occupation is not exactly
+        # any orbital's. Measured on gauge-fixed H4_2H2/cc-pVDZ, elementwise is
+        # 5-6x closer on J and K.
+        same_pair, _ = _orbital_pairing(n_data.mean(0), pairs)
+        ls_sign = _ls_signs(n_data, rdm2_no_data, same_pair)
+    for k, pattern in enumerate(("ppqq", "pqqp", "pqpq")):
+        if elementwise:
+            X, y, names = _block_dataset(
+                n_data, rdm2_no_data, same_pair, ls_sign, pattern, "intra")
+            blocks = None
+        else:
+            X, y, names, blocks = _block_invariant_dataset(
+                n_data, rdm2_no_data, pairs, pattern, rtol)
+        if X is None:
+            return (None,) * 5
+        F = X[:, [names.index("n_p"), names.index("n_q")]]
+        ind = np.zeros((len(y), 4))
+        ind[:, k] = 1.0
+        parts.append(np.hstack([F, ind]))
+        targets.append(y)
+        weights.append(np.ones(len(y)))
+        sizes[pattern] = int(len(y))
+    grid = parts[0][:, :2]                       # constraint rows reuse the grid
+    ind = np.zeros((len(grid), 4))
+    ind[:, 3] = 1.0
+    parts.append(np.hstack([grid, ind]))
+    targets.append(np.zeros(len(grid)))
+    weights.append(float(constraint_weight) * np.ones(len(grid)))
+    sizes["constraint"] = int(len(grid))
+    return (np.float64(np.vstack(parts)), np.float64(np.concatenate(targets)),
+            np.float64(np.concatenate(weights)),
+            ["n_p", "n_q", "iJ", "iK", "iL", "iC"], sizes)
+
+
+# Mean-field coefficients, verified exactly against hf_rdm2:
+#   Gamma_ppqq = 4 n_p n_q + 2 fJ     Gamma_pqqp = -2 n_p n_q + 2 fK
+#   Gamma_pqpq = 2 fL                 Gamma_pppp = 2 n_p
+# so the D-condition 2x2 sectors are  J >= |K|  and  sqrt(n_p n_q) >= |fL|.
+_JOINT_COMBINE = (
+    "iJ * fJ(n_p, n_q) + iK * fK(n_p, n_q) + iL * fL(n_p, n_q) + "
+    "iC * (max(0.0, abs(-2*n_p*n_q + 2*fK(n_p, n_q)) "
+    "              - (4*n_p*n_q + 2*fJ(n_p, n_q)))"
+    "    + max(0.0, abs(fL(n_p, n_q)) - sqrt(max(n_p*n_q, 0.0))))"
+)
+
+
+def _split_template_equation(text):
+    """'fJ = ...; fK = ...; fL = ...' -> {'fJ': ..., ...} with #1,#2 renamed."""
+    out = {}
+    for piece in str(text).split(";"):
+        if "=" not in piece:
+            continue
+        lhs, rhs = piece.split("=", 1)
+        expr = rhs.strip().replace("#1", "n_p").replace("#2", "n_q")
+        out[lhs.strip()] = expr
+    return out
+
+
 def _block_dataset(n_data, rdm2_no_data, same_pair, ls_sign, pattern, subset):
     """Build one signed cumulant dataset for an off-diagonal J/K/L block.
 
@@ -1478,7 +1554,11 @@ def get_jkl_block_output_directory(molecule=None, basis=None):
     calculation_dir = get_calculation_directory(
         TEMPLATE, molecule=molecule, basis=basis
     )
-    return os.path.join(calculation_dir, "block_discovery", subdir)
+    # Tag the leaf with the regression-time flags so the four combinations of
+    # target x joint-loss can coexist and be compared instead of overwriting.
+    tag = f"{subdir}_{_jkl_target()}"
+    tag += "_joint" if bool(getattr(cfg, "JKL_JOINT_LOSS", False)) else "_perblock"
+    return os.path.join(calculation_dir, "block_discovery", tag)
 
 
 def _write_block_expression_artifact(
@@ -1686,6 +1766,61 @@ def run_jkl_block_discovery(molecule=None, basis=None):
 
     results, key, sink = {}, None, {}
     _save(results, "running")
+
+    if bool(getattr(cfg, "JKL_JOINT_LOSS", False)):
+        # ONE PySR run, ONE scalar loss, three sub-expressions searched together,
+        # with the D-condition as extra rows whose target is zero. Only possible
+        # jointly: J >= |K| is a property of the 2x2 sector the two share, so a
+        # loss that sees one block at a time is structurally blind to it.
+        from pysr import TemplateExpressionSpec
+        cw = float(getattr(cfg, "JKL_CONSTRAINT_WEIGHT", 1.0))
+        X, y, w, names, sizes = _joint_jkl_dataset(
+            n_data, rdm2_no_data, pairs,
+            float(getattr(cfg, "JKL_BLOCK_RTOL", 1e-5)), cw)
+        if X is None:
+            raise ValueError("joint J/K/L fit found no usable block pairs")
+        print(f"\nJoint J/K/L fit: {sizes} -> {len(y)} rows in ONE dataset, "
+              f"constraint weight {cw}")
+        spec = TemplateExpressionSpec(
+            expressions=["fJ", "fK", "fL"], variable_names=names,
+            combine=_JOINT_COMBINE)
+        model = _fit_symbolic_regression(
+            X, y.reshape(-1, 1), variable_names=names, sink=sink,
+            weights=w, expression_spec=spec,
+            output_directory=pysr_root, run_id=f"{run_id}_joint")
+        text = best_equation_strings(model)[0]
+        subs = _split_template_equation(text)
+        for tag, pattern in (("fJ", "ppqq"), ("fK", "pqqp"), ("fL", "pqpq")):
+            key = f"{pattern}|intra"
+            raw = subs.get(tag)
+            if raw is None:
+                continue
+            clean = _snap_equation(raw)
+            results[key] = (raw, clean)
+            if _jkl_target() == "element":
+                sp_, _ = _orbital_pairing(n_data.mean(0), pairs)
+                Xb, yb, nb = _block_dataset(
+                    n_data, rdm2_no_data, sp_,
+                    _ls_signs(n_data, rdm2_no_data, sp_), pattern, "intra")
+            else:
+                Xb, yb, nb, _ = _block_invariant_dataset(
+                    n_data, rdm2_no_data, pairs, pattern,
+                    float(getattr(cfg, "JKL_BLOCK_RTOL", 1e-5)))
+            rl = _expression_l1_loss(raw, Xb, nb, yb)
+            cl = _expression_l1_loss(clean, Xb, nb, yb)
+            job_details[key] = {
+                "features": list(nb), "training_rows": int(len(yb)),
+                "joint_fit": True, "raw_l1_loss": rl, "clean_l1_loss": cl,
+                "target_mean_abs": float(np.mean(np.abs(yb))),
+                "snapping_changed_expression": clean != raw,
+            }
+            print(f"  [{key}] raw:   {raw}")
+            print(f"  [{key}] clean: {clean}")
+            if rl is not None:
+                print(f"  [{key}] L1 raw {rl:.3e} -> clean {cl:.3e}")
+        _save(results, "complete", datetime.now(timezone.utc).isoformat())
+        return results
+
     try:
         for key, pattern, subset, note in jobs:
             sink.clear()

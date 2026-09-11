@@ -261,6 +261,15 @@ def get_calculation_directory(
 
     results_root = _calculation_path(parent, f"{dataset}_Results")
     basis_leaf = f"{dataset}_basis_{basis_directory_slug(basis)}_calculations"
+    # Gauge fixing changes the stored orbitals, so gauge-on and gauge-off data
+    # are different datasets and must not share a folder. Gauge-on keeps the
+    # plain name; gauge-off is suffixed, so existing scans still resolve.
+    try:
+        from synof.config import GAUGE_FIX_DEGENERATE as _gauge
+    except ImportError:
+        _gauge = True
+    if not _gauge:
+        basis_leaf += "_nogauge"
 
     if selected_backend == "quantum_package":
         qp_leaf = (

@@ -271,6 +271,106 @@ def _positivity_summary(diagnostics):
     }
 
 
+def _fit_losses_from_disk(output_dir):
+    """Per-block fit losses, which live in the discovery log rather than in the
+    equations dict handed to post-processing."""
+    path = os.path.join(output_dir, "jkl_block_results.json")
+    if not os.path.exists(path):
+        return {}
+    try:
+        with open(path) as fh:
+            return json.load(fh).get("jobs", {}) or {}
+    except (ValueError, OSError):
+        return {}
+
+
+def _write_quantity_log(path, title, what, threshold, thr_source, R,
+                        pred, fci, lower_is_ok=True):
+    """One quantity per file: value, FCI comparison, threshold, verdict.
+
+    The FCI column is the exact 2-RDM put through the identical computation, so
+    it is the floor: anything at or below its magnitude is numerical rather than
+    a real violation, whatever the configured threshold happens to say.
+    """
+    fci = np.asarray(fci, dtype=float)
+    pred = np.asarray(pred, dtype=float)
+    floor = float(np.max(np.abs(fci))) if fci.size else float("nan")
+    with open(path, "w") as fh:
+        fh.write(f"# {title}\n")
+        fh.write(f"# {what}\n")
+        fh.write(f"# threshold          : {threshold:.6e}   (source: {thr_source})\n")
+        fh.write(f"# FCI worst magnitude: {floor:.6e}   "
+                 "<- the exact 2-RDM through the same computation\n")
+        fh.write("#\n")
+        fh.write("# A value inside the FCI column's magnitude is numerical, not\n")
+        fh.write("# physical, regardless of the threshold. Judge both.\n")
+        fh.write("#\n")
+        fh.write(f"# {'R':>12} {'predicted':>16} {'fci':>16} "
+                 f"{'pred/fci_floor':>15} {'passes_thresh':>14}\n")
+        for i in range(len(R)):
+            ratio = (abs(pred[i]) / floor) if floor > 0 else float("nan")
+            ok = (pred[i] >= -threshold) if lower_is_ok else (abs(pred[i]) <= threshold)
+            fh.write(f"{R[i]:14.6f} {pred[i]:16.6e} {fci[i]:16.6e} "
+                     f"{ratio:15.3e} {int(bool(ok)):14d}\n")
+    return path
+
+
+def _write_all_quantity_logs(logs_dir, R, tol, spectrum_pred, spectrum_fci,
+                             block_pred, block_fci, E_pred, E_fci,
+                             E_from_fci, jobs):
+    """Separate .log per quantity, so each can be read and judged on its own."""
+    os.makedirs(logs_dir, exist_ok=True)
+    written = []
+    QS = [
+        ("dp_min_eigenvalue.log", "Full D/P minimum eigenvalue",
+         "min eig of P[(p,r),(q,s)] = D[p,q,r,s]; must be >= -threshold",
+         [g["min_eig"] for g in spectrum_pred], [g["min_eig"] for g in spectrum_fci], True),
+        ("block_J_entrywise_min.log", "J block, smallest element",
+         "J sits on the diagonal of P, so every entry must be >= 0",
+         block_pred["J_min_element"], block_fci["J_min_element"], True),
+        ("block_JK_sector_min_eig.log", "J/K coupled 2x2 sector, min eigenvalue",
+         "sector [[J_pq,K_pq],[K_qp,J_qp]] has eigenvalues J +/- K, so J >= |K|",
+         block_pred["JK_sector_min_eig"], block_fci["JK_sector_min_eig"], True),
+        ("block_L_min_eig.log", "L block, minimum eigenvalue",
+         "L is a principal submatrix of P and must be positive semidefinite",
+         block_pred["L_min_eig"], block_fci["L_min_eig"], True),
+    ]
+    for fname, title, what, pv, fv, low in QS:
+        written.append(_write_quantity_log(
+            os.path.join(logs_dir, fname), title, what, tol,
+            "cfg.RDM2_SDP_TOL", R, pv, fv, low))
+
+    # Energy is not a positivity test; the "threshold" is chemical accuracy, and
+    # the reference column is the floor of this contraction: the EXACT FCI 2-RDM
+    # put through the same integrals still misses E_FCI by a small amount
+    # (truncation + integral rebuild), so no reconstruction can beat it.
+    written.append(_write_quantity_log(
+        os.path.join(logs_dir, "energy_error.log"),
+        "Energy from the reconstructed 2-RDM",
+        "E(predicted) - E(FCI) in Hartree; fci column is E(from FCI 2-RDM) - E(FCI)",
+        1.6e-3, "chemical accuracy, 1 kcal/mol",
+        R, np.asarray(E_pred) - np.asarray(E_fci),
+        np.asarray(E_from_fci) - np.asarray(E_fci), lower_is_ok=False))
+
+    # per-block fit residual: one row per block, not per geometry
+    path = os.path.join(logs_dir, "block_fit_residual.log")
+    with open(path, "w") as fh:
+        fh.write("# Per-block L1 residual of the fitted law against the target\n")
+        fh.write("# raw = as PySR returned it, clean = after constant snapping\n")
+        fh.write("#\n")
+        fh.write(f"# {'block':>12} {'raw_L1':>14} {'clean_L1':>14} "
+                 f"{'target_mean_abs':>16} {'rows':>7}\n")
+        for k in sorted(jobs):
+            d = jobs[k] or {}
+            def g(x):
+                v = d.get(x)
+                return float("nan") if v is None else float(v)
+            fh.write(f"{k:>14} {g('raw_l1_loss'):14.6e} {g('clean_l1_loss'):14.6e} "
+                     f"{g('target_mean_abs'):16.6e} {int(d.get('training_rows', 0)):7d}\n")
+    written.append(path)
+    return written
+
+
 def _write_block_positivity_outputs(R, pred, fci, plots_dir, tag, tol):
     """Write per-geometry block spectra and a compact comparison plot."""
     path = os.path.join(plots_dir, f"block_positivity{tag}.log")
@@ -448,19 +548,24 @@ def run_jkl_block_postprocessing(
         for regime in regimes
     }
     missing_keys = sorted(required_keys - set(eqs))
-    if missing_keys and str(getattr(cfg, "JKL_TARGET", "element")).lower() \
-            == "blockinvariant":
-        # The block-invariant target has no inter jobs by construction: a block
-        # pair carries N_intra copies of the intra law and the inter pairs
-        # contribute zero, so S_AB/N_intra IS the intra law. A missing inter
-        # equation therefore means "zero cumulant", which _pick_eq already
-        # delivers by leaving those pairs at the mean field -- exactly PNOF5's
-        # inter = 0. Only a missing INTRA law is a real failure.
+    _no_inter_jobs = (
+        bool(getattr(cfg, "JKL_JOINT_LOSS", False))
+        or str(getattr(cfg, "JKL_TARGET", "element")).lower() == "blockinvariant"
+    )
+    if missing_keys and _no_inter_jobs:
+        # Neither the joint loss nor the block-invariant target fits inter laws.
+        # The block sum already IS the intra law (the inter pairs contribute
+        # zero to it), and the joint template fits only the three intra blocks.
+        # A missing inter equation therefore means "zero cumulant", which
+        # _pick_eq delivers by leaving those pairs at the mean field -- exactly
+        # PNOF5's inter = 0. Only a missing INTRA law is a real failure.
         dropped = [k for k in missing_keys if k.endswith("|inter")]
         missing_keys = [k for k in missing_keys if not k.endswith("|inter")]
         if dropped:
-            print(f"inter-subspace laws absent ({len(dropped)}, block-invariant "
-                  "target): those pairs keep the mean field, i.e. zero cumulant")
+            reason = ("joint loss" if getattr(cfg, "JKL_JOINT_LOSS", False)
+                      else "block-invariant target")
+            print(f"inter-subspace laws absent ({len(dropped)}, {reason}): "
+                  "those pairs keep the mean field, i.e. zero cumulant")
     if missing_keys:
         raise ValueError(
             "Missing fitted block equations: " + ", ".join(missing_keys)
@@ -582,6 +687,17 @@ def run_jkl_block_postprocessing(
     )
     print(f"Wrote {positivity_path}")
 
+    # One quantity per file. The multi-column positivity log above is hard to
+    # read; these carry the same numbers split out, each with its own FCI
+    # reference and threshold so the threshold itself can be judged.
+    spectrum_fci = _sdp_spectrum(rdm2_no_data)
+    for path in _write_all_quantity_logs(
+            os.path.join(plots_dir, "logs"), R, tol,
+            spectrum_pred, spectrum_fci, block_pred, block_fci,
+            E_pred, E_fci_ref, E_from_fci_rdm,
+            _fit_losses_from_disk(output_dir)):
+        print(f"Wrote {path}")
+
     pnof5_pred = pnof5_fci = None
     if mol_name in {"H4_square_to_2H2", "H4_2H2"}:
         pnof5_pred = pnof5_limit_diagnostics(Dhat, n_data, same_pair, ls_sign)
@@ -687,7 +803,6 @@ def run_jkl_block_postprocessing(
     # flag alone hides the margin; this lets the check be audited rather than
     # trusted. derived_floor is the truncation-induced bound norb*RDM2_TRUNCATION_TOL
     # below which a negative eigenvalue is numerical rather than physical.
-    spectrum_fci = _sdp_spectrum(rdm2_no_data)
     derived_floor = float(norb * cfg.RDM2_TRUNCATION_TOL)
     spectrum_path = os.path.join(
         output_dir, f"sdp_spectrum_{expression_variant}{tag}.json"

@@ -44,7 +44,7 @@ QP_RETAIN_RAW_WORKFILES = False
 # Geometry selection
 # Supported values for MOLECULE:
 #   H2, LiH, He2, Be2, H4_linear, H6_linear, H8_linear,H4_rectangular, H4_square_to_2H2, H4_2H2,H8_cube, H20_cube, H2O, NH3
-MOLECULE = "LiH"
+MOLECULE = "H4_2H2"
 
 # Geometry-specific parameters (R is used as the bond length/scale)
 # H4_rectangular: original fixed-aspect path. R is the short side and the long
@@ -75,7 +75,16 @@ H4_2H2_SEPARATION = 8.0
 #                      reduces EXACTLY to "element", so it is a strict
 #                      generalisation, not an alternative. Recovers PNOF5 on
 #                      H4_2H2 from the raw data with no gauge fixing.
-JKL_TARGET = "blockinvariant"
+# Fit J, K and L in ONE PySR run against ONE scalar loss, with the D-condition
+# added as extra rows whose target is zero. Only possible jointly: J >= |K| is a
+# property of the 2x2 sector the two blocks share, so a loss that sees one block
+# at a time is structurally blind to it. False keeps three independent fits.
+JKL_JOINT_LOSS = True
+# Weight on the constraint rows. A satisfied constraint contributes exactly 0,
+# so this only bites when a candidate actually violates positivity.
+JKL_CONSTRAINT_WEIGHT = 1.0
+
+JKL_TARGET = "element"
 # Occupations within this relative tolerance are treated as degenerate. Below
 # the smallest accidental near-degeneracy and above the largest symmetry-enforced
 # one; 1e-5 is the only value tested safe on H2, H4_2H2 and H4_linear.
@@ -114,7 +123,7 @@ USE_MOM = True
 # RTOL must sit BELOW the smallest accidental near-degeneracy and ABOVE the
 # largest symmetry-enforced one; 1e-5 is the only value tested safe on H2,
 # H4_2H2 and H4_linear in every basis on disk.
-GAUGE_FIX_DEGENERATE = True
+GAUGE_FIX_DEGENERATE = False
 GAUGE_DEGENERACY_RTOL = 1e-5
 
 # 2-RDM symmetry validation tolerance (max absolute deviation)
@@ -192,7 +201,7 @@ MAXSIZE = 30
 MAXDEPTH = 20
 POPULATIONS = 200
 POPULATION_SIZE = 30
-NITERATIONS = 1000
+NITERATIONS = 15
 EARLY_STOP_CONDITION = "f(loss, complexity) = (loss < 1e-5)"
 # Warmup until 2% finished
 WARMUP_MAXSIZE_BY = 0.2 * 0.001
