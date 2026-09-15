@@ -457,7 +457,8 @@ def _write_pnof5_limit_outputs(R, pred, fci, plots_dir, tag):
 def run_jkl_block_postprocessing(
         results=None, *, molecule=None, same_pair=None, sgn=None,
         output_tag="", basis=None, tolerance=None,
-        expression_variant="raw", ansatz=None, eqs_override=None):
+        expression_variant="raw", ansatz=None, eqs_override=None,
+        output_dir=None):
     """Reconstruct fitted blocks for an explicit dataset and generate plots.
 
     ansatz="pnof" (default, from cfg.JKL_RECONSTRUCTION) makes the reconstructed
@@ -519,9 +520,12 @@ def run_jkl_block_postprocessing(
     calculation_dir = get_calculation_directory(
         TEMPLATE, molecule=geometry_mode, basis=basis
     )
-    output_dir = get_jkl_block_output_directory(
+    # output_dir redirects reads AND writes; pair it with the same override on
+    # run_jkl_block_discovery so a test run never touches the real results.
+    output_dir = output_dir or get_jkl_block_output_directory(
         molecule=geometry_mode, basis=basis
     )
+    output_dir = os.fspath(output_dir)
     log_path = os.path.join(output_dir, "jkl_block_equations.log")
     legacy_log_path = os.path.join(calculation_dir, "block_equations_ent.log")
     if results is None and not os.path.isfile(log_path) and os.path.isfile(legacy_log_path):
@@ -548,8 +552,12 @@ def run_jkl_block_postprocessing(
         for regime in regimes
     }
     missing_keys = sorted(required_keys - set(eqs))
+    # Whether inter laws exist is decided by the run, not by a flag: with
+    # JKL_JOINT_INTER = "auto" the gate chooses, and JKL_ZERO_INTER forces the
+    # 3-block fit. The output folder records the outcome, so read it there.
     _no_inter_jobs = (
-        bool(getattr(cfg, "JKL_JOINT_LOSS", False))
+        (bool(getattr(cfg, "JKL_JOINT_LOSS", False))
+         and not os.path.basename(output_dir).endswith("_inter"))
         or str(getattr(cfg, "JKL_TARGET", "element")).lower() == "blockinvariant"
     )
     if missing_keys and _no_inter_jobs:
@@ -648,11 +656,11 @@ def run_jkl_block_postprocessing(
     order = np.argsort(R)
     gamma_path = os.path.join(
         tensors_dir,
-        f"Gamma_fci_scaffold_with_learned_jkl_{expression_variant}{tag}.npy",
+        f"Gamma_{ansatz}_with_learned_jkl_{expression_variant}{tag}.npy",
     )
     d_path = os.path.join(
         tensors_dir,
-        f"D_fci_scaffold_with_learned_jkl_{expression_variant}{tag}.npy",
+        f"D_{ansatz}_with_learned_jkl_{expression_variant}{tag}.npy",
     )
     np.save(gamma_path, Yhat)
     np.save(d_path, Dhat)
@@ -719,7 +727,11 @@ def run_jkl_block_postprocessing(
         "reconstruction_policy": {
             "scope": "off-diagonal active-orbital J/K/L slots only",
             "fitted_pair_order": "p < q; copied to tensor-equivalent slots",
-            "remaining_slots": "retained from the FCI 2-RDM scaffold",
+            "ansatz": ansatz,
+            "remaining_slots": (
+                "retained from the FCI 2-RDM" if ansatz == "hybrid"
+                else "zero (mean field); the diagonal takes its analytic cumulant"
+            ),
         },
         "energy": {
             "mean_abs_energy_error_hartree": float(resid.mean()),
@@ -836,14 +848,14 @@ def run_jkl_block_postprocessing(
     plt.scatter(R[~sdp_flags], E_pred[~sdp_flags], c="red", s=25,
                 label="fails D/P positivity")
     plt.xlabel("R (Å)"); plt.ylabel("Energy (Hartree)")
-    plt.title(f"{mol_name}: block-law energy — D/P positivity{tag}")
     plt.legend(); plt.tight_layout()
     plt.savefig(os.path.join(plots_dir, f"block_energy_sdp{tag}.png"), dpi=200)
     plt.close()
 
     diag_path = os.path.join(plots_dir, f"block_diagnostics{tag}.log")
     with open(diag_path, "w") as fh:
-        fh.write(f"# inactive_fci_scaffold_orbitals={inactive}\n")
+        fh.write(f"# ansatz={ansatz}\n")
+        fh.write(f"# inactive_orbitals={inactive}\n")
         fh.write(
             f"# symmetry_ok={int(symmetry_ok)} "
             f"pair_swap={symmetry_stats['pair_swap']:.10e} "
@@ -874,15 +886,9 @@ def run_jkl_block_postprocessing(
 
     fig, (ax1, ax2) = plt.subplots(2, 1, sharex=True, figsize=(6, 6),
                                    gridspec_kw={"height_ratios": [3, 1]})
-    ax1.plot(R[order], E_fci_ref[order], label="E(FCI)", linewidth=3)
-    ax1.plot(
-        R[order], E_pred[order], "--",
-        label="E(FCI scaffold + learned J/K/L)", linewidth=3,
-    )
+    ax1.plot(R[order], E_fci_ref[order], label="FCI", linewidth=3)
+    ax1.plot(R[order], E_pred[order], "--", label="block law", linewidth=3)
     ax1.set_ylabel("Energy (Hartree)")
-    ax1.set_title(
-        f"{mol_name}: FCI scaffold with learned J/K/L ({expression_variant}){tag}"
-    )
     ax1.legend()
     ax2.axhline(0.0, color="k", linewidth=0.6)
     ax2.plot(R[order], 1e3 * (E_pred - E_fci_ref)[order], color="C3")

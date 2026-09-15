@@ -6,7 +6,7 @@ POINTS = 100
 R_MIN = 0.5
 R_MAX = 5.0
 # Changing BASIS automatically selects a separate calculation dataset.
-BASIS = "ccpvdz"
+BASIS = "sto3g"
 
 # What `python main.py` learns after the data exists.
 #   "element"  : historical independent regression of each 2-RDM element.
@@ -44,7 +44,7 @@ QP_RETAIN_RAW_WORKFILES = False
 # Geometry selection
 # Supported values for MOLECULE:
 #   H2, LiH, He2, Be2, H4_linear, H6_linear, H8_linear,H4_rectangular, H4_square_to_2H2, H4_2H2,H8_cube, H20_cube, H2O, NH3
-MOLECULE = "H4_2H2"
+MOLECULE = "Be2"
 
 # Geometry-specific parameters (R is used as the bond length/scale)
 # H4_rectangular: original fixed-aspect path. R is the short side and the long
@@ -80,8 +80,72 @@ H4_2H2_SEPARATION = 8.0
 # property of the 2x2 sector the two blocks share, so a loss that sees one block
 # at a time is structurally blind to it. False keeps three independent fits.
 JKL_JOINT_LOSS = True
+# Stack the inter-subspace blocks into the same joint dataset, each with its own
+# sub-expression and its own D-condition rows. PNOF5 predicts inter = 0, so this
+# is where its error lives -- and without it the constraint never sees those
+# pairs. Self-limiting: a single-geminal system (H2) has no inter pairs at all,
+# and separated fragments (H4_2H2) have an inter target of ~1e-7, so the learned
+# inter law goes to zero on its own.
+# True / False / "auto". "auto" decides from the generated data: the
+# inter-geminal cumulant reaches the energy only through the exchange integral
+# K_pq between orbitals in different subspaces, so if the geminals do not
+# overlap the inter blocks cannot contribute whatever the 2-RDM says. Measured
+# on gauge-fixed NOs this separates by ten orders of magnitude (H4_2H2 at 8 A:
+# 8e-12; LiH: 1.8e-02), so JKL_INTER_K_TOL is a gate, not a tuned parameter.
+# A single-geminal system (H2) has no inter pairs at all and is decided
+# structurally, without touching an integral.
+JKL_JOINT_INTER = "auto"
+# Run the 3-block fit even where the gate says 6 is available, i.e. hold the
+# inter cumulant at PNOF5's zero on purpose. Output goes to a "_zerointer"
+# folder so it sits beside the 6-block run instead of overwriting it.
+# Worth doing: on LiH the 6-block fit is 0.047 mHa WORSE than zeroing the
+# inter blocks, at every one of 100 geometries.
+JKL_ZERO_INTER = False
+# Gate threshold on max|K_pq| over inter pairs, and the occupation below which
+# an orbital is too empty to count as a live inter partner.
+JKL_INTER_K_TOL = 1e-6
+JKL_INTER_LIVE_TOL = 1e-6
+# Divide each block's rows by its own mean|target| so the joint L1 measures
+# RELATIVE error per block. Without it the loss is dominated by whichever block
+# has the largest target (on LiH, J's is ~27x L's), and the search re-derives
+# laws we already know instead of working on the ones in question. The floor is
+# a fraction of the largest block scale: it keeps a numerically-zero block
+# (H4_2H2 inter, ~1e-7) from having its noise amplified into the dominant term.
+JKL_BLOCK_SCALE_NORM = True
+JKL_BLOCK_SCALE_FLOOR = 1e-2
+
+# --- Full-index (3- and 4-orbital) cumulant discovery -----------------------
+# Slots an APSG/PNOF ansatz has no room for. Share of ||Delta||^2 measured
+# 2026-09-14: 0.0001% (H4_2H2), 0.024% (LiH), 46.6% (H4_linear). Every
+# learnability test so far is negative -- 4-orbital k-NN R^2 is negative with
+# occupations AND integrals, and pqpr admits no closed form -- so expect this to
+# confirm a negative result rather than find a law.
+# Jobs are (ndistinct, pattern); pattern is None for 4-orbital, or one of
+# ppqr/pqpr/pqrp/pqqr/pqrq/pqrr for 3-orbital. Keep the 3-orbital patterns
+# SEPARATE: they differ in scale by ~10x and pooling them inflates any estimate.
+FULL_INDEX_JOBS = [(4, None), (3, "pqpr"), (3, "ppqr"), (3, "pqrp")]
+FULL_INDEX_LIVE_TOL = 1e-9
+FULL_INDEX_TARGET = "signed"        # "signed" or "abs"
 # Weight on the constraint rows. A satisfied constraint contributes exactly 0,
 # so this only bites when a candidate actually violates positivity.
+# Margin on the D-condition: the penalty asks for J >= |K| + margin, not
+# J >= |K|. 0.0 reproduces the previous behaviour, which is INERT -- PNOF5
+# saturates the boundary (pred_JK_min_eig = 0.0 exactly at all 100 LiH
+# geometries; full-matrix lambda_min = -1.3e-15 against FCI's own 2.1e-08
+# floor), so ReLU(-lambda_min) is zero at the solution and the weight has
+# nothing to push against. A positive margin is what makes the constraint bind.
+JKL_CONSTRAINT_MARGIN = 0.0
+# alpha in the paper's Eq. 19, L = L_data + alpha*[Tr(Gamma) - N(N-1)]^2.
+# 0.0 keeps the elementwise loss untouched (bit-identical to before); any
+# positive value switches PySR to a full-dataset Julia loss, because the trace
+# is a sum ACROSS rows that an elementwise loss cannot express.
+# Safe by construction: measured PNOF5 trace deviation is 1.8e-15 (H2) and
+# 5.9e-14 (H4_2H2) -- machine zero, so the term is inert exactly where PNOF5 is
+# exact -- against 8.6e-07 on LiH, where PNOF5 is not. The fitted 6-block inter
+# law is far worse still at 1.3e-03, which this term penalises.
+# Note only ~57% of the reconstruction's trace error is reachable: the rest sits
+# in the analytic diagonal, which is not fitted.
+JKL_TRACE_WEIGHT = 0.0
 JKL_CONSTRAINT_WEIGHT = 1.0
 
 JKL_TARGET = "element"
@@ -123,7 +187,7 @@ USE_MOM = True
 # RTOL must sit BELOW the smallest accidental near-degeneracy and ABOVE the
 # largest symmetry-enforced one; 1e-5 is the only value tested safe on H2,
 # H4_2H2 and H4_linear in every basis on disk.
-GAUGE_FIX_DEGENERATE = False
+GAUGE_FIX_DEGENERATE = True
 GAUGE_DEGENERACY_RTOL = 1e-5
 
 # 2-RDM symmetry validation tolerance (max absolute deviation)
@@ -193,15 +257,18 @@ SHOULD_OPTIMIZE_CONSTANTS = True
 # dataset for the hall of fame, so Pareto losses and MODEL_SELECTION stay exact.
 # Installed PySR 1.5.10 takes a bool (default False) and batch_size int
 # (default 50); "auto" here means "omit the flag and let PySR decide".
-BATCHING = False
-BATCH_SIZE = 50
+BATCHING = True
+# 2000 of ~68k rows for LiH/cc-pVDZ. 50 (the PySR default) is far too small
+# here: the per-block weights span 37 to 2633, so a 50-row draw is often
+# dominated by whichever block lands in it.
+BATCH_SIZE = 2000
 
 BINARY_OPERATORS = ["+", "-", "*", "/"]
 MAXSIZE = 30 
 MAXDEPTH = 20
 POPULATIONS = 200
 POPULATION_SIZE = 30
-NITERATIONS = 15
+NITERATIONS = 100
 EARLY_STOP_CONDITION = "f(loss, complexity) = (loss < 1e-5)"
 # Warmup until 2% finished
 WARMUP_MAXSIZE_BY = 0.2 * 0.001
