@@ -134,6 +134,56 @@ FULL_INDEX_TARGET = "signed"        # "signed" or "abs"
 # geometries; full-matrix lambda_min = -1.3e-15 against FCI's own 2.1e-08
 # floor), so ReLU(-lambda_min) is zero at the solution and the weight has
 # nothing to push against. A positive margin is what makes the constraint bind.
+# Fit the CORRECTION to PNOF5 rather than the cumulant itself: the target
+# becomes Delta - PNOF5(n_p, n_q). Answers "how much can the search improve on
+# PNOF5" directly -- a returned 0 means PNOF5 is optimal inside the search space,
+# and anything else IS the improvement. Reconstruction adds PNOF5 back.
+# Self-limiting: on H2 and H4_2H2 the residual target is numerically zero
+# (PNOF5 is exact there), so no correction can be learned and those results
+# cannot be broken. On LiH the residual is real: mean|y| drops 2.70e-02 ->
+# 1.43e-05 (J), 1.35e-02 -> 6.86e-06 (K), 3.80e-02 -> 9.81e-04 (L).
+JKL_FIT_RESIDUAL = False
+# Seed the initial population with PNOF5 instead of starting cold. Requires
+# PySR >= 2.0.0a2 (the `guesses` constructor argument); on 1.5.x the signature
+# guard drops it and prints a WARNING, so it is a silent no-op there.
+# Note this answers a DIFFERENT question from JKL_FIT_RESIDUAL: seeding shows
+# whether anything on the Pareto front beats PNOF5 (good for bounding the
+# improvement), while the residual rescales the loss so the correction is the
+# whole signal (good for finding it). PySR already reaches PNOF5 unaided on
+# H2, H4_2H2 and LiH, so seeding does not make the search easier -- it makes
+# the comparison against PNOF5 explicit.
+JKL_SEED_PNOF5 = False
+
+# Hold J and K at PNOF5 (-2 n_p n_q and n_p n_q) as LITERALS inside the template
+# and search only the L channels. Justified by the channel decomposition: J and
+# K are already fitted to 0.05% relative error and contribute ~1% of the loss
+# under any weighting, so their search budget is wasted, while L sits at 2.58%
+# and is the only channel where the geminal structure is still being tested.
+# Their data rows and the D-condition rows STAY in the joint loss, so the
+# reported loss remains comparable and |fL| <= sqrt(n_p n_q) still binds on L.
+# Honest caveat: with J and K frozen at PNOF5 the J >= |K| half of the
+# D-condition becomes identically zero (PNOF5 saturates it), so the only live
+# constraint is the one on L -- the "joint" coupling buys nothing extra here.
+# Second caveat: the frozen J/K rows contribute a CONSTANT loss offset, which
+# can stop EARLY_STOP_CONDITION (loss < 1e-5) from ever triggering.
+JKL_FREEZE_JK = False
+
+# Extra features L_int = (pq|pq) and J_int = (pp|qq) in the NO basis.
+#   False / "off"  no integrals (pure occupation functional)
+#   "L"            only the L sub-expressions get them
+#   "all" / True   every sub-expression gets them
+# Measured on the LiH L-intra residual with pair-blocked k-NN, these are the
+# only features found to add information: n_p,n_q alone 0.516 -> +(pq|pq) 0.614
+# -> +both 0.745, while more occupations LOWER it (subspace sum 0.447, other
+# occupations 0.449) and R gives 0.487. Caveat: no natural closed form in them
+# captured any of it (ten candidates, all <= 0.13% gain, coefficients ~1e-3).
+# This makes the result orbital-dependent rather than a pure occupation
+# functional -- the same move NOF-MP2 makes, a different object from PNOF5.
+# Costs an norb^4 integral transform per geometry, hence opt-in.
+# TEST ORDER: turn it on for H2 and H4_2H2 first. PNOF5 is EXACT there, so the
+# integrals must NOT change the recovered laws; if they do, the extra freedom
+# is interfering rather than helping and LiH results would not be trustworthy.
+JKL_INTEGRAL_FEATURES = False
 JKL_CONSTRAINT_MARGIN = 0.0
 # alpha in the paper's Eq. 19, L = L_data + alpha*[Tr(Gamma) - N(N-1)]^2.
 # 0.0 keeps the elementwise loss untouched (bit-identical to before); any

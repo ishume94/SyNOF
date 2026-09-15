@@ -578,7 +578,8 @@ def _fit_symbolic_regression(X, Y, loss_function=None, variable_names=None,
                              extra_unary_operators=None, binary_operators=None,
                              weights=None, sink=None, print_settings=True,
                              output_directory=None, run_id=None,
-                             expression_spec=None, loss_function_expression=None):
+                             expression_spec=None, loss_function_expression=None,
+                             guesses=None):
     # Import lazily so diagnostics and expression post-processing do not start
     # Julia when no symbolic-regression fit is requested.
     from pysr import PySRRegressor
@@ -637,6 +638,9 @@ def _fit_symbolic_regression(X, Y, loss_function=None, variable_names=None,
             optional["batch_size"] = settings["batch_size"]
     if settings["complexity_of_operators"] is not None:
         optional["complexity_of_operators"] = settings["complexity_of_operators"]
+    if guesses is not None:
+        # Added in PySR 2.0.0a2; dropped with a warning on older versions.
+        optional["guesses"] = guesses
     for name, value in optional.items():
         if name in supported:
             kwargs[name] = value
@@ -1514,6 +1518,24 @@ def _jkl_inter_mode(n_data, pairs, molecule, basis):
     return fit_inter, ("_inter" if fit_inter else "")
 
 
+# PNOF5 in the frame the fit sees: the pqpq target has the Loewdin-Shull sign
+# folded out, so its reference is the bare magnitude sqrt(n_p n_q). Inter blocks
+# are PNOF5's independent-pair prediction, i.e. zero.
+_PNOF5_REF = {
+    ("ppqq", "intra"): lambda a, b: -2.0 * a * b,
+    ("pqqp", "intra"): lambda a, b: a * b,
+    ("pqpq", "intra"): lambda a, b: np.sqrt(np.clip(a * b, 0.0, None)),
+    ("ppqq", "inter"): lambda a, b: np.zeros_like(a),
+    ("pqqp", "inter"): lambda a, b: np.zeros_like(a),
+    ("pqpq", "inter"): lambda a, b: np.zeros_like(a),
+}
+
+
+def _pnof5_reference(F, pattern, subset):
+    """PNOF5's prediction for one block, on that block's (n_p, n_q) rows."""
+    return _PNOF5_REF[(pattern, subset)](F[:, 0], F[:, 1])
+
+
 def _trace_columns(n_data, rdm2_no_data, same_pair, jobs, sizes, nrows):
     """Per-row bookkeeping for the trace condition Tr(Gamma) = N(N-1).
 
@@ -1557,7 +1579,7 @@ def _trace_columns(n_data, rdm2_no_data, same_pair, jobs, sizes, nrows):
 
 
 def _joint_jkl_dataset(n_data, rdm2_no_data, pairs, rtol, constraint_weight,
-                       include_inter=False):
+                       include_inter=False, molecule=None, basis=None):
     """Stack J, K and L into ONE dataset, plus D-condition rows targeting zero.
 
     Row type is selected by indicator columns, not a conditional: the template
@@ -1568,6 +1590,8 @@ def _joint_jkl_dataset(n_data, rdm2_no_data, pairs, rtol, constraint_weight,
     """
     parts, targets, weights, block_scales = [], [], [], []
     sizes = {}
+    residual_mode = bool(getattr(cfg, "JKL_FIT_RESIDUAL", False))
+    use_int = _integral_scope() != "off"
     elementwise = _jkl_target() == "element"
     if elementwise:
         # With the gauge fixed the elementwise target is already well posed, and
@@ -1597,9 +1621,24 @@ def _joint_jkl_dataset(n_data, rdm2_no_data, pairs, rtol, constraint_weight,
                 continue          # single geminal: no inter pairs exist
             return (None,) * 5
         F = X[:, [names.index("n_p"), names.index("n_q")]]
+        if use_int:
+            Lc, Jc = _pair_integral_columns(n_data, same_pair, subset,
+                                            molecule, basis)
+            if Lc is None or len(Lc) != len(F):
+                raise ValueError(
+                    f"integral columns misaligned for {pattern}|{subset}: "
+                    f"{0 if Lc is None else len(Lc)} vs {len(F)} rows")
+            F = np.hstack([F, Lc[:, None], Jc[:, None]])
         ind = np.zeros((len(y), n_ind))
         ind[:, k] = 1.0
         parts.append(np.hstack([F, ind]))
+        if residual_mode:
+            # Fit Delta - PNOF5 instead of Delta. The sub-expressions then mean
+            # the CORRECTION to PNOF5, and the reconstruction adds PNOF5 back.
+            # Self-limiting: where PNOF5 is exact (H2, H4_2H2) this target is
+            # numerically zero, so no correction can be learned and those
+            # systems cannot be broken by it.
+            y = y - _pnof5_reference(F, pattern, subset)
         targets.append(y)
         weights.append(np.ones(len(y)))
         block_scales.append(float(np.mean(np.abs(y))))
@@ -1634,7 +1673,8 @@ def _joint_jkl_dataset(n_data, rdm2_no_data, pairs, rtol, constraint_weight,
     tags = [f"i{letter[pat]}{'' if sub == 'intra' else 'x'}" for pat, sub in jobs]
     ctags = [f"iC{'' if sub == 'intra' else 'x'}" for sub in subsets]
     X = np.float64(np.vstack(parts))
-    names = ["n_p", "n_q"] + tags + ctags
+    names = (["n_p", "n_q"] + (["L_int", "J_int"] if use_int else [])
+             + tags + ctags)
     if float(getattr(cfg, "JKL_TRACE_WEIGHT", 0.0)) > 0.0:
         tw, gidx, tdef = _trace_columns(n_data, rdm2_no_data, same_pair,
                                         jobs, sizes, len(X))
@@ -1699,6 +1739,47 @@ end
 """
 
 
+def _pnof5_guess(include_inter):
+    """PNOF5 as a PySR `guesses` entry, in the template's placeholder form.
+
+    #1 and #2 are the first and second arguments of each sub-expression, i.e.
+    n_p and n_q -- the same convention _split_template_equation reads back.
+    The pqpq target has the Loewdin-Shull sign folded out, so its guess is the
+    bare magnitude. Inter blocks get PNOF5's independent-pair prediction, zero.
+
+    `guesses` seeds the initial population; it is a constructor argument, added
+    in PySR 2.0.0a2. On older PySR it is dropped by the signature guard in
+    _fit_symbolic_regression, so enabling this on 1.5.x is a silent no-op
+    (a WARNING is printed).
+    """
+    g = {"fJ": "-2 * #1 * #2", "fK": "#1 * #2", "fL": "sqrt(#1 * #2)"}
+    if include_inter:
+        g.update({"fJx": "0.0", "fKx": "0.0", "fLx": "0.0"})
+    return [g]
+
+
+# PNOF5 as literal template text, for JKL_FREEZE_JK. Written in the template's
+# own variable names so it can be substituted directly into `combine`.
+_FROZEN_JK = {"fJ": "(-2 * n_p * n_q)", "fK": "(n_p * n_q)",
+              "fJx": "(0.0)", "fKx": "(0.0)"}
+
+
+def _jk_frozen():
+    return bool(getattr(cfg, "JKL_FREEZE_JK", False))
+
+
+def _integral_scope():
+    """Which sub-expressions get (pq|pq) and (pp|qq): "off", "L", or "all"."""
+    v = getattr(cfg, "JKL_INTEGRAL_FEATURES",
+                getattr(cfg, "JKL_L_INTEGRAL_FEATURES", False))
+    if v is True:
+        return "all"
+    if not v:
+        return "off"
+    v = str(v).strip().lower()
+    return v if v in {"off", "l", "all"} else "off"
+
+
 def _joint_combine(include_inter):
     """Template combine string; the D-condition block is repeated per subset.
 
@@ -1710,14 +1791,33 @@ def _joint_combine(include_inter):
     what gives it a gradient.
     """
     m = float(getattr(cfg, "JKL_CONSTRAINT_MARGIN", 0.0))
+    froz = _jk_frozen()
+    scope = _integral_scope()
+    largs = "n_p, n_q, L_int, J_int" if scope in {"l", "all"} else "n_p, n_q"
+    jkargs = "n_p, n_q, L_int, J_int" if scope == "all" else "n_p, n_q"
+
+    resid = bool(getattr(cfg, "JKL_FIT_RESIDUAL", False))
+
+    def ref(name):
+        """Searched sub-expression, or the frozen literal for J/K.
+
+        In residual mode the target is Delta - PNOF5, so the frozen J/K value is
+        ZERO (their correction), not PNOF5 itself -- freezing them at PNOF5 there
+        would predict the full law against a residual target and be wrong by the
+        whole of PNOF5.
+        """
+        if froz and name in _FROZEN_JK:
+            return "(0.0)" if resid else _FROZEN_JK[name]
+        return f"{name}({jkargs})"
+
     def blk(sfx):
-        return (f"iJ{sfx} * fJ{sfx}(n_p, n_q) + iK{sfx} * fK{sfx}(n_p, n_q) + "
-                f"iL{sfx} * fL{sfx}(n_p, n_q)")
+        return (f"iJ{sfx} * {ref('fJ'+sfx)} + iK{sfx} * {ref('fK'+sfx)} + "
+                f"iL{sfx} * fL{sfx}({largs})")
     mt = "" if m == 0.0 else f"{m!r} + "   # margin 0 -> string identical to before
     def con(sfx):
-        return (f"iC{sfx} * (max(0.0, {mt}abs(-2*n_p*n_q + 2*fK{sfx}(n_p, n_q)) "
-                f"- (4*n_p*n_q + 2*fJ{sfx}(n_p, n_q)))"
-                f" + max(0.0, {mt}abs(fL{sfx}(n_p, n_q)) "
+        return (f"iC{sfx} * (max(0.0, {mt}abs(-2*n_p*n_q + 2*{ref('fK'+sfx)}) "
+                f"- (4*n_p*n_q + 2*{ref('fJ'+sfx)}))"
+                f" + max(0.0, {mt}abs(fL{sfx}({largs})) "
                 f"- sqrt(max(n_p*n_q, 0.0))))")
     if not include_inter:
         return blk("") + " + " + con("")
@@ -1725,8 +1825,14 @@ def _joint_combine(include_inter):
 
 
 def _joint_expressions(include_inter):
+    """Sub-expressions PySR actually searches. With JKL_FREEZE_JK the J and K
+    laws are literals inside `combine`, so only the L channels are searched and
+    the whole complexity budget goes there."""
     base = ["fJ", "fK", "fL"]
-    return base + [f"{b}x" for b in base] if include_inter else base
+    out = base + [f"{b}x" for b in base] if include_inter else base
+    if _jk_frozen():
+        out = [e for e in out if e.startswith("fL")]
+    return out
 
 
 # Mean-field coefficients, verified exactly against hf_rdm2:
@@ -1748,9 +1854,67 @@ def _split_template_equation(text):
         if "=" not in piece:
             continue
         lhs, rhs = piece.split("=", 1)
-        expr = rhs.strip().replace("#1", "n_p").replace("#2", "n_q")
+        expr = (rhs.strip().replace("#4", "J_int").replace("#3", "L_int")
+                .replace("#1", "n_p").replace("#2", "n_q"))
         out[lhs.strip()] = expr
     return out
+
+
+_ERI_CACHE = {}
+
+
+def _no_basis_eri(molecule, basis):
+    """Two-electron integrals in the NO basis, one array per geometry.
+
+    Cached: for LiH/STO-3G this is 100 x 6^4 and instant, but it scales as
+    norb^4 per geometry and is the reason integral features are opt-in.
+    """
+    key = (molecule, basis)
+    if key in _ERI_CACHE:
+        return _ERI_CACHE[key]
+    from synof.calculations import _build_integrals_no, _parse_R_from_folder
+    mol_name = get_calculation_name(TEMPLATE, molecule=molecule)
+    base = get_calculation_directory(TEMPLATE, molecule=molecule, basis=basis)
+    cno = natsorted([os.path.join(r, f) for r, _, fs in os.walk(base)
+                     for f in fs if f.endswith("_C_no.npy")])
+    out = []
+    for f in cno:
+        R = _parse_R_from_folder(os.path.basename(os.path.dirname(f)), mol_name)
+        _, _, eri = _build_integrals_no(R, np.load(f), mol_name, basis,
+                                        molecule=molecule)
+        out.append(eri)
+    _ERI_CACHE[key] = np.asarray(out)
+    return _ERI_CACHE[key]
+
+
+def _pair_integral_columns(n_data, same_pair, subset, molecule, basis):
+    """(pq|pq) and (pp|qq) per row, in the SAME order _block_dataset emits.
+
+    Measured on the LiH L-intra residual, pair-blocked k-NN R^2:
+      n_p,n_q alone 0.516 -> +(pq|pq) 0.614 -> +(pq|pq),(pp|qq) 0.745
+    while adding more OCCUPATIONS lowers it (subspace sum 0.447, other
+    occupations 0.449). The integrals are the only features measured to carry
+    information the occupations do not.
+    """
+    eri = _no_basis_eri(molecule, basis)
+    n_samples, norb = n_data.shape
+    active = _active_orbitals(same_pair)
+    Lc, Jc = [], []
+    for p in range(norb):
+        if active is not None and p not in active:
+            continue
+        for q in range(p + 1, norb):
+            if active is not None and q not in active:
+                continue
+            if subset == "intra" and same_pair[p, q] <= 0.5:
+                continue
+            if subset == "inter" and same_pair[p, q] > 0.5:
+                continue
+            Lc.append(eri[:, p, q, p, q])
+            Jc.append(eri[:, p, p, q, q])
+    if not Lc:
+        return None, None
+    return np.concatenate(Lc), np.concatenate(Jc)
 
 
 def _block_dataset(n_data, rdm2_no_data, same_pair, ls_sign, pattern, subset):
@@ -2283,7 +2447,7 @@ def run_jkl_block_discovery(molecule=None, basis=None, output_dir=None):
         X, y, w, names, sizes = _joint_jkl_dataset(
             n_data, rdm2_no_data, pairs,
             float(getattr(cfg, "JKL_BLOCK_RTOL", 1e-5)), cw,
-            include_inter=want_inter)
+            include_inter=want_inter, molecule=molecule, basis=basis)
         if X is None:
             raise ValueError("joint J/K/L fit found no usable block pairs")
         # A single geminal has no inter pairs, so the inter blocks drop out on
@@ -2295,6 +2459,14 @@ def run_jkl_block_discovery(molecule=None, basis=None, output_dir=None):
         spec = TemplateExpressionSpec(
             expressions=_joint_expressions(has_inter), variable_names=names,
             combine=_joint_combine(has_inter))
+        guesses = None
+        if bool(getattr(cfg, "JKL_SEED_PNOF5", False)):
+            if bool(getattr(cfg, "JKL_FIT_RESIDUAL", False)):
+                print("JKL_SEED_PNOF5 ignored: the target is already the "
+                      "residual to PNOF5, so the correct seed is zero.")
+            else:
+                guesses = _pnof5_guess(has_inter)
+                print(f"seeding the population with PNOF5: {guesses[0]}")
         alpha = float(getattr(cfg, "JKL_TRACE_WEIGHT", 0.0))
         lfe = None
         if alpha > 0.0 and "tw" in names:
@@ -2308,9 +2480,20 @@ def run_jkl_block_discovery(molecule=None, basis=None, output_dir=None):
         model = _fit_symbolic_regression(
             X, y.reshape(-1, 1), variable_names=names, sink=sink,
             weights=w, expression_spec=spec, loss_function_expression=lfe,
+            guesses=guesses,
             output_directory=pysr_root, run_id=f"{run_id}_joint")
         text = best_equation_strings(model)[0]
         subs = _split_template_equation(text)
+        if _jk_frozen():
+            # J and K were literals in the template, so PySR reports no
+            # sub-expression for them. Put PNOF5 back so the reconstruction and
+            # the logs see all six blocks as usual.
+            _rz = bool(getattr(cfg, "JKL_FIT_RESIDUAL", False))
+            subs.setdefault("fJ", "0" if _rz else "-2*n_p*n_q")
+            subs.setdefault("fK", "0" if _rz else "n_p*n_q")
+            if has_inter:
+                subs.setdefault("fJx", "0")
+                subs.setdefault("fKx", "0")
         mapping = [("fJ", "ppqq", "intra"), ("fK", "pqqp", "intra"),
                    ("fL", "pqpq", "intra")]
         if has_inter:
