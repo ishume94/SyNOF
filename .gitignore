@@ -1,10 +1,48 @@
-*_calculations
-outputs*
-*.npy
+# --- Python ---
 *.pyc
-__pycache__
-synof/__pycache__
-synof.egg-info
-synof.egg-info/*
+__pycache__/
+*.egg-info/
 .vscode/
-synof/__pycache__/*
+.DS_Store
+
+# --- Generated data (regenerate with main.py; several GB) ---
+*_Results/
+Results/
+*_calculations
+old_calculations/
+old_H2_calculation/
+outputs*/
+*.npy
+
+# --- Run artifacts ---
+*.png
+*.gif
+*.mp4
+qp_bridge/*_qp/
+
+# --- Local working scripts, not part of the release ---
+Old_Files/
+generate_plots_only.py
+load_model_plot.py
+make_trajectory_plot.py
+plot_block_compare.py
+plot_jk_elements.py
+phase0_localize_measure.py
+run_on.py
+select_by_criterion.py
+
+# --- Papers, talks and their build products ---
+docs/
+literature/
+presentation_images/
+pdfs/
+*.pdf
+*.aux
+*.out
+*.log
+*.synctex.gz
+
+# --- Internal notes and local tests (not published) ---
+Notes/
+tests/
+validate_doci_backend.py

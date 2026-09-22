@@ -229,11 +229,9 @@ def best_equation_strings(model):
 
 def _recover_best_equation(model):
     """Reload a partially-fitted model's on-disk hall_of_fame and return its best
-    equation string, or None if the search was cut short before writing anything.
-
-    PySR streams hall_of_fame.csv to [output_directory_]/[run_id_] during the
-    search, so after an interrupt (timeout kill, Ctrl-C) model.refresh() can pull
-    the best-so-far even though model.fit() never returned.
+    equation string, or None if nothing was written yet.
+    PySR streams hall_of_fame.csv during the search, so model.refresh() can
+    recover the best-so-far even after an interrupted fit().
     """
     if model is None:
         return None
@@ -252,11 +250,10 @@ def _R_of_path(path):
 
 def load_regression_data(molecule=None, rmin=None, rmax=None, basis=None):
     """Load occupations + NO-basis 2-RDMs for one molecule's R scan.
-
-    molecule: MOLECULE-style name (e.g. "H4_linear") to read a system other than
-    the configured one (its <mol>_calculations/ must already exist);
-    None = the configured cfg.MOLECULE.
-    rmin, rmax: keep only geometries with rmin <= R <= rmax (None = no bound).
+    molecule: MOLECULE-style name, default cfg.MOLECULE; its <mol>_calculations/
+    must already exist. rmin/rmax bound R in Angstrom (None = unbounded).
+    Occupations are clipped into [0,2].
+    Returns: (n_data, rdm2_no_data, norb).
     """
     if molecule is None:
         molecule = cfg.MOLECULE
@@ -619,11 +616,10 @@ def _fit_symbolic_regression(X, Y, loss_function=None, variable_names=None,
         random_state=settings["random_state"],
     )
 
-    # Complexity accounting. Raising complexity_of_constants makes every fitted
-    # number cost more of the size budget, so the Pareto front favours laws
-    # built from the features (-2*n_p*n_q) over numerically tuned ones
-    # (n_p*n_q/(-0.50000475)). Passed only when the installed PySR accepts them,
-    # so an older version degrades instead of failing a long run.
+    # Complexity accounting: a costlier constant makes the Pareto front favour
+    # laws built from the features over numerically tuned ones. Passed only when
+    # the installed PySR accepts them, so an older version degrades rather than
+    # failing a long run.
     supported = set(inspect.signature(PySRRegressor.__init__).parameters)
     optional = {
         "complexity_of_constants": settings["complexity_of_constants"],
@@ -709,13 +705,11 @@ def _trajectory_outdir():
 
 
 def _trajectory_logging_loss(targets, tol=1e-6):
-    """Build a Julia L1 loss that appends each candidate's loss to the matching
-    element's log file.
-
-    `targets` is a list of (log_path, y_vector). In a multi-output fit each
-    output is searched with its own single-output `dataset`, so we identify which
-    element is being evaluated by value-matching `dataset.y` against that
-    element's (symmetry-averaged) target column.
+    """Build a Julia L1 loss (returned as source text) that appends each candidate's
+    loss to the matching element's log file.
+    targets: list of (log_path, y_vector). Each output is fitted against its own
+    single-output `dataset`, so the element is identified by matching
+    `dataset.y` to its y_vector within `tol`.
     """
     blocks = []
     for log_path, yvec in targets:
@@ -956,16 +950,10 @@ def _snap_equation(eq_str, tol=1e-2):
 
 def _clean_equation(delta_eq, pqrs, names, X, y_total):
     """Compose Gamma = HF + Delta symbolically (pqrs=None: no HF term, clean
-    `delta_eq` on its own), then snap floating constants to simple exact values
-    (0, integers, fractions with denominator <= 16), drop negligible additive
-    terms and simplify. Every candidate is kept only if its
-    L1 loss on this element's own Gamma data stays within
-    base*1.25 + 1e-3*mean|Gamma| + 1e-6.
-
-    Collapsing to exactly 0 is judged on an ABSOLUTE criterion instead
-    (loss(0) <= 1e-6 + 1e-3*mean|Gamma|), so it only fires for elements that are
-    genuinely at noise level. Using the base-relative budget here would let a
-    badly fitted law be silently replaced by 0.
+    `delta_eq` alone), snap floats to exact values (0, integers, fractions with
+    denominator <= 16), prune negligible terms and simplify. Candidates are kept
+    only within an L1 budget of base*1.25 + 1e-3*mean|Gamma| + 1e-6, while
+    collapsing to exactly 0 needs the absolute loss(0) <= 1e-6 + 1e-3*mean|Gamma|.
     Returns (equation_string, predicted_values or None).
     """
     syms = [sp.Symbol(nm) for nm in names]
@@ -1141,10 +1129,9 @@ def run_regression():
 def _orbital_pairing(occ_mean, pairs=None):
     """Build same-subspace and strong/weak sign descriptors.
 
-    sign: s_p = +1 if occ_mean[p] >= 1 else -1 (strong/weak from occupations
-    only); sgn[p,q] = s_p*s_q is passed as a descriptor to every block.
-    same_pair: the mutual-information subspaces supplied in `pairs`. If no pairs
-    are supplied, the single-head case falls back to one shared subspace.
+    s_p = +1 if occ_mean[p] >= 1 else -1; sgn[p,q] = s_p*s_q, diagonal +1.
+    same_pair marks orbitals sharing a subspace, taken from `pairs`; with
+    pairs=None at most one orbital may be strongly occupied, else ValueError.
     Returns (same_pair, sgn) as (norb, norb) float matrices.
     """
     norb = occ_mean.shape[0]
@@ -1206,11 +1193,10 @@ def _subspace_groups(same_pair):
 def _ls_signs(n_data, rdm2_no_data, same_pair):
     """Per-geometry Loewdin-Shull orbital signs s_p in {-1,+1}.
 
-    c_p = s_p*sqrt(n_p), so Gamma_pqpq goes as c_p*c_q and its sign factorises
-    as s_p*s_q. Occupations fix the magnitude but not the sign -- two orbitals
-    can share an occupation and carry opposite signs -- so it is read off the
-    2-RDM, per geometry. Phase is fixed by anchoring each subspace's most
-    occupied orbital to +1.
+    c_p = s_p*sqrt(n_p), so sign(Gamma_pqpq) = s_p*s_q; the sign is not a function
+    of the occupations, so it is read off the 2-RDM per geometry. Each subspace's
+    most occupied orbital anchors to +1, couplings below LS_SIGN_TOL stay +1.
+    Returns (n_samples, norb) of +/-1.
     """
     n_samples, norb = n_data.shape
     signs = np.ones((n_samples, norb))
@@ -1256,11 +1242,11 @@ def _mutual_information_pairing(
         n_data, threshold=1e-2, molecule=None, basis=None):
     """Derive orbital subspaces from orbital mutual information.
 
-    I_ij = s(1)_i + s(1)_j - s(2)_ij (saved per geometry as _mutual_info.npy by the
-    template). Strongly occupied orbitals are subspace heads; each weaker orbital
-    joins the head with the largest mean_R I_ij above `threshold`. I_ij is a total
-    orbital-correlation score, not a pure entanglement measure. MI and occupation
-    files must cover the same geometry folders. Returns the subspace list, or None.
+    I_ij = s(1)_i + s(1)_j - s(2)_ij, saved per geometry as _mutual_info.npy by the
+    template. Orbitals with mean occupation > 1 are heads; every other orbital joins
+    the head with the largest geometry-averaged I_ij (`threshold` is unused). MI and
+    occupation files must match the regression geometries exactly.
+    Returns the list of subspaces (sorted index lists), or None.
     """
     if molecule is None:
         molecule = cfg.MOLECULE
@@ -1314,9 +1300,7 @@ def _mutual_information_pairing(
         )
     # Every orbital joins the head it is most correlated with. No occupation
     # threshold: a geminal holds one electron pair, so its per-spin occupations
-    # must sum to 1, and any cutoff truncates that sum. Dropping weak orbitals
-    # cost 50 mHa on H2/cc-pVDZ, and on H4_2H2/cc-pVDZ it left 2 orbitals per
-    # geminal, where n_q == h_p identically and no law is identifiable.
+    # must sum to 1 and any cutoff truncates that sum.
     groups = {h: [h] for h in heads}
     for q in range(norb):
         if q in heads:
@@ -1373,17 +1357,12 @@ def _degenerate_orbital_blocks(occ_mean, rtol):
 
 
 def _block_invariant_dataset(n_data, rdm2_no_data, pairs, pattern, rtol):
-    """Gauge-invariant block-contraction target.
-
-    An individual NO-basis 2-RDM element is not well defined when occupations are
-    degenerate: any rotation inside that eigenspace changes it while leaving the
-    1-RDM alone. Summed over a whole block it IS defined, because
-    sum_p V_ap V_bp = delta_ab. With singleton blocks the sum has one term and
-    reduces exactly to the elementwise target, so one formulation covers both.
-
-    Target is S_AB / N_intra, comparable to the elementwise law. N_intra counts
-    the intra-geminal pairs between the two blocks; for a degenerate block the
-    assignment of one orbital is gauge dependent but the COUNT is not.
+    """Gauge-invariant block-contraction target: the cumulant summed over pairs of
+    degenerate-occupation blocks, where single NO elements are gauge dependent but
+    the block sum is not. Target is S_AB / N_intra, N_intra counting intra-geminal
+    cross pairs; singleton blocks reduce to the elementwise target, and pqpq
+    carries a per-geometry Loewdin-Shull sign.
+    Returns (X, y, ["n_p", "n_q", "h_p", "h_q"], blocks); X, y are None if empty.
     """
     gem = {p: gi for gi, grp in enumerate(pairs or []) for p in grp}
     n = n_data / 2.0
@@ -1433,19 +1412,11 @@ def _live_inter_pairs(same_pair, occ_mean, live_tol):
 
 
 def _inter_gate(n_data, pairs, molecule, basis, samples=3):
-    """Decide FROM THE DATA whether the inter-subspace blocks are worth fitting.
-
+    """Decide from the data whether the inter-subspace blocks are worth fitting.
     The inter-geminal cumulant reaches the energy only through the exchange
-    integral K_pq = (pq|qp) between orbitals in different subspaces: if the
-    geminals do not overlap, K_pq -> 0 and the inter blocks cannot contribute
-    whatever the 2-RDM says. Measured on gauge-fixed NOs this separates by ten
-    orders of magnitude -- H4_2H2 at 8 A gives 8e-12, LiH gives 1.8e-02 -- so
-    the threshold is a gate, not a tuned parameter.
-
-    Requires gauge-fixed NOs. On raw 1-RDM eigenvectors the orbitals are smeared
-    across fragments, "different subspace" is meaningless, and the same H4_2H2
-    geometry reads 0.25 instead of 8e-12.
-
+    integral K_pq = (pq|qp) between orbitals in different subspaces, so if the
+    geminals do not overlap the inter blocks cannot contribute. max|K_pq| over
+    `samples` geometries is compared with JKL_INTER_K_TOL; requires gauge-fixed NOs.
     Returns (use_inter, report).
     """
     from synof.calculations import _build_integrals_no, _parse_R_from_folder
@@ -1494,12 +1465,11 @@ def _inter_gate(n_data, pairs, molecule, basis, samples=3):
 
 
 def _jkl_inter_mode(n_data, pairs, molecule, basis):
-    """Resolve JKL_JOINT_INTER (True/False/"auto") plus the JKL_ZERO_INTER
+    """Resolve cfg.JKL_JOINT_INTER (True/False/"auto") and the JKL_ZERO_INTER
     override into (fit_inter, folder_suffix).
 
-    JKL_ZERO_INTER forces the 3-block fit even where the data supports 6, and
-    tags the output folder so the two runs sit side by side instead of
-    overwriting each other.
+    "auto" defers to _inter_gate. JKL_ZERO_INTER forces the 3-block fit and the
+    suffix "_zerointer"; otherwise the suffix is "_inter" or "".
     """
     want = getattr(cfg, "JKL_JOINT_INTER", False)
     if isinstance(want, str) and want.strip().lower() == "auto":
@@ -1538,15 +1508,11 @@ def _pnof5_reference(F, pattern, subset):
 
 def _trace_columns(n_data, rdm2_no_data, same_pair, jobs, sizes, nrows):
     """Per-row bookkeeping for the trace condition Tr(Gamma) = N(N-1).
-
-    Only the J blocks enter the trace: Gamma_ppqq = 4 n_p n_q + 2 fJ, and
-    summing over ordered p != q gives Tr = C_g + 4 * sum_{p<q fitted} fJ, with
-    C_g fixed before the fit. Returns (tw, gidx, tdef) where tw is 4.0 on J rows
-    and 0 elsewhere, gidx is the 1-based geometry index, and tdef is the
-    per-geometry deficit N(N-1) - C_g that the fitted sum must supply.
-
-    An elementwise loss cannot sum across rows, so these feed a full-dataset
-    Julia loss; they are not built at all when JKL_TRACE_WEIGHT is 0.
+    Only the J blocks enter the trace: Gamma_ppqq = 4 n_p n_q + 2 fJ, so summing
+    over ordered p != q gives Tr = C_g + 4 * sum_{p<q fitted} fJ with C_g fixed
+    before the fit. These columns feed the full-dataset Julia loss.
+    Returns (tw, gidx, tdef): tw is 4.0 on J rows and 0 elsewhere, gidx the
+    1-based geometry index (0 on constraint rows), tdef the deficit N(N-1) - C_g.
     """
     ngeo, norb = n_data.shape
     n = n_data / 2.0
@@ -1580,13 +1546,13 @@ def _trace_columns(n_data, rdm2_no_data, same_pair, jobs, sizes, nrows):
 
 def _joint_jkl_dataset(n_data, rdm2_no_data, pairs, rtol, constraint_weight,
                        include_inter=False, molecule=None, basis=None):
-    """Stack J, K and L into ONE dataset, plus D-condition rows targeting zero.
+    """Stack J, K and L into one dataset, plus D-condition rows targeting zero.
 
-    Row type is selected by indicator columns, not a conditional: the template
-    combine function operates on whole vectors, so a ternary raises
-    "non-boolean used in boolean context". include_inter stacks the
-    inter-subspace blocks and their own constraint rows, so the D-condition also
-    binds on the pairs PNOF5 predicts to vanish.
+    Row type is carried by indicator columns, not a conditional: the template
+    combine function operates on whole vectors. Columns are n_p, n_q, optional
+    L_int/J_int, one indicator per block and per constraint subset, and optional
+    tw/gidx/tdef; include_inter adds the inter-subspace blocks and their rows.
+    Returns (X, y, weights, names, sizes), or (None,)*5 when a block is empty.
     """
     parts, targets, weights, block_scales = [], [], [], []
     sizes = {}
@@ -1594,11 +1560,10 @@ def _joint_jkl_dataset(n_data, rdm2_no_data, pairs, rtol, constraint_weight,
     use_int = _integral_scope() != "off"
     elementwise = _jkl_target() == "element"
     if elementwise:
-        # With the gauge fixed the elementwise target is already well posed, and
-        # it avoids the averaging error the block sum carries: blocks are
-        # degenerate only to ~1e-6, so a block-mean occupation is not exactly
-        # any orbital's. Measured on gauge-fixed H4_2H2/cc-pVDZ, elementwise is
-        # 5-6x closer on J and K.
+        # With the gauge fixed the elementwise target is well posed, and it
+        # avoids the averaging error of the block sum: blocks are degenerate
+        # only to ~1e-6, so a block-mean occupation is not exactly any
+        # orbital's.
         same_pair, _ = _orbital_pairing(n_data.mean(0), pairs)
         ls_sign = _ls_signs(n_data, rdm2_no_data, same_pair)
     subsets = ("intra", "inter") if (include_inter and elementwise) else ("intra",)
@@ -1633,23 +1598,18 @@ def _joint_jkl_dataset(n_data, rdm2_no_data, pairs, rtol, constraint_weight,
         ind[:, k] = 1.0
         parts.append(np.hstack([F, ind]))
         if residual_mode:
-            # Fit Delta - PNOF5 instead of Delta. The sub-expressions then mean
-            # the CORRECTION to PNOF5, and the reconstruction adds PNOF5 back.
-            # Self-limiting: where PNOF5 is exact (H2, H4_2H2) this target is
-            # numerically zero, so no correction can be learned and those
-            # systems cannot be broken by it.
+            # Fit Delta - PNOF5: the sub-expressions then mean the correction
+            # to PNOF5, and the reconstruction adds PNOF5 back.
             y = y - _pnof5_reference(F, pattern, subset)
         targets.append(y)
         weights.append(np.ones(len(y)))
         block_scales.append(float(np.mean(np.abs(y))))
         sizes[pattern if subset == "intra" else f"{pattern}|inter"] = int(len(y))
         grids.setdefault(subset, F)
-    # Per-block scale normalisation. An unweighted L1 is dominated by whichever
-    # block has the largest target: on LiH, J's is ~27x L's, so the search spends
-    # its budget re-deriving a law we already know exactly. Dividing each block by
-    # its own mean|y| makes the blocks contribute their RELATIVE error instead.
-    # The floor stops a numerically-zero block (H4_2H2 inter, ~1e-7) from having
-    # its noise amplified into the dominant term.
+    # Per-block scale normalisation: dividing each block by its own mean|y|
+    # makes the blocks contribute their relative error, so the loss is not
+    # dominated by whichever block has the largest target. The floor stops a
+    # numerically-zero block from having its noise amplified.
     s_ref = max(block_scales) if block_scales else 1.0
     if bool(getattr(cfg, "JKL_BLOCK_SCALE_NORM", False)) and s_ref > 0.0:
         frac = float(getattr(cfg, "JKL_BLOCK_SCALE_FLOOR", 1e-2))
@@ -1685,16 +1645,12 @@ def _joint_jkl_dataset(n_data, rdm2_no_data, pairs, rtol, constraint_weight,
 
 
 def _trace_loss_expression(names, alpha):
-    """Julia full-dataset loss: weighted L1 plus the paper's trace penalty.
-
-    Implements Eq. 19 of the SyNOF paper,
-        L = L_data + alpha * [Tr(Gamma) - N(N-1)]^2,
-    with Tr rebuilt per geometry from the J rows (see _trace_columns). An
-    elementwise loss cannot express it because the trace is a sum ACROSS rows.
-
-    The ReLU(-lambda_min) term of Eq. 19 is not added here: it is already
-    carried analytically by the D-condition rows, and it is inert at the
-    solution because PNOF5 saturates the boundary exactly.
+    """Julia full-dataset loss: weighted L1 plus the paper's trace penalty,
+        L = L_data + alpha * [Tr(Gamma) - N(N-1)]^2   (Eq. 19),
+    with Tr rebuilt per geometry from the tw/gidx/tdef columns of _trace_columns.
+    `names` gives the feature order, converted here to Julia's 1-based X indices.
+    The ReLU(-lambda_min) term of Eq. 19 is left out; the D-condition rows carry it.
+    Returns the loss_function source string.
     """
     tw = names.index("tw") + 1        # Julia is 1-based; X is (features, rows)
     gi = names.index("gidx") + 1
@@ -1741,16 +1697,11 @@ end
 
 def _pnof5_guess(include_inter):
     """PNOF5 as a PySR `guesses` entry, in the template's placeholder form.
-
-    #1 and #2 are the first and second arguments of each sub-expression, i.e.
-    n_p and n_q -- the same convention _split_template_equation reads back.
-    The pqpq target has the Loewdin-Shull sign folded out, so its guess is the
-    bare magnitude. Inter blocks get PNOF5's independent-pair prediction, zero.
-
-    `guesses` seeds the initial population; it is a constructor argument, added
-    in PySR 2.0.0a2. On older PySR it is dropped by the signature guard in
-    _fit_symbolic_regression, so enabling this on 1.5.x is a silent no-op
-    (a WARNING is printed).
+    #1 and #2 are the first and second arguments of each sub-expression (n_p, n_q),
+    the convention _split_template_equation reads back; the pqpq guess is the bare
+    magnitude because the Loewdin-Shull sign is folded out, and inter blocks get 0.
+    `guesses` needs PySR >= 2.0.0a2; on older versions it is dropped as a no-op.
+    Returns a one-element list holding the guess dict.
     """
     g = {"fJ": "-2 * #1 * #2", "fK": "#1 * #2", "fL": "sqrt(#1 * #2)"}
     if include_inter:
@@ -1782,13 +1733,11 @@ def _integral_scope():
 
 def _joint_combine(include_inter):
     """Template combine string; the D-condition block is repeated per subset.
-
-    The constraint is ReLU(margin - slack), i.e. it asks for J >= |K| + margin
-    rather than J >= |K|. With margin = 0 the penalty is inert here: PNOF5
-    SATURATES the D-condition (measured pred_JK_min_eig = 0.0 exactly at all 100
-    LiH geometries, full-matrix lambda_min = -1.3e-15), so ReLU(-lambda_min) has
-    nothing to push against and the weight never binds. A positive margin is
-    what gives it a gradient.
+    Rows are selected by the iJ/iK/iL/iC indicator columns, and include_inter adds
+    the "x" (inter-subspace) copy of both the block and the constraint terms.
+    The constraint is ReLU(JKL_CONSTRAINT_MARGIN - slack) on J >= |K| and
+    sqrt(n_p n_q) >= |fL|; with margin 0 PNOF5 sits on the boundary, so it is inert.
+    Returns the combine expression as a string.
     """
     m = float(getattr(cfg, "JKL_CONSTRAINT_MARGIN", 0.0))
     froz = _jk_frozen()
@@ -1888,13 +1837,12 @@ def _no_basis_eri(molecule, basis):
 
 
 def _pair_integral_columns(n_data, same_pair, subset, molecule, basis):
-    """(pq|pq) and (pp|qq) per row, in the SAME order _block_dataset emits.
+    """NO-basis integrals (pq|pq) and (pp|qq) per row.
 
-    Measured on the LiH L-intra residual, pair-blocked k-NN R^2:
-      n_p,n_q alone 0.516 -> +(pq|pq) 0.614 -> +(pq|pq),(pp|qq) 0.745
-    while adding more OCCUPATIONS lowers it (subspace sum 0.447, other
-    occupations 0.449). The integrals are the only features measured to carry
-    information the occupations do not.
+    Emitted in the same row order as _block_dataset for the given `subset`, so the
+    columns can be hstacked onto that block's features.
+    Returns (L_col, J_col) of length n_samples * n_pairs, or (None, None) when the
+    subset has no pairs.
     """
     eri = _no_basis_eri(molecule, basis)
     n_samples, norb = n_data.shape
@@ -1920,11 +1868,11 @@ def _pair_integral_columns(n_data, same_pair, subset, molecule, basis):
 def _block_dataset(n_data, rdm2_no_data, same_pair, ls_sign, pattern, subset):
     """Build one signed cumulant dataset for an off-diagonal J/K/L block.
 
-    Pools every geometry and canonical orbital pair p < q. The target uses
-    per-spin occupations n in [0,1] and the pair-normalized 2-RDM D=Gamma/2:
-
-        Delta = D - D^(0) = (Gamma - Gamma^(0)) / 2.
-
+    Pools every geometry and canonical orbital pair p < q in `subset`
+    ("intra"/"inter"). Targets use per-spin occupations n in [0,1] and the
+    pair-normalized 2-RDM D = Gamma/2: Delta = D - D^(0) = (Gamma - Gamma^(0))/2.
+    For pattern "pqpq" the Loewdin-Shull sign s_p*s_q is folded out of the target.
+    Returns (X, y, names) with names ["n_p","n_q","h_p","h_q"], or (None,)*3.
     """
     if subset not in {"intra", "inter"}:
         raise ValueError(f"unknown block subset '{subset}'")
@@ -1980,9 +1928,8 @@ def _block_dataset(n_data, rdm2_no_data, same_pair, ls_sign, pattern, subset):
 # ---------------------------------------------------------------------------
 # Full-index (3- and 4-orbital) cumulant slots.
 #
-# PNOF5 and every PNOF variant are supported only on J/K/L + the diagonal, so
-# these slots are exactly what an APSG ansatz has no room for. Measured share of
-# ||Delta||^2: 0.0001% (H4_2H2), 0.024% (LiH), 46.6% (H4_linear).
+# PNOF5 and every PNOF variant live on J/K/L + the diagonal, so these slots are
+# what an APSG ansatz has no room for.
 # ---------------------------------------------------------------------------
 
 _THREE_PATTERNS = {"ppqr": (0, 1), "pqpr": (0, 2), "pqrp": (0, 3),
@@ -2033,13 +1980,11 @@ def _full_index_dataset(n_data, rdm2_no_data, ndistinct, pattern=None,
                         same_pair=None, subset="all", live_tol=0.0,
                         target="signed"):
     """Pooled dataset for the 3-/4-orbital cumulant slots.
-
-    Features are the four occupations in CANONICAL index order (the symmetry
-    representative fixes the order, so the law is well defined) plus their holes.
+    Target is Delta = (D - D_HF)/2 at each symmetry-unique index; features are
+    the four occupations n/2 in canonical index order plus their holes 1-n.
     subset: "all", "intra" (every index in one subspace) or "inter".
-    target: "signed" or "abs" -- no Loewdin-Shull anchor exists for a 3-/4-index
-    element, and folding s_q*s_r out of pqpr measured WORSE than |Delta|, so the
-    sign is left to the caller rather than guessed.
+    target: "signed" or "abs"; live_tol drops rows with |y| <= live_tol.
+    Returns: (X, y, names, tags), or (None, None, None, []) if no slot matches.
     """
     if target not in {"signed", "abs"}:
         raise ValueError("target must be 'signed' or 'abs'")
@@ -2090,12 +2035,11 @@ def get_full_index_output_directory(molecule=None, basis=None):
 def run_full_index_discovery(molecule=None, basis=None, jobs=None,
                              subset="all", live_tol=None, target=None):
     """Fit the 3-/4-orbital cumulant slots, one law per pattern.
-
-    jobs: list of (ndistinct, pattern). Default from cfg.FULL_INDEX_JOBS.
-    Every measurement so far says these slots are NOT occupation functions
-    (4-orbital k-NN R^2 is negative with occupations AND integrals; pqpr admits
-    no closed form). This runs the fit anyway so the negative result is on the
-    record rather than inferred.
+    jobs: list of (ndistinct, pattern), default cfg.FULL_INDEX_JOBS; subset,
+    live_tol and target are passed through to _full_index_dataset.
+    Raw and snapped equations with their L1 losses are written to
+    full_index_equations.log as the run proceeds.
+    Returns: {key: (raw_eq, clean_eq)} keyed by "<n>orb[|pattern]".
     """
     if molecule is None:
         molecule = cfg.MOLECULE
@@ -2534,12 +2478,9 @@ def run_jkl_block_discovery(molecule=None, basis=None, output_dir=None):
         for key, pattern, subset, note in jobs:
             sink.clear()
             if _jkl_target() == "blockinvariant":
-                # The block contraction has no intra/inter split: each block pair
-                # carries N_intra copies of the intra law and the inter pairs
-                # contribute zero, so the sum divided by N_intra IS the intra
-                # law. Inter jobs are therefore skipped, and the reconstruction
-                # leaves those pairs at the mean field -- exactly PNOF5's
-                # inter = 0.
+                # The block contraction has no intra/inter split: the sum
+                # divided by N_intra is the intra law, so inter jobs are
+                # skipped and those pairs stay at the mean field.
                 if subset == "inter":
                     X = y = names = None
                     blocks = None

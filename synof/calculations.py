@@ -13,6 +13,7 @@ from .template import TEMPLATE, generate_atom_geometry
 from .config import POINTS, R_MIN, R_MAX, BASIS, MOLECULE, RDM2_SYM_TOL
 from .config import USE_MOM
 from .config import GAUGE_FIX_DEGENERATE, GAUGE_DEGENERACY_RTOL
+from .config import DATA_BACKEND, DOCI_ORBITALS
 
 R_values = np.linspace(R_MIN, R_MAX, POINTS)
 
@@ -39,12 +40,17 @@ def run_files_organized(backend=None):
         return run_quantum_package_scan()
 
     mol_name = get_calculation_name(TEMPLATE)
+    backend = normalize_data_backend(backend if backend is not None else DATA_BACKEND)
+    # DOCI is defined in the basis where the wavefunction is seniority zero, so
+    # a Pipek-Mezey rotation inside a degenerate block would break the exact
+    # J/K/L structure. Never gauge-fix a DOCI dataset.
+    gauge_fix = False if backend == "pyscf_doci" else GAUGE_FIX_DEGENERATE
     main_results_folder = get_calculation_directory(
-        TEMPLATE, molecule=MOLECULE, basis=BASIS, backend="pyscf_fci"
+        TEMPLATE, molecule=MOLECULE, basis=BASIS, backend=backend
     )
     ensure_calculation_manifest(
         main_results_folder, TEMPLATE, molecule=MOLECULE, basis=BASIS,
-        backend="pyscf_fci",
+        backend=backend,
         extra={
             "points": int(POINTS),
             "r_min_angstrom": float(R_MIN),
@@ -79,8 +85,10 @@ def run_files_organized(backend=None):
                     BASIS=BASIS,
                     RDM2_SYM_TOL=RDM2_SYM_TOL,
                     USE_MOM=USE_MOM,
-                    GAUGE_FIX_DEGENERATE=GAUGE_FIX_DEGENERATE,
-                    GAUGE_DEGENERACY_RTOL=GAUGE_DEGENERACY_RTOL
+                    GAUGE_FIX_DEGENERATE=gauge_fix,
+                    GAUGE_DEGENERACY_RTOL=GAUGE_DEGENERACY_RTOL,
+                    DATA_BACKEND=backend,
+                    DOCI_ORBITALS=DOCI_ORBITALS
                 ))
             total_new_files += 1
 

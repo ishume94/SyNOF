@@ -44,6 +44,10 @@ He  0.000000  0.000000  {R}"""
         return f"""Be  0.000000  0.000000  0.000000
 Be  0.000000  0.000000  {R}"""
 
+    if mol == "Li2":
+        return f"""Li  0.000000  0.000000  0.000000
+Li  0.000000  0.000000  {R}"""
+
     if mol in {"H4_linear", "H4_linear_arrangement", "H4l"}:
         return _linear_h_chain(4, R)
 
@@ -70,11 +74,8 @@ H  {x}  0.000000  {z}"""
         return _two_h2_rectangle(R, H4_RECT_ASPECT * R)
 
     if mol == "H4_square_to_2H2":
-        # Each H2 bond lies along z; the two fragments are pushed apart along
-        # x, i.e. R is the horizontal separation. This is the 90-degree
-        # rotation of the earlier vertical-separation path, so every energy and
-        # occupation is unchanged; only the atom ordering differs, which makes
-        # the dissociated fragments (0,2) and (1,3) instead of (0,1) and (2,3).
+        # Bonds along z, fragments separated along x: the dissociated
+        # fragments are (0,2) and (1,3).
         return _two_h2_rectangle(R, H4_SQUARE_TO_2H2_BOND)
 
     if mol in {"H4_2H2", "H4_two_h2", "H4_two_H2"}:
@@ -126,7 +127,7 @@ H  {-0.5*r_xy}  {-0.866025403784}  {z}"""
 
     raise ValueError(
         f"Unsupported molecule '{mol}'. "
-        "Choose from: H2, LiH, He2, Be2, H4_linear, H6_linear, H8_linear, "
+        "Choose from: H2, LiH, He2, Be2, Li2, H4_linear, H6_linear, H8_linear, "
         "H4_rectangular, H4_square_to_2H2, H4_2H2, H8_cube, H20_cube, "
         "H2O, NH3."
     )
@@ -228,28 +229,40 @@ if has_prev_scf:
     mf = scf_addons.mom_occ(scf.RHF(mol), mo_init, occ_init)
 else:
     # First geometry: normal RHF
+    mo_init = None
     mf = scf.RHF(mol)
 
 mf.conv_tol = 1e-10
 mf.kernel()
 
-# --- FCI on RHF MOs ---
-# A dissociating symmetric system develops a near-degenerate excited state (for
-# 2H2 the gap falls to ~5e-6 Ha), and the default Davidson tolerance then leaves
-# the ground-state vector under-converged. The ENERGY hides this -- the states
-# differ by ~0.04 mHa -- while the 2-RDM is visibly corrupted, so the tolerance
-# is tightened here rather than being checked on the energy.
-cisolver = fci.FCI(mol, mf.mo_coeff)
-cisolver.conv_tol = 1e-12
-cisolver.max_cycle = 500
-e_fci, fcivec = cisolver.kernel()
-
-norb = mf.mo_coeff.shape[1]
+# --- Correlated solve on the RHF MOs ---
+DATA_BACKEND = "{DATA_BACKEND}"
+DOCI_ORBITALS = "{DOCI_ORBITALS}"
 nelec = mol.nelec
 
-# --- RDMs in the MO basis ---
-rdm1_mo = cisolver.make_rdm1(fcivec, norb, nelec)
-rdm2_mo = cisolver.make_rdm2(fcivec, norb, nelec)
+if DATA_BACKEND == "pyscf_doci":
+    # Seniority-zero data. mo_solver is the basis the RDMs live in; for
+    # orbital-optimised DOCI these are NOT the RHF orbitals. mo_start seeds the
+    # optimisation with the previous geometry's orbitals.
+    from synof.doci_backend import solve_doci
+    e_fci, mo_solver, fcivec, rdm1_mo, rdm2_mo = solve_doci(
+        mol, mf, orbitals=DOCI_ORBITALS, mo_start=mo_init)
+    norb = mo_solver.shape[1]
+    print("E(oo-DOCI) =" if DOCI_ORBITALS == "oo" else "E(DOCI) =", e_fci)
+else:
+    cisolver = fci.FCI(mol, mf.mo_coeff)
+    # Tightened: a dissociating symmetric system has a near-degenerate excited
+    # state, and the default tolerance leaves the 2-RDM corrupted while the
+    # energy still looks converged.
+    cisolver.conv_tol = 1e-12
+    cisolver.max_cycle = 500
+    e_fci, fcivec = cisolver.kernel()
+    mo_solver = mf.mo_coeff
+    norb = mo_solver.shape[1]
+
+    # --- RDMs in the MO basis ---
+    rdm1_mo = cisolver.make_rdm1(fcivec, norb, nelec)
+    rdm2_mo = cisolver.make_rdm2(fcivec, norb, nelec)
 _report_rdm2_symmetry("MO-basis", rdm2_mo, RDM2_SYM_TOL)
 
 # --- Natural orbitals: diagonalize 1-RDM (NO sorting disabled) ---
@@ -273,7 +286,7 @@ rdm2_no_diag[np.abs(rdm2_no_diag) < tol] = 0.0
 _report_rdm2_symmetry("NO (diag)", rdm2_no_diag, RDM2_SYM_TOL)
 
 # Natural orbital coefficients in AO basis (raw-diagonal NO basis)
-C_mo = mf.mo_coeff
+C_mo = mo_solver   # the basis the solver's RDMs live in (optimised, for DOCI)
 C_no_diag = C_mo @ U_diag
 
 # --- NO tracking by maximum overlap with previous geometry (without sorting) ---
@@ -329,16 +342,10 @@ else:
 _report_rdm2_symmetry("NO (tracked)", rdm2_no_tr, RDM2_SYM_TOL)
 
 # --- Gauge fixing inside degenerate NO subspaces ---
-# When two natural occupations coincide the NOs spanning that eigenspace are
-# defined only up to a unitary rotation: the 1-RDM is invariant under it, the
-# 2-RDM is not, so "the 2-RDM in the NO basis" is not well defined until a basis
-# is chosen (Giesbertz, Phys. Rev. A 102, 052814 (2020)). Choose it by
-# Pipek-Mezey localisation on atomic Mulliken populations, which uses only
-# orbitals and nuclei and never the 2-RDM, so it cannot bias a test of the
-# J/K/L laws. PM alone leaves the labelling free -- orbital i on fragment A
-# versus the swap is equally localised -- so each block is then ordered by its
-# population-weighted atomic centroid, which keeps the basis continuous along a
-# scan.
+# Degenerate NOs are defined only up to a rotation, which leaves the 1-RDM alone
+# but changes the 2-RDM (Giesbertz, Phys. Rev. A 102, 052814 (2020)). Pick the
+# basis by Pipek-Mezey localisation on Mulliken populations, then order each
+# block by its atomic centroid so the basis stays continuous along a scan.
 GAUGE_FIX_DEGENERATE = {GAUGE_FIX_DEGENERATE}
 GAUGE_DEGENERACY_RTOL = {GAUGE_DEGENERACY_RTOL}
 
@@ -487,11 +494,9 @@ def _mutual_information(ci, norb, nelec):
             I[p, q] = I[q, p] = s1[p] + s1[q] - _ent([p, norb + p, q, norb + q])
     return I
 
-# U_tr carries the tracking permutation, the phase AND the gauge rotation, so
-# the CI vector goes straight to the final basis. Permuting a mutual-information
-# matrix computed in the raw basis would be stale once the gauge has mixed
-# orbitals inside a degenerate block -- which is why this cannot be a
-# post-processing step.
+# U_tr carries the tracking permutation, the phase and the gauge rotation, so
+# the CI vector goes straight to the final basis. This cannot be done as
+# post-processing: the gauge mixes orbitals inside a degenerate block.
 ci_no_final = fci.addons.transform_ci_for_orbital_rotation(fcivec, norb, nelec, U_tr)
 mutual_info = _mutual_information(ci_no_final, norb, nelec)
 
@@ -502,7 +507,7 @@ E_fci = e_fci
 print("--- Results ---")
 print("Geometry R =", R)
 print("E(RHF) =", E_rhf)
-print("E(FCI)  =", E_fci)
+print(("E(DOCI) =" if DATA_BACKEND == "pyscf_doci" else "E(FCI)  ="), E_fci)
 print("Natural occupations (raw diag basis):")
 print(occ_diag)
 print("Natural occupations (tracked basis):")
