@@ -29,7 +29,6 @@ plot_block_compare.py
 plot_jk_elements.py
 phase0_localize_measure.py
 run_on.py
-select_by_criterion.py
 
 # --- Papers, talks and their build products ---
 docs/

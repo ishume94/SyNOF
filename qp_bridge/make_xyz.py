@@ -4,7 +4,9 @@ Standalone: depends only on numpy, so the whole qp_bridge/ folder runs without a
 synof install. The geometry generator and defaults below are a faithful copy of
 SyNOF's, so the QP scan uses the same molecule/basis/R grid; edit the CONFIG
 block or pass --mol/--basis/... to change them. Writes standard XYZ files
-(Angstrom) plus a manifest consumed by run_qp_scan.sh, under qp_bridge/<mol>_qp/.
+(Angstrom) plus a manifest, under qp_bridge/<mol>_qp/. The supported way to run
+the scan itself is the TREXIO route: DATA_BACKEND = "quantum_package" in
+config.py, driven by generate_quantum_package_data.py.
 
 Usage:
   python qp_bridge/make_xyz.py                    # uses the CONFIG defaults
@@ -170,9 +172,9 @@ def main():
 
     print(f"Wrote {args.points} geometries + {manifest}")
     print(f"molecule={mol}  basis={args.basis}  R in [{args.rmin}, {args.rmax}]")
-    print("Next, in the qp2 environment:")
-    print("  source $QP_ROOT/quantum_package.rc")
-    print(f"  bash qp_bridge/run_qp_scan.sh {base}")
+    print("Next: run the scan with DATA_BACKEND = \"quantum_package\" via")
+    print("  python generate_quantum_package_data.py")
+    print(f"or point your own qp2 driver at {base}")
 
 
 if __name__ == "__main__":

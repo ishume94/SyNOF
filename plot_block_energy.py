@@ -231,7 +231,7 @@ def _plot_blocks(R, Yhat, Gfci, hf, active, plots_dir, mol_name, suffix=""):
                     if is_delta:
                         gp, gf = 0.5 * (gp - gh), 0.5 * (gf - gh)
                     plt.figure()
-                    plt.plot(R[order], gf[order], "-", lw=3, label="FCI")
+                    plt.plot(R[order], gf[order], "-", lw=3, label=_reference_label())
                     plt.plot(R[order], gp[order], "--", lw=2, label="block law")
                     plt.xlabel("R (Å)")
                     plt.ylabel(fr"${sym}^{{{tag}}}_{{{p}{q}}}$")
@@ -371,9 +371,9 @@ def _write_all_quantity_logs(logs_dir, R, tol, spectrum_pred, spectrum_fci,
     return written
 
 
-def _write_block_positivity_outputs(R, pred, fci, plots_dir, tag, tol):
+def _write_block_positivity_outputs(R, pred, fci, plots_dir, tol):
     """Write per-geometry block spectra and a compact comparison plot."""
-    path = os.path.join(plots_dir, f"block_positivity{tag}.log")
+    path = os.path.join(plots_dir, "block_positivity.log")
     order = np.argsort(R)
     with open(path, "w") as fh:
         fh.write(
@@ -407,18 +407,18 @@ def _write_block_positivity_outputs(R, pred, fci, plots_dir, tag, tol):
     ):
         ax.axhline(0.0, color="k", lw=0.8)
         ax.axhline(-tol, color="0.5", lw=0.8, ls=":", label="-tolerance")
-        ax.plot(R[order], fci[key][order], lw=2, label="FCI")
+        ax.plot(R[order], fci[key][order], lw=2, label=_reference_label())
         ax.plot(R[order], pred[key][order], "--", lw=2, label="block law")
         ax.set_ylabel(label)
         ax.legend()
     axes[-1].set_xlabel("R (Angstrom)")
     fig.tight_layout()
-    fig.savefig(os.path.join(plots_dir, f"block_positivity{tag}.png"), dpi=250)
+    fig.savefig(os.path.join(plots_dir, "block_positivity.png"), dpi=250)
     plt.close(fig)
     return path
 
 
-def _write_pnof5_limit_outputs(R, pred, fci, plots_dir, tag):
+def _write_pnof5_limit_outputs(R, pred, fci, plots_dir):
     """Write asymptotic independent-pair residuals for rectangular H4 scans."""
     keys = (
         "intra_J_max_abs", "intra_K_max_abs", "intra_L_max_abs",
@@ -426,7 +426,7 @@ def _write_pnof5_limit_outputs(R, pred, fci, plots_dir, tag):
         "pair_sum_max_abs",
     )
     order = np.argsort(R)
-    path = os.path.join(plots_dir, f"block_pnof5_limit{tag}.log")
+    path = os.path.join(plots_dir, "block_pnof5_limit.log")
     with open(path, "w") as fh:
         fh.write("# R " + " ".join(f"pred_{key} fci_{key}" for key in keys) + "\n")
         for k in order:
@@ -443,21 +443,32 @@ def _write_pnof5_limit_outputs(R, pred, fci, plots_dir, tag):
             ax.plot(R[order], np.maximum(pred[key][order], floor),
                     label=f"pred {block}")
             ax.plot(R[order], np.maximum(fci[key][order], floor), ":",
-                    label=f"FCI {block}")
+                    label=f"{_reference_label()} {block}")
         ax.set_yscale("log")
         ax.set_ylabel(f"max |{regime} residual|")
         ax.legend(ncol=3, fontsize=8)
     axes[-1].set_xlabel("R (Angstrom)")
     fig.tight_layout()
-    fig.savefig(os.path.join(plots_dir, f"block_pnof5_limit{tag}.png"), dpi=250)
+    fig.savefig(os.path.join(plots_dir, "block_pnof5_limit.png"), dpi=250)
     plt.close(fig)
     return path
 
 
+def _reference_label():
+    """What the stored reference energies actually are, for plot labels.
+
+    The reference is whatever the dataset's <sys>_energies.npy holds, which is
+    the FCI energy for a pyscf_fci dataset and the DOCI energy for a pyscf_doci
+    one. Labelling a DOCI dataset "FCI" makes the residual look like agreement
+    with full CI, which it is not.
+    """
+    backend = str(getattr(cfg, "DATA_BACKEND", "pyscf_fci")).strip().casefold()
+    return "DOCI" if "doci" in backend else "FCI"
+
+
 def run_jkl_block_postprocessing(
         results=None, *, molecule=None, same_pair=None, sgn=None,
-        output_tag="", basis=None, tolerance=None,
-        expression_variant="raw", ansatz=None, eqs_override=None,
+        basis=None, tolerance=None, expression_variant="raw", ansatz=None,
         output_dir=None):
     """Reconstruct fitted blocks for an explicit dataset and generate plots.
 
@@ -473,13 +484,8 @@ def run_jkl_block_postprocessing(
     geometry_mode = cfg.MOLECULE if molecule is None else str(molecule)
     basis = cfg.BASIS if basis is None else str(basis)
     tol = cfg.RDM2_SDP_TOL if tolerance is None else float(tolerance)
-    if eqs_override is None and expression_variant not in {"raw", "clean"}:
+    if expression_variant not in {"raw", "clean"}:
         raise ValueError("expression_variant must be 'raw' or 'clean'")
-    if (output_tag and not output_tag.startswith("_")) or any(
-            token in output_tag for token in ("/", "\\", "..")):
-        raise ValueError(
-            "output_tag must be empty or a simple underscore-prefixed suffix"
-        )
 
     n_data, rdm2_no_data, norb = load_regression_data(
         molecule=geometry_mode, basis=basis
@@ -531,13 +537,11 @@ def run_jkl_block_postprocessing(
     if results is None and not os.path.isfile(log_path) and os.path.isfile(legacy_log_path):
         print(f"Using legacy block-equation log: {legacy_log_path}")
         log_path = legacy_log_path
-    # eqs_override lets a caller supply equations re-selected from the saved
-    # Pareto fronts under a different criterion. expression_variant is then only
-    # a folder label, so the output lands beside the raw/clean runs instead of
-    # overwriting them.
-    eqs = (dict(eqs_override) if eqs_override is not None
-           else (_read_block_eqs(log_path, expression_variant) if results is None
-                 else _equations_from_results(results, expression_variant)))
+    # Only the best equation is reconstructed and plotted. The rest of the
+    # Pareto front is saved by the fit, with its complexities and losses, in
+    # jkl_block_pareto.log.
+    eqs = (_read_block_eqs(log_path, expression_variant) if results is None
+           else _equations_from_results(results, expression_variant))
     if not eqs:
         raise ValueError("No fitted block equations are available for reconstruction.")
     active_indices = (list(range(norb)) if active is None else sorted(active))
@@ -555,18 +559,13 @@ def run_jkl_block_postprocessing(
     # Whether inter laws exist is decided by the run, not by a flag: with
     # JKL_JOINT_INTER = "auto" the gate chooses, and JKL_ZERO_INTER forces the
     # 3-block fit. The output folder records the outcome, so read it there.
-    _no_inter_jobs = (
-        (bool(getattr(cfg, "JKL_JOINT_LOSS", False))
-         and not os.path.basename(output_dir).endswith("_inter"))
-        or str(getattr(cfg, "JKL_TARGET", "element")).lower() == "blockinvariant"
-    )
+    _no_inter_jobs = (bool(getattr(cfg, "JKL_JOINT_LOSS", False))
+                      and not os.path.basename(output_dir).endswith("_inter"))
     if missing_keys and _no_inter_jobs:
-        # Neither the joint loss nor the block-invariant target fits inter laws.
-        # The block sum already IS the intra law (the inter pairs contribute
-        # zero to it), and the joint template fits only the three intra blocks.
-        # A missing inter equation therefore means "zero cumulant", which
-        # _pick_eq delivers by leaving those pairs at the mean field -- exactly
-        # PNOF5's inter = 0. Only a missing INTRA law is a real failure.
+        # The joint template fits only the three intra blocks, so a missing
+        # inter equation means "zero cumulant", which _pick_eq delivers by
+        # leaving those pairs at the mean field -- exactly PNOF5's inter = 0.
+        # Only a missing INTRA law is a real failure.
         dropped = [k for k in missing_keys if k.endswith("|inter")]
         missing_keys = [k for k in missing_keys if not k.endswith("|inter")]
         if dropped:
@@ -652,15 +651,14 @@ def run_jkl_block_postprocessing(
     os.makedirs(plots_dir, exist_ok=True)
     tensors_dir = os.path.join(output_dir, "tensors")
     os.makedirs(tensors_dir, exist_ok=True)
-    tag = output_tag
     order = np.argsort(R)
     gamma_path = os.path.join(
         tensors_dir,
-        f"Gamma_{ansatz}_with_learned_jkl_{expression_variant}{tag}.npy",
+        f"Gamma_{ansatz}_with_learned_jkl_{expression_variant}.npy",
     )
     d_path = os.path.join(
         tensors_dir,
-        f"D_{ansatz}_with_learned_jkl_{expression_variant}{tag}.npy",
+        f"D_{ansatz}_with_learned_jkl_{expression_variant}.npy",
     )
     np.save(gamma_path, Yhat)
     np.save(d_path, Dhat)
@@ -691,7 +689,7 @@ def run_jkl_block_postprocessing(
         f"L failures={pred_block_summary['L_failures']}"
     )
     positivity_path = _write_block_positivity_outputs(
-        R, block_pred, block_fci, plots_dir, tag, tol
+        R, block_pred, block_fci, plots_dir, tol
     )
     print(f"Wrote {positivity_path}")
 
@@ -711,7 +709,7 @@ def run_jkl_block_postprocessing(
         pnof5_pred = pnof5_limit_diagnostics(Dhat, n_data, same_pair, ls_sign)
         pnof5_fci = pnof5_limit_diagnostics(Dfci, n_data, same_pair, ls_sign)
         pnof5_path = _write_pnof5_limit_outputs(
-            R, pnof5_pred, pnof5_fci, plots_dir, tag
+            R, pnof5_pred, pnof5_fci, plots_dir
         )
         print(f"Wrote {pnof5_path}")
 
@@ -723,7 +721,6 @@ def run_jkl_block_postprocessing(
         "expression_variant": expression_variant,
         "geometries": int(len(R)),
         "tolerance": float(tol),
-        "output_tag": tag,
         "reconstruction_policy": {
             "scope": "off-diagonal active-orbital J/K/L slots only",
             "fitted_pair_order": "p < q; copied to tensor-equivalent slots",
@@ -805,7 +802,7 @@ def run_jkl_block_postprocessing(
                 "PNOF5 element residuals may depend on the NO gauge."
             )
     summary_path = os.path.join(
-        output_dir, f"jkl_block_summary_{expression_variant}{tag}.json"
+        output_dir, f"jkl_block_summary_{expression_variant}.json"
     )
     with open(summary_path, "w") as fh:
         json.dump(summary, fh, indent=2, sort_keys=True)
@@ -817,7 +814,7 @@ def run_jkl_block_postprocessing(
     # below which a negative eigenvalue is numerical rather than physical.
     derived_floor = float(norb * cfg.RDM2_TRUNCATION_TOL)
     spectrum_path = os.path.join(
-        output_dir, f"sdp_spectrum_{expression_variant}{tag}.json"
+        output_dir, f"sdp_spectrum_{expression_variant}.json"
     )
     with open(spectrum_path, "w") as fh:
         json.dump({
@@ -849,10 +846,10 @@ def run_jkl_block_postprocessing(
                 label="fails D/P positivity")
     plt.xlabel("R (Å)"); plt.ylabel("Energy (Hartree)")
     plt.legend(); plt.tight_layout()
-    plt.savefig(os.path.join(plots_dir, f"block_energy_sdp{tag}.png"), dpi=200)
+    plt.savefig(os.path.join(plots_dir, "block_energy_sdp.png"), dpi=200)
     plt.close()
 
-    diag_path = os.path.join(plots_dir, f"block_diagnostics{tag}.log")
+    diag_path = os.path.join(plots_dir, "block_diagnostics.log")
     with open(diag_path, "w") as fh:
         fh.write(f"# ansatz={ansatz}\n")
         fh.write(f"# inactive_orbitals={inactive}\n")
@@ -886,16 +883,16 @@ def run_jkl_block_postprocessing(
 
     fig, (ax1, ax2) = plt.subplots(2, 1, sharex=True, figsize=(6, 6),
                                    gridspec_kw={"height_ratios": [3, 1]})
-    ax1.plot(R[order], E_fci_ref[order], label="FCI", linewidth=3)
+    ax1.plot(R[order], E_fci_ref[order], label=_reference_label(), linewidth=3)
     ax1.plot(R[order], E_pred[order], "--", label="block law", linewidth=3)
     ax1.set_ylabel("Energy (Hartree)")
     ax1.legend()
     ax2.axhline(0.0, color="k", linewidth=0.6)
     ax2.plot(R[order], 1e3 * (E_pred - E_fci_ref)[order], color="C3")
-    ax2.set_ylabel(r"$E_{pred}-E_{FCI}$ (mHa)")
+    ax2.set_ylabel(r"$E_{pred}-E_{\mathrm{%s}}$ (mHa)" % _reference_label())
     ax2.set_xlabel("R (Å)")
     fig.tight_layout()
-    out = os.path.join(plots_dir, f"block_energy{tag}.png")
+    out = os.path.join(plots_dir, "block_energy.png")
     fig.savefig(out, dpi=300)
     plt.close(fig)
     print(f"Wrote {out}")
@@ -903,9 +900,9 @@ def run_jkl_block_postprocessing(
     plt.figure()
     plt.plot(R[order], frob[order])
     plt.xlabel("R (Å)")
-    plt.ylabel(r"$\|\Gamma_{\mathrm{FCI}}-\Gamma_{\mathrm{blocks}}\|_F$")
+    plt.ylabel(r"$\|\Gamma_{\mathrm{%s}}-\Gamma_{\mathrm{blocks}}\|_F$" % _reference_label())
     plt.tight_layout()
-    frob_path = os.path.join(plots_dir, f"block_frobenius{tag}.png")
+    frob_path = os.path.join(plots_dir, "block_frobenius.png")
     plt.savefig(frob_path, dpi=300)
     plt.close()
     print(f"Wrote {frob_path}")
@@ -924,14 +921,14 @@ def run_jkl_block_postprocessing(
     ax2.legend()
     fig.tight_layout()
     constraints_path = os.path.join(
-        plots_dir, f"block_constraints{tag}.png"
+        plots_dir, "block_constraints.png"
     )
     fig.savefig(constraints_path, dpi=300)
     plt.close(fig)
     print(f"Wrote {constraints_path}")
 
-    _plot_blocks(R, Yhat, rdm2_no_data, hf, active, plots_dir, mol_name, suffix=tag)
-    print(f"Wrote element plots under {plots_dir}/block_2rdm{tag} and block_delta{tag}")
+    _plot_blocks(R, Yhat, rdm2_no_data, hf, active, plots_dir, mol_name)
+    print(f"Wrote element plots under {plots_dir}/block_2rdm and block_delta")
     return Yhat
 
 

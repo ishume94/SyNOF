@@ -10,7 +10,7 @@ from datetime import datetime, timezone
 from fractions import Fraction
 
 from synof.utils import get_calculation_directory, get_calculation_name
-from synof.template import TEMPLATE, generate_atom_geometry
+from synof.template import TEMPLATE
 from natsort import natsorted
 from synof import config as cfg
 
@@ -225,6 +225,53 @@ def best_equation_strings(model):
         eq_strings.append(str(sym))
 
     return eq_strings
+
+
+_JOINT_LABELS = {"fJ": "ppqq|intra", "fK": "pqqp|intra", "fL": "pqpq|intra",
+                 "fJx": "ppqq|inter", "fKx": "pqqp|inter", "fLx": "pqpq|inter"}
+
+
+def _write_pareto_front(model, path, label=None, mode="w"):
+    """Save every equation PySR kept, with its complexity and loss.
+
+    The hall of fame is the result of a Pareto search, not a by-product, so it
+    is written next to the other artifacts instead of being left inside
+    pysr_runs/. Only the best row is reconstructed and plotted; the rest are
+    here to read. Works on an interrupted fit too: refresh() reloads whatever
+    PySR has streamed to disk so far.
+    `label` names the block for the per-block fits, which append their sections.
+    Returns the path, or None when the search produced no equations.
+    """
+    if model is None:
+        return None
+    try:
+        model.refresh()
+    except Exception:
+        pass
+    eqs = getattr(model, "equations_", None)
+    if isinstance(eqs, list):
+        eqs = eqs[0] if eqs else None
+    if eqs is None or len(eqs) == 0:
+        return None
+    with open(path, mode, encoding="utf-8") as f:
+        if mode == "w":
+            f.write("# Pareto front: every equation PySR kept, with its "
+                    "complexity and loss.\n")
+            f.write("# Only the best row is reconstructed, diagnosed and "
+                    "plotted; see jkl_block_equations.log.\n")
+        if label:
+            f.write(f"\n=== {label} ===\n")
+        for _, row in eqs.iterrows():
+            f.write(f"\ncomplexity {int(row['complexity']):3d}   "
+                    f"loss = {float(row['loss']):.6e}\n")
+            text = str(row["equation"])
+            parts = _split_template_equation(text)
+            if not parts:            # per-block fit: one plain expression
+                f.write(f"    {text}\n")
+                continue
+            for tag, expr in parts.items():
+                f.write(f"    Delta[{_JOINT_LABELS.get(tag, tag)}] = {expr}\n")
+    return path
 
 
 def _recover_best_equation(model):
@@ -575,8 +622,7 @@ def _fit_symbolic_regression(X, Y, loss_function=None, variable_names=None,
                              extra_unary_operators=None, binary_operators=None,
                              weights=None, sink=None, print_settings=True,
                              output_directory=None, run_id=None,
-                             expression_spec=None, loss_function_expression=None,
-                             guesses=None):
+                             expression_spec=None):
     # Import lazily so diagnostics and expression post-processing do not start
     # Julia when no symbolic-regression fit is requested.
     from pysr import PySRRegressor
@@ -634,27 +680,13 @@ def _fit_symbolic_regression(X, Y, loss_function=None, variable_names=None,
             optional["batch_size"] = settings["batch_size"]
     if settings["complexity_of_operators"] is not None:
         optional["complexity_of_operators"] = settings["complexity_of_operators"]
-    if guesses is not None:
-        # Added in PySR 2.0.0a2; dropped with a warning on older versions.
-        optional["guesses"] = guesses
     for name, value in optional.items():
         if name in supported:
             kwargs[name] = value
         else:
             print(f"  WARNING: installed PySR ignores '{name}'")
 
-    if loss_function is None and loss_function_expression is not None:
-        # Full-dataset loss: needed for anything that sums across rows, e.g. the
-        # trace condition. Replaces elementwise_loss; weights are applied inside
-        # the Julia snippet rather than by PySR.
-        kwargs["loss_function_expression"] = loss_function_expression
-        if settings["random_state"] is None:
-            kwargs["parallelism"] = "multiprocessing"
-            kwargs["procs"] = settings["procs"]
-        else:
-            kwargs["parallelism"] = "serial"
-            kwargs["deterministic"] = True
-    elif loss_function is None:
+    if loss_function is None:
         kwargs["elementwise_loss"] = settings["elementwise_loss"]
         if settings["random_state"] is None:
             kwargs["parallelism"] = "multiprocessing"
@@ -1328,81 +1360,6 @@ def _block_equivalent_indices(pattern, p, q):
     return tuple(dict.fromkeys(_equivalent_indices(*representative)))
 
 
-def _jkl_target():
-    """Which J/K/L target to fit: 'element' or 'blockinvariant'."""
-    value = str(getattr(cfg, "JKL_TARGET", "element")).strip().lower()
-    if value not in {"element", "blockinvariant"}:
-        raise ValueError(
-            f"JKL_TARGET must be 'element' or 'blockinvariant', got {value!r}")
-    return value
-
-
-def _degenerate_orbital_blocks(occ_mean, rtol):
-    """Partition orbitals into blocks of equal occupation (singletons allowed).
-
-    Occupations are sorted descending and grouped while each stays within a
-    relative tolerance of the group's ANCHOR -- its first member, not the running
-    last one, which would let a slow drift chain into one spurious group.
-    """
-    order = np.argsort(-occ_mean)
-    blocks, cur = [], [int(order[0])]
-    for p in order[1:]:
-        p = int(p)
-        if abs(occ_mean[p] - occ_mean[cur[0]]) <= rtol * max(abs(occ_mean[cur[0]]), 1e-12):
-            cur.append(p)
-        else:
-            blocks.append(sorted(cur)); cur = [p]
-    blocks.append(sorted(cur))
-    return sorted(blocks, key=lambda b: -occ_mean[b[0]])
-
-
-def _block_invariant_dataset(n_data, rdm2_no_data, pairs, pattern, rtol):
-    """Gauge-invariant block-contraction target: the cumulant summed over pairs of
-    degenerate-occupation blocks, where single NO elements are gauge dependent but
-    the block sum is not. Target is S_AB / N_intra, N_intra counting intra-geminal
-    cross pairs; singleton blocks reduce to the elementwise target, and pqpq
-    carries a per-geometry Loewdin-Shull sign.
-    Returns (X, y, ["n_p", "n_q", "h_p", "h_q"], blocks); X, y are None if empty.
-    """
-    gem = {p: gi for gi, grp in enumerate(pairs or []) for p in grp}
-    n = n_data / 2.0
-    delta = 0.5 * rdm2_no_data - 0.5 * hf_rdm2(n_data)
-    blocks = _degenerate_orbital_blocks(n_data.mean(0), rtol)
-    nblk, ngeo = len(blocks), n_data.shape[0]
-
-    # Loewdin-Shull sign per block per geometry, anchored on the most occupied
-    # block. Only sign(S_AB) = s_A s_B is observable, and it changes along a
-    # scan, so a single sign per block pair is not enough.
-    bsign = np.ones((ngeo, nblk))
-    for b in range(1, nblk):
-        v = sum(delta[:, p, q, p, q]
-                for p in blocks[0] for q in blocks[b] if p != q)
-        bsign[:, b] = np.where(np.abs(v) > 1e-13, np.sign(v), 1.0)
-
-    Xs, ys, tags = [], [], []
-    for i in range(nblk):
-        for j in range(i + 1, nblk):
-            A, B = blocks[i], blocks[j]
-            cross = [(p, q) for p in A for q in B if p != q]
-            nintra = sum(1 for p, q in cross if gem.get(p, -1) == gem.get(q, -2))
-            if nintra == 0:
-                continue                      # purely inter-geminal: PNOF5 -> 0
-            slots = {"ppqq": lambda p, q: (p, p, q, q),
-                     "pqqp": lambda p, q: (p, q, q, p),
-                     "pqpq": lambda p, q: (p, q, p, q)}[pattern]
-            y = sum(delta[(slice(None),) + slots(p, q)] for p, q in cross) / nintra
-            if pattern == "pqpq":
-                y = y * bsign[:, i] * bsign[:, j]
-            nA, nB = n[:, A].mean(1), n[:, B].mean(1)
-            Xs.append(np.column_stack([nA, nB, 1.0 - nA, 1.0 - nB]))
-            ys.append(y)
-            tags += [f"{A}x{B}"] * ngeo
-    if not Xs:
-        return None, None, None, blocks
-    return (np.vstack(Xs), np.concatenate(ys),
-            ["n_p", "n_q", "h_p", "h_q"], blocks)
-
-
 def _live_inter_pairs(same_pair, occ_mean, live_tol):
     """Inter-subspace pairs whose two orbitals both carry occupation."""
     norb = same_pair.shape[0]
@@ -1488,119 +1445,37 @@ def _jkl_inter_mode(n_data, pairs, molecule, basis):
     return fit_inter, ("_inter" if fit_inter else "")
 
 
-# PNOF5 in the frame the fit sees: the pqpq target has the Loewdin-Shull sign
-# folded out, so its reference is the bare magnitude sqrt(n_p n_q). Inter blocks
-# are PNOF5's independent-pair prediction, i.e. zero.
-_PNOF5_REF = {
-    ("ppqq", "intra"): lambda a, b: -2.0 * a * b,
-    ("pqqp", "intra"): lambda a, b: a * b,
-    ("pqpq", "intra"): lambda a, b: np.sqrt(np.clip(a * b, 0.0, None)),
-    ("ppqq", "inter"): lambda a, b: np.zeros_like(a),
-    ("pqqp", "inter"): lambda a, b: np.zeros_like(a),
-    ("pqpq", "inter"): lambda a, b: np.zeros_like(a),
-}
-
-
-def _pnof5_reference(F, pattern, subset):
-    """PNOF5's prediction for one block, on that block's (n_p, n_q) rows."""
-    return _PNOF5_REF[(pattern, subset)](F[:, 0], F[:, 1])
-
-
-def _trace_columns(n_data, rdm2_no_data, same_pair, jobs, sizes, nrows):
-    """Per-row bookkeeping for the trace condition Tr(Gamma) = N(N-1).
-    Only the J blocks enter the trace: Gamma_ppqq = 4 n_p n_q + 2 fJ, so summing
-    over ordered p != q gives Tr = C_g + 4 * sum_{p<q fitted} fJ with C_g fixed
-    before the fit. These columns feed the full-dataset Julia loss.
-    Returns (tw, gidx, tdef): tw is 4.0 on J rows and 0 elsewhere, gidx the
-    1-based geometry index (0 on constraint rows), tdef the deficit N(N-1) - C_g.
-    """
-    ngeo, norb = n_data.shape
-    n = n_data / 2.0
-    hf = hf_rdm2(n_data)
-    nelec = float(np.rint(n_data[0].sum()))
-    # C_g: mean-field trace, plus the analytic diagonal cumulant the
-    # reconstruction adds, over every slot the fit does not supply.
-    C = np.einsum("gppqq->g", hf) + 2.0 * np.sum(n * (1.0 - n), axis=1)
-    tdef_geo = nelec * (nelec - 1.0) - C
-
-    tw = np.zeros(nrows)
-    gidx = np.zeros(nrows)
-    tdef = np.zeros(nrows)
-    off = 0
-    for pattern, subset in jobs:
-        key = pattern if subset == "intra" else f"{pattern}|inter"
-        nrow = int(sizes.get(key, 0))
-        if nrow:
-            g = np.tile(np.arange(1, ngeo + 1), nrow // ngeo)
-            gidx[off:off + nrow] = g
-            tdef[off:off + nrow] = tdef_geo[g - 1]
-            if pattern == "ppqq":
-                tw[off:off + nrow] = 4.0
-        off += nrow
-    # constraint rows: carry the geometry index so the loss can group them out
-    while off < nrows:
-        gidx[off] = 0.0
-        off += 1
-    return tw, gidx, tdef
-
-
-def _joint_jkl_dataset(n_data, rdm2_no_data, pairs, rtol, constraint_weight,
-                       include_inter=False, molecule=None, basis=None):
-    """Stack J, K and L into one dataset, plus D-condition rows targeting zero.
+def _joint_jkl_dataset(n_data, rdm2_no_data, pairs, include_inter=False):
+    """Stack J, K and L into one dataset for a single joint fit.
 
     Row type is carried by indicator columns, not a conditional: the template
-    combine function operates on whole vectors. Columns are n_p, n_q, optional
-    L_int/J_int, one indicator per block and per constraint subset, and optional
-    tw/gidx/tdef; include_inter adds the inter-subspace blocks and their rows.
+    combine function operates on whole vectors. Columns are n_p, n_q and one
+    indicator per block; include_inter adds the inter-subspace blocks.
     Returns (X, y, weights, names, sizes), or (None,)*5 when a block is empty.
     """
     parts, targets, weights, block_scales = [], [], [], []
     sizes = {}
-    residual_mode = bool(getattr(cfg, "JKL_FIT_RESIDUAL", False))
-    use_int = _integral_scope() != "off"
-    elementwise = _jkl_target() == "element"
-    if elementwise:
-        # With the gauge fixed the elementwise target is well posed, and it
-        # avoids the averaging error of the block sum: blocks are degenerate
-        # only to ~1e-6, so a block-mean occupation is not exactly any
-        # orbital's.
-        same_pair, _ = _orbital_pairing(n_data.mean(0), pairs)
-        ls_sign = _ls_signs(n_data, rdm2_no_data, same_pair)
-    subsets = ("intra", "inter") if (include_inter and elementwise) else ("intra",)
+    same_pair, _ = _orbital_pairing(n_data.mean(0), pairs)
+    ls_sign = _ls_signs(n_data, rdm2_no_data, same_pair)
+    subsets = ("intra", "inter") if include_inter else ("intra",)
     if "inter" in subsets and _block_dataset(
             n_data, rdm2_no_data, same_pair, ls_sign, "ppqq", "inter")[0] is None:
         subsets = ("intra",)      # single geminal: no inter pairs to constrain
     patterns = ("ppqq", "pqqp", "pqpq")
     jobs = [(pat, sub) for sub in subsets for pat in patterns]
-    n_ind = len(jobs) + len(subsets)
+    n_ind = len(jobs)
     grids = {}
     for k, (pattern, subset) in enumerate(jobs):
-        if elementwise:
-            X, y, names = _block_dataset(
-                n_data, rdm2_no_data, same_pair, ls_sign, pattern, subset)
-        else:
-            X, y, names, blocks = _block_invariant_dataset(
-                n_data, rdm2_no_data, pairs, pattern, rtol)
+        X, y, names = _block_dataset(
+            n_data, rdm2_no_data, same_pair, ls_sign, pattern, subset)
         if X is None:
             if subset == "inter":
                 continue          # single geminal: no inter pairs exist
             return (None,) * 5
         F = X[:, [names.index("n_p"), names.index("n_q")]]
-        if use_int:
-            Lc, Jc = _pair_integral_columns(n_data, same_pair, subset,
-                                            molecule, basis)
-            if Lc is None or len(Lc) != len(F):
-                raise ValueError(
-                    f"integral columns misaligned for {pattern}|{subset}: "
-                    f"{0 if Lc is None else len(Lc)} vs {len(F)} rows")
-            F = np.hstack([F, Lc[:, None], Jc[:, None]])
         ind = np.zeros((len(y), n_ind))
         ind[:, k] = 1.0
         parts.append(np.hstack([F, ind]))
-        if residual_mode:
-            # Fit Delta - PNOF5: the sub-expressions then mean the correction
-            # to PNOF5, and the reconstruction adds PNOF5 back.
-            y = y - _pnof5_reference(F, pattern, subset)
         targets.append(y)
         weights.append(np.ones(len(y)))
         block_scales.append(float(np.mean(np.abs(y))))
@@ -1616,184 +1491,34 @@ def _joint_jkl_dataset(n_data, rdm2_no_data, pairs, rtol, constraint_weight,
         floor = frac * s_ref
         weights = [np.ones_like(w) / max(sc, floor)
                    for w, sc in zip(weights, block_scales)]
-        con_w = float(constraint_weight) / s_ref
-    else:
-        con_w = float(constraint_weight)
-    for j, subset in enumerate(subsets):
-        grid = grids.get(subset)          # constraint rows reuse that subset's grid
-        if grid is None:
-            continue
-        ind = np.zeros((len(grid), n_ind))
-        ind[:, len(jobs) + j] = 1.0
-        parts.append(np.hstack([grid, ind]))
-        targets.append(np.zeros(len(grid)))
-        weights.append(con_w * np.ones(len(grid)))
-        sizes["constraint" if subset == "intra" else "constraint|inter"] = int(len(grid))
     letter = {"ppqq": "J", "pqqp": "K", "pqpq": "L"}
     tags = [f"i{letter[pat]}{'' if sub == 'intra' else 'x'}" for pat, sub in jobs]
-    ctags = [f"iC{'' if sub == 'intra' else 'x'}" for sub in subsets]
     X = np.float64(np.vstack(parts))
-    names = (["n_p", "n_q"] + (["L_int", "J_int"] if use_int else [])
-             + tags + ctags)
-    if float(getattr(cfg, "JKL_TRACE_WEIGHT", 0.0)) > 0.0:
-        tw, gidx, tdef = _trace_columns(n_data, rdm2_no_data, same_pair,
-                                        jobs, sizes, len(X))
-        X = np.hstack([X, tw[:, None], gidx[:, None], tdef[:, None]])
-        names = names + ["tw", "gidx", "tdef"]
+    names = ["n_p", "n_q"] + tags
     return (X, np.float64(np.concatenate(targets)),
             np.float64(np.concatenate(weights)), names, sizes)
 
 
-def _trace_loss_expression(names, alpha):
-    """Julia full-dataset loss: weighted L1 plus the paper's trace penalty,
-        L = L_data + alpha * [Tr(Gamma) - N(N-1)]^2   (Eq. 19),
-    with Tr rebuilt per geometry from the tw/gidx/tdef columns of _trace_columns.
-    `names` gives the feature order, converted here to Julia's 1-based X indices.
-    The ReLU(-lambda_min) term of Eq. 19 is left out; the D-condition rows carry it.
-    Returns the loss_function source string.
-    """
-    tw = names.index("tw") + 1        # Julia is 1-based; X is (features, rows)
-    gi = names.index("gidx") + 1
-    td = names.index("tdef") + 1
-    return f"""
-function jkl_trace_loss(ex, dataset::Dataset{{T,L}}, options)::L where {{T,L}}
-    prediction, flag = eval_tree_array(ex, dataset.X, options)
-    if !flag
-        return L(Inf)
-    end
-    w = dataset.weights
-    base = sum(w .* abs.(prediction .- dataset.y)) / sum(w)
-    tw = @view dataset.X[{tw}, :]
-    gi = @view dataset.X[{gi}, :]
-    td = @view dataset.X[{td}, :]
-    ng = 0
-    @inbounds for i in eachindex(gi)
-        g = Int(gi[i])
-        if g > ng
-            ng = g
-        end
-    end
-    if ng == 0
-        return L(base)
-    end
-    acc = zeros(T, ng)
-    tgt = zeros(T, ng)
-    @inbounds for i in eachindex(gi)
-        g = Int(gi[i])
-        if g > 0 && tw[i] != 0
-            acc[g] += tw[i] * prediction[i]
-            tgt[g] = td[i]
-        end
-    end
-    pen = zero(T)
-    @inbounds for g in 1:ng
-        d = acc[g] - tgt[g]
-        pen += d * d
-    end
-    return L(base + {alpha!r} * pen / ng)
-end
-"""
-
-
-def _pnof5_guess(include_inter):
-    """PNOF5 as a PySR `guesses` entry, in the template's placeholder form.
-    #1 and #2 are the first and second arguments of each sub-expression (n_p, n_q),
-    the convention _split_template_equation reads back; the pqpq guess is the bare
-    magnitude because the Loewdin-Shull sign is folded out, and inter blocks get 0.
-    `guesses` needs PySR >= 2.0.0a2; on older versions it is dropped as a no-op.
-    Returns a one-element list holding the guess dict.
-    """
-    g = {"fJ": "-2 * #1 * #2", "fK": "#1 * #2", "fL": "sqrt(#1 * #2)"}
-    if include_inter:
-        g.update({"fJx": "0.0", "fKx": "0.0", "fLx": "0.0"})
-    return [g]
-
-
-# PNOF5 as literal template text, for JKL_FREEZE_JK. Written in the template's
-# own variable names so it can be substituted directly into `combine`.
-_FROZEN_JK = {"fJ": "(-2 * n_p * n_q)", "fK": "(n_p * n_q)",
-              "fJx": "(0.0)", "fKx": "(0.0)"}
-
-
-def _jk_frozen():
-    return bool(getattr(cfg, "JKL_FREEZE_JK", False))
-
-
-def _integral_scope():
-    """Which sub-expressions get (pq|pq) and (pp|qq): "off", "L", or "all"."""
-    v = getattr(cfg, "JKL_INTEGRAL_FEATURES",
-                getattr(cfg, "JKL_L_INTEGRAL_FEATURES", False))
-    if v is True:
-        return "all"
-    if not v:
-        return "off"
-    v = str(v).strip().lower()
-    return v if v in {"off", "l", "all"} else "off"
-
-
 def _joint_combine(include_inter):
-    """Template combine string; the D-condition block is repeated per subset.
-    Rows are selected by the iJ/iK/iL/iC indicator columns, and include_inter adds
-    the "x" (inter-subspace) copy of both the block and the constraint terms.
-    The constraint is ReLU(JKL_CONSTRAINT_MARGIN - slack) on J >= |K| and
-    sqrt(n_p n_q) >= |fL|; with margin 0 PNOF5 sits on the boundary, so it is inert.
+    """Template combine string. Rows are selected by the iJ/iK/iL indicator
+    columns, and include_inter adds the "x" (inter-subspace) copy.
     Returns the combine expression as a string.
     """
-    m = float(getattr(cfg, "JKL_CONSTRAINT_MARGIN", 0.0))
-    froz = _jk_frozen()
-    scope = _integral_scope()
-    largs = "n_p, n_q, L_int, J_int" if scope in {"l", "all"} else "n_p, n_q"
-    jkargs = "n_p, n_q, L_int, J_int" if scope == "all" else "n_p, n_q"
-
-    resid = bool(getattr(cfg, "JKL_FIT_RESIDUAL", False))
-
-    def ref(name):
-        """Searched sub-expression, or the frozen literal for J/K.
-
-        In residual mode the target is Delta - PNOF5, so the frozen J/K value is
-        ZERO (their correction), not PNOF5 itself -- freezing them at PNOF5 there
-        would predict the full law against a residual target and be wrong by the
-        whole of PNOF5.
-        """
-        if froz and name in _FROZEN_JK:
-            return "(0.0)" if resid else _FROZEN_JK[name]
-        return f"{name}({jkargs})"
-
     def blk(sfx):
-        return (f"iJ{sfx} * {ref('fJ'+sfx)} + iK{sfx} * {ref('fK'+sfx)} + "
-                f"iL{sfx} * fL{sfx}({largs})")
-    mt = "" if m == 0.0 else f"{m!r} + "   # margin 0 -> string identical to before
-    def con(sfx):
-        return (f"iC{sfx} * (max(0.0, {mt}abs(-2*n_p*n_q + 2*{ref('fK'+sfx)}) "
-                f"- (4*n_p*n_q + 2*{ref('fJ'+sfx)}))"
-                f" + max(0.0, {mt}abs(fL{sfx}({largs})) "
-                f"- sqrt(max(n_p*n_q, 0.0))))")
+        return (f"iJ{sfx} * fJ{sfx}(n_p, n_q) + iK{sfx} * fK{sfx}(n_p, n_q) + "
+                f"iL{sfx} * fL{sfx}(n_p, n_q)")
     if not include_inter:
-        return blk("") + " + " + con("")
-    return " + ".join([blk(""), blk("x"), con(""), con("x")])
+        return blk("")
+    return blk("") + " + " + blk("x")
 
 
 def _joint_expressions(include_inter):
-    """Sub-expressions PySR actually searches. With JKL_FREEZE_JK the J and K
-    laws are literals inside `combine`, so only the L channels are searched and
-    the whole complexity budget goes there."""
+    """Sub-expressions PySR searches: one per block, doubled when the inter
+    blocks are fitted too."""
     base = ["fJ", "fK", "fL"]
-    out = base + [f"{b}x" for b in base] if include_inter else base
-    if _jk_frozen():
-        out = [e for e in out if e.startswith("fL")]
-    return out
-
-
-# Mean-field coefficients, verified exactly against hf_rdm2:
-#   Gamma_ppqq = 4 n_p n_q + 2 fJ     Gamma_pqqp = -2 n_p n_q + 2 fK
-#   Gamma_pqpq = 2 fL                 Gamma_pppp = 2 n_p
-# so the D-condition 2x2 sectors are  J >= |K|  and  sqrt(n_p n_q) >= |fL|.
-_JOINT_COMBINE = (
-    "iJ * fJ(n_p, n_q) + iK * fK(n_p, n_q) + iL * fL(n_p, n_q) + "
-    "iC * (max(0.0, abs(-2*n_p*n_q + 2*fK(n_p, n_q)) "
-    "              - (4*n_p*n_q + 2*fJ(n_p, n_q)))"
-    "    + max(0.0, abs(fL(n_p, n_q)) - sqrt(max(n_p*n_q, 0.0))))"
-)
+    if include_inter:
+        return base + [f"{b}x" for b in base]
+    return base
 
 
 def _split_template_equation(text):
@@ -1803,66 +1528,9 @@ def _split_template_equation(text):
         if "=" not in piece:
             continue
         lhs, rhs = piece.split("=", 1)
-        expr = (rhs.strip().replace("#4", "J_int").replace("#3", "L_int")
-                .replace("#1", "n_p").replace("#2", "n_q"))
+        expr = rhs.strip().replace("#1", "n_p").replace("#2", "n_q")
         out[lhs.strip()] = expr
     return out
-
-
-_ERI_CACHE = {}
-
-
-def _no_basis_eri(molecule, basis):
-    """Two-electron integrals in the NO basis, one array per geometry.
-
-    Cached: for LiH/STO-3G this is 100 x 6^4 and instant, but it scales as
-    norb^4 per geometry and is the reason integral features are opt-in.
-    """
-    key = (molecule, basis)
-    if key in _ERI_CACHE:
-        return _ERI_CACHE[key]
-    from synof.calculations import _build_integrals_no, _parse_R_from_folder
-    mol_name = get_calculation_name(TEMPLATE, molecule=molecule)
-    base = get_calculation_directory(TEMPLATE, molecule=molecule, basis=basis)
-    cno = natsorted([os.path.join(r, f) for r, _, fs in os.walk(base)
-                     for f in fs if f.endswith("_C_no.npy")])
-    out = []
-    for f in cno:
-        R = _parse_R_from_folder(os.path.basename(os.path.dirname(f)), mol_name)
-        _, _, eri = _build_integrals_no(R, np.load(f), mol_name, basis,
-                                        molecule=molecule)
-        out.append(eri)
-    _ERI_CACHE[key] = np.asarray(out)
-    return _ERI_CACHE[key]
-
-
-def _pair_integral_columns(n_data, same_pair, subset, molecule, basis):
-    """NO-basis integrals (pq|pq) and (pp|qq) per row.
-
-    Emitted in the same row order as _block_dataset for the given `subset`, so the
-    columns can be hstacked onto that block's features.
-    Returns (L_col, J_col) of length n_samples * n_pairs, or (None, None) when the
-    subset has no pairs.
-    """
-    eri = _no_basis_eri(molecule, basis)
-    n_samples, norb = n_data.shape
-    active = _active_orbitals(same_pair)
-    Lc, Jc = [], []
-    for p in range(norb):
-        if active is not None and p not in active:
-            continue
-        for q in range(p + 1, norb):
-            if active is not None and q not in active:
-                continue
-            if subset == "intra" and same_pair[p, q] <= 0.5:
-                continue
-            if subset == "inter" and same_pair[p, q] > 0.5:
-                continue
-            Lc.append(eri[:, p, q, p, q])
-            Jc.append(eri[:, p, p, q, q])
-    if not Lc:
-        return None, None
-    return np.concatenate(Lc), np.concatenate(Jc)
 
 
 def _block_dataset(n_data, rdm2_no_data, same_pair, ls_sign, pattern, subset):
@@ -1925,207 +1593,6 @@ def _block_dataset(n_data, rdm2_no_data, same_pair, ls_sign, pattern, subset):
     return np.vstack(Xs), np.concatenate(ys), names
 
 
-# ---------------------------------------------------------------------------
-# Full-index (3- and 4-orbital) cumulant slots.
-#
-# PNOF5 and every PNOF variant live on J/K/L + the diagonal, so these slots are
-# what an APSG ansatz has no room for.
-# ---------------------------------------------------------------------------
-
-_THREE_PATTERNS = {"ppqr": (0, 1), "pqpr": (0, 2), "pqrp": (0, 3),
-                   "pqqr": (1, 2), "pqrq": (1, 3), "pqrr": (2, 3)}
-
-
-def _repeat_signature(idx):
-    """Which two positions carry the repeated orbital, canonicalised."""
-    best = None
-    for e in _equivalent_indices(*idx):
-        pos = {}
-        for i, v in enumerate(e):
-            pos.setdefault(v, []).append(i)
-        rep = sorted(tuple(v) for v in pos.values() if len(v) == 2)
-        if not rep:
-            return None
-        if best is None or rep[0] < best:
-            best = rep[0]
-    return best
-
-
-def _full_index_slots(norb, ndistinct, pattern=None):
-    """Symmetry-unique slots with exactly `ndistinct` different orbitals.
-
-    pattern (3-orbital only) restricts to one repeat signature, e.g. "pqpr".
-    Lumping the signatures together inflates any learnability estimate, because
-    they differ in scale by ~10x -- keep them apart.
-    """
-    if ndistinct not in (3, 4):
-        raise ValueError("ndistinct must be 3 or 4")
-    if pattern is not None and ndistinct != 3:
-        raise ValueError("pattern applies to 3-orbital slots only")
-    want = None if pattern is None else _THREE_PATTERNS[pattern]
-    out = set()
-    for p in range(norb):
-        for q in range(norb):
-            for r in range(norb):
-                for t in range(norb):
-                    if len({p, q, r, t}) != ndistinct:
-                        continue
-                    if want is not None and _repeat_signature((p, q, r, t)) != want:
-                        continue
-                    out.add(_canonical_indices(p, q, r, t))
-    return sorted(out)
-
-
-def _full_index_dataset(n_data, rdm2_no_data, ndistinct, pattern=None,
-                        same_pair=None, subset="all", live_tol=0.0,
-                        target="signed"):
-    """Pooled dataset for the 3-/4-orbital cumulant slots.
-    Target is Delta = (D - D_HF)/2 at each symmetry-unique index; features are
-    the four occupations n/2 in canonical index order plus their holes 1-n.
-    subset: "all", "intra" (every index in one subspace) or "inter".
-    target: "signed" or "abs"; live_tol drops rows with |y| <= live_tol.
-    Returns: (X, y, names, tags), or (None, None, None, []) if no slot matches.
-    """
-    if target not in {"signed", "abs"}:
-        raise ValueError("target must be 'signed' or 'abs'")
-    if subset not in {"all", "intra", "inter"}:
-        raise ValueError("subset must be 'all', 'intra' or 'inter'")
-    if subset != "all" and same_pair is None:
-        raise ValueError("intra/inter selection needs same_pair")
-    n = n_data / 2.0
-    delta = 0.5 * rdm2_no_data - 0.5 * hf_rdm2(n_data)
-    n_samples, norb = n.shape
-    names = ["n_p", "n_q", "n_r", "n_s", "h_p", "h_q", "h_r", "h_s"]
-    Xs, ys, tags = [], [], []
-    for idx in _full_index_slots(norb, ndistinct, pattern):
-        if subset != "all":
-            uniq = sorted(set(idx))
-            same = all(same_pair[a, b] > 0.5 for a in uniq for b in uniq)
-            if (subset == "intra") != same:
-                continue
-        y = delta[(slice(None),) + idx]
-        if target == "abs":
-            y = np.abs(y)
-        cols = [n[:, i] for i in idx] + [1.0 - n[:, i] for i in idx]
-        Xs.append(np.column_stack(cols))
-        ys.append(y)
-        tags += [str(idx)] * n_samples
-    if not Xs:
-        return None, None, None, []
-    X = np.vstack(Xs)
-    y = np.concatenate(ys)
-    if live_tol > 0.0:
-        keep = np.abs(y) > live_tol
-        X, y = X[keep], y[keep]
-        tags = [t for t, k in zip(tags, keep) if k]
-    return X, y, names, tags
-
-
-def get_full_index_output_directory(molecule=None, basis=None):
-    if molecule is None:
-        molecule = cfg.MOLECULE
-    if basis is None:
-        basis = cfg.BASIS
-    calculation_dir = get_calculation_directory(
-        TEMPLATE, molecule=molecule, basis=basis
-    )
-    return os.path.join(calculation_dir, "block_discovery", "full_index")
-
-
-def run_full_index_discovery(molecule=None, basis=None, jobs=None,
-                             subset="all", live_tol=None, target=None):
-    """Fit the 3-/4-orbital cumulant slots, one law per pattern.
-    jobs: list of (ndistinct, pattern), default cfg.FULL_INDEX_JOBS; subset,
-    live_tol and target are passed through to _full_index_dataset.
-    Raw and snapped equations with their L1 losses are written to
-    full_index_equations.log as the run proceeds.
-    Returns: {key: (raw_eq, clean_eq)} keyed by "<n>orb[|pattern]".
-    """
-    if molecule is None:
-        molecule = cfg.MOLECULE
-    if basis is None:
-        basis = cfg.BASIS
-    if jobs is None:
-        jobs = [tuple(j) for j in getattr(
-            cfg, "FULL_INDEX_JOBS", [(4, None), (3, "pqpr"),
-                                     (3, "ppqr"), (3, "pqrp")])]
-    if live_tol is None:
-        live_tol = float(getattr(cfg, "FULL_INDEX_LIVE_TOL", 1e-9))
-    if target is None:
-        target = str(getattr(cfg, "FULL_INDEX_TARGET", "signed"))
-
-    n_data, rdm2_no_data, norb = load_regression_data(
-        molecule=molecule, basis=basis)
-    pairs = _mutual_information_pairing(
-        n_data, molecule=molecule, basis=basis)
-    same_pair, _ = _orbital_pairing(n_data.mean(0), pairs)
-
-    outdir = get_full_index_output_directory(molecule=molecule, basis=basis)
-    os.makedirs(outdir, exist_ok=True)
-    pysr_root = os.path.join(outdir, "pysr_runs")
-    os.makedirs(pysr_root, exist_ok=True)
-    run_id = datetime.now(timezone.utc).strftime("full_%Y%m%d_%H%M%S_%f")
-    settings = _get_pysr_settings()
-    log_path = os.path.join(outdir, "full_index_equations.log")
-
-    results, details = {}, {}
-    header = [
-        "# dataset = " + get_calculation_name(TEMPLATE, molecule=molecule),
-        f"# basis = {basis}",
-        f"# subset = {subset}   target = {target}   live_tol = {live_tol:g}",
-        f"# elementwise_loss = {settings['elementwise_loss']}",
-        f"# early_stop_condition = {settings['early_stop_condition']}",
-        f"# random_state = {settings['random_state']}",
-    ]
-
-    def _save(status):
-        with open(log_path, "w", encoding="utf-8") as f:
-            f.write(f"# status = {status}\n")
-            for line in header:
-                f.write(line + "\n")
-            for key, (raw, clean) in results.items():
-                f.write(f"Delta[{key}] = {raw}\n")
-                f.write(f"Delta_clean[{key}] = {clean}\n")
-                d = details.get(key, {})
-                f.write(f"# L1[{key}] raw = {d.get('raw_l1')}, "
-                        f"clean = {d.get('clean_l1')}, "
-                        f"rows = {d.get('rows')}, "
-                        f"target mean|y| = {d.get('mean_abs')}\n")
-
-    _save("running")
-    for ndistinct, pattern in jobs:
-        key = f"{ndistinct}orb" + (f"|{pattern}" if pattern else "")
-        X, y, names, _tags = _full_index_dataset(
-            n_data, rdm2_no_data, ndistinct, pattern=pattern,
-            same_pair=same_pair, subset=subset, live_tol=live_tol,
-            target=target)
-        if X is None or len(y) == 0:
-            print(f"[{key}] no slots, skipped")
-            continue
-        print(f"\n[{key}] {len(y)} rows, mean|y| = {np.mean(np.abs(y)):.4e}")
-        model = _fit_symbolic_regression(
-            X, y.reshape(-1, 1), variable_names=names,
-            output_directory=pysr_root, run_id=f"{run_id}_{key}")
-        raw = best_equation_strings(model)[0]
-        clean = _snap_equation(raw)
-        results[key] = (raw, clean)
-        details[key] = {
-            "raw_l1": _expression_l1_loss(raw, X, names, y),
-            "clean_l1": _expression_l1_loss(clean, X, names, y),
-            "rows": int(len(y)),
-            "mean_abs": float(np.mean(np.abs(y))),
-        }
-        print(f"  [{key}] raw:   {raw}")
-        print(f"  [{key}] clean: {clean}")
-        print(f"  [{key}] L1 raw {details[key]['raw_l1']} "
-              f"-> clean {details[key]['clean_l1']}  "
-              f"(predicting 0 gives {details[key]['mean_abs']:.4e})")
-        _save("running")
-    _save("complete")
-    print(f"\nWrote {log_path}")
-    return results
-
-
 def get_jkl_block_output_directory(molecule=None, basis=None,
                                    inter_suffix=None):
     if molecule is None:
@@ -2151,7 +1618,7 @@ def get_jkl_block_output_directory(molecule=None, basis=None,
         auto = isinstance(want, str) and want.strip().lower() == "auto"
         if auto:
             # The fit recorded its own decision as a folder; read it back.
-            base = f"{subdir}_{_jkl_target()}" + ("_joint" if joint else "_perblock")
+            base = f"{subdir}_element" + ("_joint" if joint else "_perblock")
             inter_suffix = next(
                 (suf for suf in ("_zerointer", "_inter", "")
                  if os.path.isdir(os.path.join(root, base + suf))), "")
@@ -2161,7 +1628,7 @@ def get_jkl_block_output_directory(molecule=None, basis=None,
                             else "_inter")
         else:
             inter_suffix = ""
-    tag = f"{subdir}_{_jkl_target()}"
+    tag = f"{subdir}_element"     # kept in the name: existing runs live there
     if joint:
         tag += "_joint"
         tag += str(inter_suffix or "")
@@ -2309,6 +1776,7 @@ def run_jkl_block_discovery(molecule=None, basis=None, output_dir=None):
     pysr_root = os.path.join(outdir, "pysr_runs")
     os.makedirs(pysr_root, exist_ok=True)
     log_path = os.path.join(outdir, "jkl_block_equations.log")
+    front_path = os.path.join(outdir, "jkl_block_pareto.log")
     artifact_path = os.path.join(outdir, "jkl_block_results.json")
     timing_path = os.path.join(outdir, "jkl_block_timing.log")
     run_id = datetime.now(timezone.utc).strftime("jkl_%Y%m%d_%H%M%S_%f")
@@ -2381,63 +1849,36 @@ def run_jkl_block_discovery(molecule=None, basis=None, output_dir=None):
     _save(results, "running")
 
     if bool(getattr(cfg, "JKL_JOINT_LOSS", False)):
-        # ONE PySR run, ONE scalar loss, three sub-expressions searched together,
-        # with the D-condition as extra rows whose target is zero. Only possible
-        # jointly: J >= |K| is a property of the 2x2 sector the two share, so a
-        # loss that sees one block at a time is structurally blind to it.
+        # ONE PySR run, ONE scalar loss, three sub-expressions searched
+        # together against the raw block targets.
         from pysr import TemplateExpressionSpec
-        cw = float(getattr(cfg, "JKL_CONSTRAINT_WEIGHT", 1.0))
         want_inter = fit_inter
         X, y, w, names, sizes = _joint_jkl_dataset(
-            n_data, rdm2_no_data, pairs,
-            float(getattr(cfg, "JKL_BLOCK_RTOL", 1e-5)), cw,
-            include_inter=want_inter, molecule=molecule, basis=basis)
+            n_data, rdm2_no_data, pairs, include_inter=want_inter)
         if X is None:
             raise ValueError("joint J/K/L fit found no usable block pairs")
         # A single geminal has no inter pairs, so the inter blocks drop out on
         # their own and the template must not ask for them.
-        has_inter = any(k.endswith("|inter") and k != "constraint|inter"
-                        for k in sizes)
+        has_inter = any(k.endswith("|inter") for k in sizes)
         print(f"\nJoint J/K/L fit: {sizes} -> {len(y)} rows in ONE dataset, "
-              f"constraint weight {cw}, inter blocks {'ON' if has_inter else 'off'}")
+              f"inter blocks {'ON' if has_inter else 'off'}")
         spec = TemplateExpressionSpec(
             expressions=_joint_expressions(has_inter), variable_names=names,
             combine=_joint_combine(has_inter))
-        guesses = None
-        if bool(getattr(cfg, "JKL_SEED_PNOF5", False)):
-            if bool(getattr(cfg, "JKL_FIT_RESIDUAL", False)):
-                print("JKL_SEED_PNOF5 ignored: the target is already the "
-                      "residual to PNOF5, so the correct seed is zero.")
-            else:
-                guesses = _pnof5_guess(has_inter)
-                print(f"seeding the population with PNOF5: {guesses[0]}")
-        alpha = float(getattr(cfg, "JKL_TRACE_WEIGHT", 0.0))
-        lfe = None
-        if alpha > 0.0 and "tw" in names:
-            lfe = _trace_loss_expression(names, alpha)
-            print(f"trace condition ON: alpha={alpha:g}, "
-                  f"Tr(Gamma) target N(N-1) rebuilt per geometry from the J rows")
-            if getattr(cfg, "BATCHING", False) is True:
-                print("  WARNING: BATCHING is on. The trace sums ALL J rows of a "
-                      "geometry; a batch holds a random subset, so the penalty is "
-                      "computed on partial sums and is WRONG (silently).")
-        model = _fit_symbolic_regression(
-            X, y.reshape(-1, 1), variable_names=names, sink=sink,
-            weights=w, expression_spec=spec, loss_function_expression=lfe,
-            guesses=guesses,
-            output_directory=pysr_root, run_id=f"{run_id}_joint")
+        try:
+            model = _fit_symbolic_regression(
+                X, y.reshape(-1, 1), variable_names=names, sink=sink,
+                weights=w, expression_spec=spec,
+                output_directory=pysr_root, run_id=f"{run_id}_joint")
+        except (KeyboardInterrupt, Exception):
+            # Save whatever front reached disk before re-raising: an interrupted
+            # search is exactly when the hall of fame is worth keeping.
+            if _write_pareto_front(sink.get("model"), front_path):
+                print(f"\nInterrupted; wrote the partial front to {front_path}")
+            raise
+        _write_pareto_front(model, front_path)
         text = best_equation_strings(model)[0]
         subs = _split_template_equation(text)
-        if _jk_frozen():
-            # J and K were literals in the template, so PySR reports no
-            # sub-expression for them. Put PNOF5 back so the reconstruction and
-            # the logs see all six blocks as usual.
-            _rz = bool(getattr(cfg, "JKL_FIT_RESIDUAL", False))
-            subs.setdefault("fJ", "0" if _rz else "-2*n_p*n_q")
-            subs.setdefault("fK", "0" if _rz else "n_p*n_q")
-            if has_inter:
-                subs.setdefault("fJx", "0")
-                subs.setdefault("fKx", "0")
         mapping = [("fJ", "ppqq", "intra"), ("fK", "pqqp", "intra"),
                    ("fL", "pqpq", "intra")]
         if has_inter:
@@ -2450,15 +1891,10 @@ def run_jkl_block_discovery(molecule=None, basis=None, output_dir=None):
                 continue
             clean = _snap_equation(raw)
             results[key] = (raw, clean)
-            if _jkl_target() == "element":
-                sp_, _ = _orbital_pairing(n_data.mean(0), pairs)
-                Xb, yb, nb = _block_dataset(
-                    n_data, rdm2_no_data, sp_,
-                    _ls_signs(n_data, rdm2_no_data, sp_), pattern, subset)
-            else:
-                Xb, yb, nb, _ = _block_invariant_dataset(
-                    n_data, rdm2_no_data, pairs, pattern,
-                    float(getattr(cfg, "JKL_BLOCK_RTOL", 1e-5)))
+            sp_, _ = _orbital_pairing(n_data.mean(0), pairs)
+            Xb, yb, nb = _block_dataset(
+                n_data, rdm2_no_data, sp_,
+                _ls_signs(n_data, rdm2_no_data, sp_), pattern, subset)
             rl = _expression_l1_loss(raw, Xb, nb, yb)
             cl = _expression_l1_loss(clean, Xb, nb, yb)
             job_details[key] = {
@@ -2472,30 +1908,15 @@ def run_jkl_block_discovery(molecule=None, basis=None, output_dir=None):
             if rl is not None:
                 print(f"  [{key}] L1 raw {rl:.3e} -> clean {cl:.3e}")
         _save(results, "complete", datetime.now(timezone.utc).isoformat())
+        print(f"Wrote {front_path}")
         return results
 
     try:
         for key, pattern, subset, note in jobs:
             sink.clear()
-            if _jkl_target() == "blockinvariant":
-                # The block contraction has no intra/inter split: the sum
-                # divided by N_intra is the intra law, so inter jobs are
-                # skipped and those pairs stay at the mean field.
-                if subset == "inter":
-                    X = y = names = None
-                    blocks = None
-                else:
-                    X, y, names, blocks = _block_invariant_dataset(
-                        n_data, rdm2_no_data, pairs, pattern,
-                        float(getattr(cfg, "JKL_BLOCK_RTOL", 1e-5))
-                    )
-                    if X is not None:
-                        print(f"  {key}: blocks {[len(b) for b in blocks]} "
-                              f"-> {X.shape[0]} gauge-invariant rows")
-            else:
-                X, y, names = _block_dataset(
-                    n_data, rdm2_no_data, same_pair, ls_sign, pattern, subset
-                )
+            X, y, names = _block_dataset(
+                n_data, rdm2_no_data, same_pair, ls_sign, pattern, subset
+            )
             if X is None:
                 job_details[key] = {"skipped": True, "training_rows": 0}
                 _save(results, "running")
@@ -2511,6 +1932,8 @@ def run_jkl_block_discovery(molecule=None, basis=None, output_dir=None):
                 X, y, variable_names=names, sink=sink,
                 output_directory=pysr_root, run_id=pysr_run_id,
             )
+            _write_pareto_front(model, front_path, label=key,
+                                mode="a" if os.path.exists(front_path) else "w")
             raw = best_equation_strings(model)[0]
             clean = _snap_equation(raw)
             results[key] = (raw, clean)
@@ -2555,10 +1978,8 @@ def run_jkl_block_discovery(molecule=None, basis=None, output_dir=None):
     finished_at = datetime.now(timezone.utc).isoformat()
     _save(results, "complete", finished_at=finished_at)
     print(f"\nWrote {log_path}")
+    print(f"Wrote {front_path}")
     print(f"Wrote {artifact_path}")
     print(f"Wrote {timing_path}")
     return results
 
-
-def run_block_regression(molecule=None, basis=None):
-    return run_jkl_block_discovery(molecule=molecule, basis=basis)

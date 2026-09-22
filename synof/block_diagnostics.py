@@ -3,13 +3,6 @@
 import numpy as np
 
 
-BLOCK_PATTERNS = {
-    "J": "ppqq",
-    "K": "pqqp",
-    "L": "pqpq",
-}
-
-
 def extract_jkl(D):
     """Return completed J, K and L matrices from a batch of D=Gamma/2 tensors.
 

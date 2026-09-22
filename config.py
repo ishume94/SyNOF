@@ -2,11 +2,26 @@
 import os
 import sys
 
+# Geometry selection
+# Supported values for MOLECULE:
+#   H2, LiH, He2, Be2, H4_linear, H6_linear, H8_linear, H4_rectangular,
+#   H4_square_to_2H2, H4_2H2, H8_cube, H20_cube, H2O, NH3
+MOLECULE = "LiH"
+
+# Geometry-specific parameters (R is used as the bond length/scale)
+# H4_rectangular: R is the short side, long side = H4_RECT_ASPECT * R.
+# H4_square_to_2H2: R is the separation between H2 centers, H-H distance fixed.
+# H4_2H2: R is the H-H distance in both fragments, separation fixed.
+# H8_cube/H20_cube: R is the full edge length of the cube.
+H4_RECT_ASPECT = 1.5
+H4_SQUARE_TO_2H2_BOND = 1.4
+H4_2H2_SEPARATION = 8.0
+
 POINTS = 100
 R_MIN = 0.5
 R_MAX = 5.0
 # Changing BASIS selects a separate calculation dataset.
-BASIS = "sto3g"
+BASIS = "ccpvdz"
 
 # What `python main.py` learns after the data exists.
 #   "element"  : independent regression of each 2-RDM element.
@@ -39,73 +54,22 @@ QP_ENERGY_TOL = 1e-6
 # True keeps the raw QP work directories after validation.
 QP_RETAIN_RAW_WORKFILES = False
 
-# Geometry selection
-# Supported values for MOLECULE:
-#   H2, LiH, He2, Be2, H4_linear, H6_linear, H8_linear, H4_rectangular,
-#   H4_square_to_2H2, H4_2H2, H8_cube, H20_cube, H2O, NH3
-MOLECULE = "Be2"
 
-# Geometry-specific parameters (R is used as the bond length/scale)
-# H4_rectangular: R is the short side, long side = H4_RECT_ASPECT * R.
-# H4_square_to_2H2: R is the separation between H2 centers, H-H distance fixed.
-# H4_2H2: R is the H-H distance in both fragments, separation fixed.
-# H8_cube/H20_cube: R is the full edge length of the cube.
-H4_RECT_ASPECT = 1.5
-H4_SQUARE_TO_2H2_BOND = 1.4
-H4_2H2_SEPARATION = 8.0
-
-# Fit J, K and L in one PySR run against one scalar loss, with the D-condition
-# as extra rows whose target is zero. False keeps three independent fits.
+# Fit J, K and L in one PySR run against one scalar loss.
+# False keeps three independent fits.
 JKL_JOINT_LOSS = True
 # Fit the inter-subspace blocks as well (True / False / "auto").
 # False is the default: inter = 0 is PNOF5's independent-pair ansatz.
 JKL_JOINT_INTER = False
-# Force the 3-block fit where the gate allows 6; output goes to a "_zerointer" folder.
-JKL_ZERO_INTER = False
-# "auto" gate: threshold on max|K_pq| over inter pairs, and the occupation below
-# which an orbital is too empty to count as an inter partner.
-JKL_INTER_K_TOL = 1e-6
-JKL_INTER_LIVE_TOL = 1e-6
+# The next three are read only when inter fitting is on.
+JKL_ZERO_INTER = False        # force 3 blocks where the gate allows 6
+JKL_INTER_K_TOL = 1e-6        # "auto" gate on max|K_pq| over inter pairs
+JKL_INTER_LIVE_TOL = 1e-6     # occupation below which an orbital is not a live partner
+
 # Divide each block's rows by its own mean|target| so the joint L1 measures
-# relative error per block. The floor is a fraction of the largest block scale.
+# relative error per block.
 JKL_BLOCK_SCALE_NORM = True
-JKL_BLOCK_SCALE_FLOOR = 1e-2
-
-# --- Full-index (3- and 4-orbital) cumulant discovery ---
-# Jobs are (ndistinct, pattern); pattern is None for 4-orbital, or one of
-# ppqr/pqpr/pqrp/pqqr/pqrq/pqrr for 3-orbital. Keep the 3-orbital patterns
-# separate: they differ in scale by ~10x.
-FULL_INDEX_JOBS = [(4, None), (3, "pqpr"), (3, "ppqr"), (3, "pqrp")]
-FULL_INDEX_LIVE_TOL = 1e-9
-FULL_INDEX_TARGET = "signed"        # "signed" or "abs"
-
-# Fit the correction to PNOF5 instead of the cumulant itself.
-JKL_FIT_RESIDUAL = False
-# Seed the initial population with PNOF5. Requires PySR >= 2.0.0a2.
-JKL_SEED_PNOF5 = False
-# Hold J and K at PNOF5 as literals in the template and search only L.
-JKL_FREEZE_JK = False
-
-# Extra features L_int = (pq|pq) and J_int = (pp|qq) in the NO basis.
-#   False / "off"  no integrals (pure occupation functional)
-#   "L"            only the L sub-expressions get them
-#   "all" / True   every sub-expression gets them
-JKL_INTEGRAL_FEATURES = False
-# D-condition penalty: asks for J >= |K| + margin. 0.0 is inert at PNOF5.
-JKL_CONSTRAINT_MARGIN = 0.0
-# alpha in L = L_data + alpha*[Tr(Gamma) - N(N-1)]^2. Any positive value
-# switches PySR to a full-dataset Julia loss.
-JKL_TRACE_WEIGHT = 0.0
-JKL_CONSTRAINT_WEIGHT = 1.0
-
-# What the J/K/L regression fits.
-#   "element"        : one row per orbital pair. Gauge dependent where
-#                      occupations are degenerate.
-#   "blockinvariant" : sum each pattern over degenerate blocks and fit that.
-#                      Gauge invariant; reduces to "element" for singleton blocks.
-JKL_TARGET = "element"
-# Occupations within this relative tolerance are treated as degenerate.
-JKL_BLOCK_RTOL = 1e-5
+JKL_BLOCK_SCALE_FLOOR = 1e-2  # keeps a numerically-zero block from dominating the loss
 
 # How the 2-RDM is rebuilt from the fitted J/K/L laws for the diagnostics.
 #   "pnof"   : functional prediction. Mean field + learned cumulant, analytic

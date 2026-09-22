@@ -1,9 +1,7 @@
-import plotly.graph_objects as go
 import numpy as np
 from synof.config import BASIS, RDM2_SDP_TOL
 import os
 
-import pandas as pd
 import matplotlib.pyplot as plt
 from synof.analysis import (
     compute_energy_from_fci_2rdm,
@@ -561,89 +559,6 @@ def plot_diagonal_rdm_elements_only(Yhat_tensor, eq_tensor=None, basis=BASIS):
     if eq_tensor is not None:
         print(f"  Full equations saved as .txt files alongside plots")
 
-
-def plot_selected_rdm_elements(Yhat_tensor, element_indices=None, basis=BASIS):
-    """
-    Plot specific 2-RDM elements.
-    
-    Parameters:
-    -----------
-    element_indices : list of tuples
-        List of (p,q,r,s) indices to plot. If None, plots diagonals + a few off-diagonals.
-    """
-    print("\n" + "=" * 60)
-    print("Generating plots for selected 2-RDM elements...")
-    print("=" * 60)
-    
-    from natsort import natsorted
-    
-    mol_name = get_calculation_name(TEMPLATE)
-    base = get_calculation_directory(TEMPLATE, basis=basis)
-    
-    # Load FCI 2-RDM data
-    rdm2_files = []
-    for root, _, files in os.walk(base):
-        for f in files:
-            if f.endswith("_rdm2_no.npy"):
-                rdm2_files.append(os.path.join(root, f))
-    
-    rdm2_files = natsorted(rdm2_files)
-    rdm2_fci = np.array([np.load(f) for f in rdm2_files])
-    
-    # Parse R values
-    from .analysis import _parse_R_from_folder
-    R_values = []
-    for f in rdm2_files:
-        folder = os.path.basename(os.path.dirname(f))
-        R = _parse_R_from_folder(folder, mol_name)
-        R_values.append(R)
-    R_values = np.array(R_values)
-    
-    # Create subdirectory
-    elements_dir = os.path.join(base, "plots", "rdm_selected_elements")
-    os.makedirs(elements_dir, exist_ok=True)
-    
-    n_samples, norb, _, _, _ = Yhat_tensor.shape
-    
-    # Default: plot diagonals and some off-diagonals
-    if element_indices is None:
-        element_indices = []
-        # All diagonals
-        for p in range(norb):
-            element_indices.append((p, p, p, p))
-        # Some off-diagonals
-        for p in range(norb):
-            for q in range(p+1, norb):
-                element_indices.append((p, q, p, q))
-                if len(element_indices) >= 20:  # Limit to 20 plots
-                    break
-            if len(element_indices) >= 20:
-                break
-    
-    print(f"Plotting {len(element_indices)} selected 2-RDM elements...")
-    
-    for p, q, r, s in element_indices:
-        fci_values = rdm2_fci[:, p, q, r, s]
-        pred_values = Yhat_tensor[:, p, q, r, s]
-        
-        plt.figure(figsize=(8, 6))
-        plt.plot(R_values, fci_values, '-', label='FCI', linewidth=4)
-        plt.plot(R_values, pred_values, '--', label='SyNOF', linewidth=4)
-        plt.xlabel('R (Å)', fontsize=12)
-        plt.ylabel(f'$\\Gamma_{{{p}{q}{r}{s}}}$', fontsize=14)
-        plt.title(f'2-RDM Element $\\Gamma_{{{p}{q}{r}{s}}}$', fontsize=14)
-        plt.legend(fontsize=11)
-        plt.grid(True, alpha=0.3)
-        plt.tight_layout()
-        
-        filename = f"rdm_element_{p}_{q}_{r}_{s}.png"
-        filepath = os.path.join(elements_dir, filename)
-        plt.savefig(filepath, dpi=200)
-        plt.close()
-        
-        print(f"  ✓ Plotted Γ[{p},{q},{r},{s}]")
-    
-    print(f"\n✓ All {len(element_indices)} plots saved in: {elements_dir}")
 
 def plot_energies_and_frobenius(Yhat_tensor, eq_tensor=None, basis=BASIS, plot_all_elements=True):
     """
