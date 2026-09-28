@@ -2,7 +2,10 @@ from synof.config import *
 from synof.calculations import run_files_organized
 from synof.regression import run_regression
 from synof.analysis import *
-from synof.plotting import plot_energies_and_frobenius,plot_diagonal_rdm_elements_only,plot_individual_rdm_elements
+from synof.plotting import (
+    plot_energies_and_frobenius, plot_diagonal_rdm_elements_only,
+    plot_individual_rdm_elements, plot_jkl_diagnosis,
+)
 import numpy as np
 
 if __name__ == "__main__":
@@ -17,6 +20,7 @@ if __name__ == "__main__":
     print("=" * 60)
     
     run_files_organized()
+    plot_jkl_diagnosis(basis=BASIS)
     model, Yhat_tensor, eq_tensor = run_regression()
 
     # Save regression results

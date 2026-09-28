@@ -120,6 +120,7 @@ import pickle
 from pyscf import gto, scf, fci
 from pyscf.scf import addons as scf_addons
 from pyscf.tools import mo_mapping
+from synof.block_utils import extract_jkl
 
 # --- User-configurable inputs for this job ---
 charge = 0
@@ -316,6 +317,10 @@ np.save(os.path.join(molecule_folder, title + "_occ_spin_summed.npy"), occ_tr)
 np.save(os.path.join(molecule_folder, title + "_occ_per_spin.npy"), occ_tr / 2.0)
 np.save(os.path.join(molecule_folder, title + "_rdm1_no.npy"), rdm1_no_tr)
 np.save(os.path.join(molecule_folder, title + "_rdm2_no.npy"), rdm2_no_tr)
+
+# Exact J/K/L blocks of D=Gamma/2 in the same tracked NO basis.
+np.savez(os.path.join(molecule_folder, title + "_jkl_blocks.npz"),
+         **extract_jkl(0.5 * rdm2_no_tr))
 
 # NOs: raw diagonal basis (for debugging/analysis)
 np.save(os.path.join(molecule_folder, title + "_C_no_diag.npy"), C_no_diag)

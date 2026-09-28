@@ -23,6 +23,7 @@ def _geometry_data_present(molecule_folder):
     required_suffixes = [
         "_occ_spin_summed.npy",
         "_rdm2_no.npy",
+        "_jkl_blocks.npz",
         "_energies.npy",
     ]
     if _pass_integrals_enabled():
