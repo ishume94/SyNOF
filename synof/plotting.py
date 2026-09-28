@@ -6,6 +6,7 @@ import re
 
 import pandas as pd
 import matplotlib.pyplot as plt
+from synof import config as cfg
 from synof.analysis import (
     compute_energy_from_fci_2rdm,
     compute_energy_from_predicted_2rdm,
@@ -392,6 +393,107 @@ def plot_thresholded_fci_pruning_fraction(
     plt.close()
     return plot_path
 
+
+def _initialize_plot_worker(rc_params):
+    import matplotlib
+
+    matplotlib.use("Agg")
+    matplotlib.rcParams.update(rc_params)
+
+
+def _render_rdm_element(indices, R_values, fci_values, pred_values, equation,
+                       elements_dir, diagonal=False):
+    p, q, r, s = indices
+    equation_short = equation
+    if equation is not None and len(equation) > 80:
+        equation_short = equation[:77] + "..."
+    fig, ax = plt.subplots(figsize=(10, 7) if equation_short else (8, 6))
+    try:
+        ax.plot(R_values, fci_values, '-', label='FCI', linewidth=4)
+        ax.plot(R_values, pred_values, '--', label='SyNOF', linewidth=4)
+        ax.set_xlabel('R (Å)', fontsize=12)
+        ax.set_ylabel(f'$\\Gamma_{{{p}{q}{r}{s}}}$', fontsize=14)
+        if equation_short:
+            ax.set_title(f'$\\Gamma_{{{p}{q}{r}{s}}}$\n{equation_short}',
+                         fontsize=11 if diagonal else 10, pad=15)
+        else:
+            label = 'Diagonal 2-RDM Element' if diagonal else '2-RDM Element'
+            ax.set_title(f'{label} $\\Gamma_{{{p}{q}{r}{s}}}$', fontsize=14)
+        ax.legend(fontsize=11)
+        ax.grid(True, alpha=0.3)
+        fig.tight_layout()
+        prefix = 'rdm_diagonal' if diagonal else 'rdm_element'
+        stem = f"{prefix}_{p}_{q}_{r}_{s}"
+        fig.savefig(os.path.join(elements_dir, stem + '.png'),
+                    dpi=200 if diagonal else 150, bbox_inches='tight')
+        if equation is not None:
+            with open(os.path.join(elements_dir, stem + '_equation.txt'), 'w') as f:
+                f.write(f"Γ[{p},{q},{r},{s}] = {equation}\n")
+    finally:
+        plt.close(fig)
+    return indices
+
+
+def _plot_worker_count(total):
+    from joblib import cpu_count
+
+    workers = cfg.PROCS
+    if isinstance(workers, bool) or not isinstance(workers, (int, np.integer)) or workers < 1:
+        raise ValueError("PROCS must be a positive integer for plotting.")
+    return min(int(workers), cpu_count(), total)
+
+
+def _render_rdm_elements(indices, total, R_values, rdm2_fci, Yhat_tensor,
+                         eq_tensor, elements_dir, diagonal=False):
+    """Yield completed indices, keeping at most two tasks per plotting worker."""
+    workers = _plot_worker_count(total)
+    print(f"  Plotting workers: {workers}")
+    norb = Yhat_tensor.shape[1]
+
+    def tasks():
+        for index in indices:
+            equation = None if eq_tensor is None else _format_equation_for_plot(
+                str(eq_tensor[index]), norb)
+            # Copy only these curves, never send the full tensors to a worker.
+            values = (slice(None),) + index
+            yield (index, R_values, rdm2_fci[values].copy(),
+                   Yhat_tensor[values].copy(), equation, elements_dir, diagonal)
+
+    if workers <= 1:
+        for task in tasks():
+            yield _render_rdm_element(*task)
+        return
+
+    from concurrent.futures import FIRST_COMPLETED, wait
+    from itertools import islice
+    from joblib.externals.loky import ProcessPoolExecutor
+
+    worker_env = dict.fromkeys((
+        "OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS",
+        "BLIS_NUM_THREADS", "VECLIB_MAXIMUM_THREADS", "NUMEXPR_NUM_THREADS",
+    ), "1")
+    worker_env["MPLBACKEND"] = "Agg"
+    rc_params = {key: value for key, value in plt.rcParams.items()
+                 if key != "backend"}
+    pool = ProcessPoolExecutor(max_workers=workers, env=worker_env,
+                               initializer=_initialize_plot_worker, initargs=(rc_params,))
+    complete = False
+    try:
+        task_iter = iter(tasks())
+        pending = {pool.submit(_render_rdm_element, *task)
+                   for task in islice(task_iter, 2 * workers)}
+        while pending:
+            done, pending = wait(pending, return_when=FIRST_COMPLETED)
+            for future in done:
+                yield future.result()
+                task = next(task_iter, None)
+                if task is not None:
+                    pending.add(pool.submit(_render_rdm_element, *task))
+        complete = True
+    finally:
+        pool.shutdown(wait=True, kill_workers=not complete)
+
+
 def plot_individual_rdm_elements(Yhat_tensor, eq_tensor=None, basis=BASIS):
     """
     Generate individual plots for each 2-RDM element with equations.
@@ -436,71 +538,13 @@ def plot_individual_rdm_elements(Yhat_tensor, eq_tensor=None, basis=BASIS):
     if eq_tensor is not None:
         print("  Including symbolic equations")
     
-    # Plot each element
-    count = 0
-    for p in range(norb):
-        for q in range(norb):
-            for r in range(norb):
-                for s in range(norb):
-                    count += 1
-                    
-                    # Extract values across all geometries
-                    fci_values = rdm2_fci[:, p, q, r, s]
-                    pred_values = Yhat_tensor[:, p, q, r, s]
-                    
-                    # Get equation if available
-                    if eq_tensor is not None:
-                        equation = _format_equation_for_plot(
-                            str(eq_tensor[p, q, r, s]),
-                            norb,
-                        )
-                        if len(equation) > 80:
-                            equation_short = equation[:77] + "..."
-                        else:
-                            equation_short = equation
-                    else:
-                        equation_short = None
-                    
-                    # Create plot
-                    if equation_short:
-                        fig, ax = plt.subplots(figsize=(10, 7))
-                    else:
-                        fig, ax = plt.subplots(figsize=(8, 6))
-                    
-                    ax.plot(R_values, fci_values, '-', label='FCI', linewidth=4)
-                    ax.plot(R_values, pred_values, '--', label='SyNOF', linewidth=4)
-                    ax.set_xlabel('R (Å)', fontsize=12)
-                    ax.set_ylabel(f'$\\Gamma_{{{p}{q}{r}{s}}}$', fontsize=14)
-                    
-                    
-                    if equation_short:
-                        title = f'$\\Gamma_{{{p}{q}{r}{s}}}$\n{equation_short}'
-                        ax.set_title(title, fontsize=10, pad=15)
-                    else:
-                        ax.set_title(f'2-RDM Element $\\Gamma_{{{p}{q}{r}{s}}}$', fontsize=14)
-                    
-                    ax.legend(fontsize=11)
-                    ax.grid(True, alpha=0.3)
-                    plt.tight_layout()
-                    
-                    # Save
-                    filename = f"rdm_element_{p}_{q}_{r}_{s}.png"
-                    filepath = os.path.join(elements_dir, filename)
-                    plt.savefig(filepath, dpi=150, bbox_inches='tight')
-                    plt.close()
-                    
-                    # Save full equation
-                    if eq_tensor is not None:
-                        eq_file = os.path.join(elements_dir, f"rdm_element_{p}_{q}_{r}_{s}_equation.txt")
-                        with open(eq_file, 'w') as f:
-                            f.write(f"Γ[{p},{q},{r},{s}] = {equation}\n")
+    completed = _render_rdm_elements(
+        np.ndindex((norb,) * 4), total_elements, R_values, rdm2_fci,
+        Yhat_tensor, eq_tensor, elements_dir)
+    for count, _ in enumerate(completed, 1):
+        if count % 10 == 0 or count == total_elements:
+            print(f"  Progress: {count}/{total_elements} elements plotted")
 
-                            
-                    
-                    # Progress indicator
-                    if count % 10 == 0 or count == total_elements:
-                        print(f"  Progress: {count}/{total_elements} elements plotted")
-    
     print(f"\n✓ All {total_elements} plots saved in: {elements_dir}")
 
 
@@ -547,60 +591,12 @@ def plot_diagonal_rdm_elements_only(Yhat_tensor, eq_tensor=None, basis=BASIS):
     if eq_tensor is not None:
         print("  Including symbolic equations in titles")
     
-    # Plot diagonal elements only
-    for p in range(norb):
-        fci_values = rdm2_fci[:, p, p, p, p]
-        pred_values = Yhat_tensor[:, p, p, p, p]
-        
-        # Get equation if available
-        if eq_tensor is not None:
-            equation = _format_equation_for_plot(
-                str(eq_tensor[p, p, p, p]),
-                norb,
-            )
-            # Truncate if too long for title
-            if len(equation) > 80:
-                equation_short = equation[:77] + "..."
-            else:
-                equation_short = equation
-        else:
-            equation_short = None
-        
-        # Create figure with extra space for equation
-        if equation_short:
-            fig, ax = plt.subplots(figsize=(10, 7))
-        else:
-            fig, ax = plt.subplots(figsize=(8, 6))
-        
-        ax.plot(R_values, fci_values, '-', label='FCI', linewidth=4)
-        ax.plot(R_values, pred_values, '--', label='SyNOF', linewidth=4)
-        ax.set_xlabel('R (Å)', fontsize=12)
-        ax.set_ylabel(f'$\\Gamma_{{{p}{p}{p}{p}}}$', fontsize=14)
-        
-        # Title with equation
-        if equation_short:
-            title = f'$\\Gamma_{{{p}{p}{p}{p}}}$\n{equation_short}'
-            ax.set_title(title, fontsize=11, pad=15)
-        else:
-            ax.set_title(f'Diagonal 2-RDM Element $\\Gamma_{{{p}{p}{p}{p}}}$', fontsize=14)
-        
-        ax.legend(fontsize=11)
-        ax.grid(True, alpha=0.3)
-        plt.tight_layout()
-        
-        filename = f"rdm_diagonal_{p}_{p}_{p}_{p}.png"
-        filepath = os.path.join(elements_dir, filename)
-        plt.savefig(filepath, dpi=200, bbox_inches='tight')
-        plt.close()
-        
+    completed = _render_rdm_elements(
+        ((p, p, p, p) for p in range(norb)), norb, R_values, rdm2_fci,
+        Yhat_tensor, eq_tensor, elements_dir, diagonal=True)
+    for p, _, _, _ in completed:
         print(f"  ✓ Plotted Γ[{p},{p},{p},{p}]")
-        
-        # Also save full equation to text file if available
-        if eq_tensor is not None:
-            eq_file = os.path.join(elements_dir, f"rdm_diagonal_{p}_{p}_{p}_{p}_equation.txt")
-            with open(eq_file, 'w') as f:
-                f.write(f"Γ[{p},{p},{p},{p}] = {equation}\n")
-    
+
     print(f"\n✓ All {norb} diagonal plots saved in: {elements_dir}")
     if eq_tensor is not None:
         print(f"  Full equations saved as .txt files alongside plots")
