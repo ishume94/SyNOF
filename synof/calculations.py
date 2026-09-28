@@ -1,4 +1,5 @@
-import os 
+import json
+import os
 import subprocess
 import numpy as np 
 from pyscf import gto
@@ -99,12 +100,19 @@ def run_files_organized():
     print(f"{total_new_files} new Python files created")
     print(f"All files organized in '{main_results_folder}' with subfolders for each geometry")
 
-def _build_mol(R, mol_name, basis):
+def _build_mol(R, mol_name, basis, geometry_folder=None):
     """
     Build molecule using the geometry generator function.
     """
+    if geometry_folder is not None:
+        with open(os.path.join(geometry_folder, f"{mol_name}_geometry.json")) as f:
+            inputs = json.load(f)
+        return gto.M(
+            atom=inputs["atom"], unit=inputs["unit"], basis=inputs["basis"],
+            charge=inputs["charge"], spin=inputs["spin"], verbose=0,
+        )
     atom_spec = generate_atom_geometry(R, molecule=MOLECULE)
-    
+
     return gto.M(
         atom=atom_spec,
         basis=basis,
@@ -113,13 +121,14 @@ def _build_mol(R, mol_name, basis):
         verbose=0,
     )
 
-def _build_integrals_no(R, C_no, mol_name, basis):
+def _build_integrals_no(R, C_no, mol_name, basis, geometry_folder=None):
     """
     Build one- and two-electron integrals in the natural orbital basis.
     C_no: (nao, norb) AO->NO
+    geometry_folder: use saved molecular inputs instead of the rounded R label.
     Returns: E_nuc, h1_no[p,q], eri_no[p,q,r,s]
     """
-    mol = _build_mol(R, mol_name, basis)
+    mol = _build_mol(R, mol_name, basis, geometry_folder=geometry_folder)
 
     h_core_ao = mol.intor("int1e_kin") + mol.intor("int1e_nuc")  # (nao, nao)
     eri_ao = mol.intor("int2e")                                  # (nao, nao, nao, nao)

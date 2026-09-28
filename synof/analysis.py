@@ -68,7 +68,9 @@ def compute_energy_from_fci_2rdm(basis=BASIS):
         C_no = np.load(f_Cno)
         E_arr = np.load(f_E)  # [E_rhf, E_fci]
 
-        E_nuc, h1_no, eri_no = _build_integrals_no(R, C_no, mol_name, basis)
+        E_nuc, h1_no, eri_no = _build_integrals_no(
+            R, C_no, mol_name, basis, geometry_folder=os.path.dirname(f_Cno)
+        )
         E_rec = _energy_from_rdm(E_nuc, h1_no, eri_no, rdm1_no, rdm2_no)
 
         R_list.append(R)
@@ -156,7 +158,9 @@ def compute_energy_from_thresholded_fci_2rdm(threshold, basis=BASIS, all_r=False
         rdm2_thresholded = rdm2_no.copy()
         rdm2_thresholded[zero_mask] = 0.0
 
-        E_nuc, h1_no, eri_no = _build_integrals_no(R, C_no, mol_name, basis)
+        E_nuc, h1_no, eri_no = _build_integrals_no(
+            R, C_no, mol_name, basis, geometry_folder=os.path.dirname(f_Cno)
+        )
         E_rec = _energy_from_rdm(E_nuc, h1_no, eri_no, rdm1_no, rdm2_thresholded)
 
         R_list.append(R)
@@ -218,7 +222,9 @@ def compute_energy_from_predicted_2rdm(Yhat_tensor, basis=BASIS):
 
         rdm2_no_pred = Yhat_tensor[i]
 
-        E_nuc, h1_no, eri_no = _build_integrals_no(R, C_no, mol_name, basis)
+        E_nuc, h1_no, eri_no = _build_integrals_no(
+            R, C_no, mol_name, basis, geometry_folder=os.path.dirname(f_Cno)
+        )
         E_val = _energy_from_rdm(E_nuc, h1_no, eri_no, rdm1_no_pred, rdm2_no_pred)
 
         R_list.append(R)

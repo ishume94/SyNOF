@@ -114,6 +114,7 @@ H  {-0.5*r_xy}  {-0.866025403784}  {z}"""
 # ========== FullCI-RDM generation RHF reference ==========
 TEMPLATE = '''
 import os
+import json
 import numpy as np
 import pickle
 from pyscf import gto, scf, fci
@@ -163,6 +164,7 @@ os.makedirs(molecule_folder, exist_ok=True)
 
 prev_mol_file = os.path.join(main_folder, title + "_prev_mol.pkl")
 prev_Cmo_file = os.path.join(main_folder, title + "_C_mo_prev.npy")
+prev_occ_file = os.path.join(main_folder, title + "_mo_occ_prev.npy")
 prev_Cno_file = os.path.join(main_folder, title + "_C_no_prev.npy")
 
 # --- Build molecule ---
@@ -179,6 +181,7 @@ mol.build(
 
 # --- RHF reference with sequential MOM initialization ---
 has_prev_scf = os.path.exists(prev_mol_file) and os.path.exists(prev_Cmo_file)
+mf = scf.RHF(mol)
 
 if has_prev_scf:
     # Load previous geometry and its RHF MOs
@@ -186,20 +189,13 @@ if has_prev_scf:
         mol_prev_scf = pickle.load(f)
     C_mo_prev = np.load(prev_Cmo_file)
 
-    # Project previous MOs onto current AO basis
+    # Track the actual occupied columns, which MOM may reorder.
+    mo_occ_prev = np.load(prev_occ_file)
     mo_init = scf_addons.project_mo_nr2nr(mol_prev_scf, C_mo_prev, mol)
-
-    # Simple closed-shell occupation (ground-state-like; adapt if you want an excited state)
-    nmo = mo_init.shape[1]
-    nocc = mol.nelec[0]
-    occ_init = np.zeros(nmo)
-    occ_init[:nocc] = 1.0
-
-    # MOM with projected orbitals
-    mf = scf_addons.mom_occ(scf.RHF(mol), mo_init, occ_init)
-else:
-    # First geometry: normal RHF
-    mf = scf.RHF(mol)
+    occupied_mask = (mo_occ_prev == 2).astype(float)
+    mf = scf_addons.mom_occ(mf, mo_init, occupied_mask)
+    mom_get_occ = mf.get_occ
+    mf.get_occ = lambda mo_energy=None, mo_coeff=None: 2.0 * mom_get_occ(mo_energy, mo_coeff)
 
 mf.conv_tol = 1e-10
 mf.kernel()
@@ -308,6 +304,11 @@ print(occ_tr)
 # MO coefficients
 np.save(os.path.join(molecule_folder, title + "_C_mo.npy"), C_mo)
 
+# Preserve the exact geometry used for the RDMs, independently of folder labels.
+with open(os.path.join(molecule_folder, title + "_geometry.json"), "w") as f:
+    json.dump(dict(R=R, atom=mol.atom, unit=mol.unit, basis=basis,
+                   charge=charge, spin=spin), f, indent=2)
+
 # NOs: tracked basis (main outputs)
 np.save(os.path.join(molecule_folder, title + "_C_no.npy"), C_no_tr)
 np.save(os.path.join(molecule_folder, title + "_U_mo2no.npy"), U_tr)
@@ -335,6 +336,7 @@ np.save(os.path.join(molecule_folder, title + "_energies.npy"),
 with open(prev_mol_file, "wb") as f:
     pickle.dump(mol, f)
 np.save(prev_Cmo_file, C_mo)
+np.save(prev_occ_file, mf.mo_occ)
 
 # For NO tracking (use tracked basis as reference)
 np.save(prev_Cno_file, C_no_tr)
