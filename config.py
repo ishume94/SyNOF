@@ -26,6 +26,34 @@ RDM2_SYM_TOL = 1e-8
 # 2-RDM positive semidefinite check tolerance (min eigenvalue >= -tol)
 RDM2_SDP_TOL = 1e-4
 
+# Regression target: existing elements, JKL cumulants, or JKL + non-JKL.
+REGRESSION_MODE = "element"  # "element", "jkl", "jkl_nonjkl"
+NONJKL_REGRESSION_MODE = "shared"  # "shared" (one law per index pattern), "element"
+JKL_JOINT_LOSS = True  # False: independent block fits run in parallel.
+BLOCK_JOINT_LOSS_TYPE = "Standard"  # "Standard" or "Trace_penalties"
+# Trace_penalties: plain MSE + alpha*trace_error**2 + beta*max(0, -lambda_min),
+# averaged over complete geometries; requires JKL_JOINT_LOSS=True.
+BLOCK_TRACE_ALPHA = 1.0
+BLOCK_PSD_BETA = 1.0
+JKL_JOINT_INTER = False  # True, False, or "auto" (exchange-integral heuristic)
+JKL_ZERO_INTER = False
+JKL_INTER_K_TOL = 1e-6
+JKL_INTER_LIVE_TOL = 1e-6
+# Standard joint loss only: inverse mean-absolute-target weights, with a floor.
+JKL_BLOCK_SCALE_NORM = True
+JKL_BLOCK_SCALE_FLOOR = 1e-2
+JKL_RECONSTRUCTION = "pnof"  # "pnof" or "hybrid" (reference outside fitted slots)
+JKL_BLOCK_OUTPUT_SUBDIR = "jkl_blocks"
+# Block searches use these options; Trace_penalties always uses complete data.
+BATCHING = True
+BATCH_SIZE = 2000
+COMPLEXITY_OF_VARIABLES = 1
+SHOULD_OPTIMIZE_CONSTANTS = True
+RANDOM_STATE = None  # Use a fixed integer (e.g. 0) for deterministic block searches.
+USE_MOM = True
+GAUGE_FIX_DEGENERATE = True  # Block modes only.
+GAUGE_DEGENERACY_RTOL = 1e-10  # Preserve a diagonal natural-orbital 1-RDM.
+
 # Symbolic regression (PySR) settings
 # Include one- and two-electron integrals in the tracked natural-orbital basis
 # as additional symbolic-regression inputs.
@@ -42,7 +70,9 @@ COMPLEXITY_OF_OPERATORS = {"hole": 1}
 EXTRA_SYMPY_MAPPINGS = {"hole": lambda x: 1 - x}
 # Wall-time budget passed to PySR as timeout_in_seconds
 TIMEOUT_HOURS = 22.0
-# Number of Julia worker processes
+# Joint blocks with RANDOM_STATE=None: Julia worker processes.
+# Independent blocks: total CPU budget, capped by available CPUs. With seed=None,
+# divide workers across fits; a fixed seed uses one worker per concurrent fit.
 PROCS = 192
 
 # Additional PySRRegressor options

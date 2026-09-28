@@ -4,7 +4,6 @@ import numpy as np
 from synof.utils import get_molecule_name
 from synof.template import TEMPLATE
 from natsort import natsorted
-from pysr import PySRRegressor
 from synof import config as cfg
 
 RDM2_SYM_TOL = cfg.RDM2_SYM_TOL
@@ -325,10 +324,10 @@ def _check_file_alignment(reference_files, candidate_files, label):
         )
 
 
-def load_regression_data(return_feature_names=False):
+def load_regression_data(return_feature_names=False, include_integrals=None):
     mol_name = get_molecule_name(TEMPLATE)
     calc_base_dir = f"{mol_name}_calculations"
-    pass_integrals = _pass_integrals_enabled()
+    pass_integrals = _pass_integrals_enabled() if include_integrals is None else include_integrals
 
     file_n_list = []
     file_rdm2_no_list = []
@@ -677,9 +676,13 @@ def refresh_loaded_pysr_model(model):
     return model
 
 
-def _fit_symbolic_regression(X, Y, feature_names=None):
+def _fit_symbolic_regression(X, Y, feature_names=None, *, weights=None,
+                             occupation_preference=True, **pysr_options):
+    from pysr import PySRRegressor
     print("Fitting PySR model...")
     settings = _get_pysr_settings()
+    settings.update({key: value for key, value in pysr_options.items() if key in settings})
+    settings["prefer_occupations"] &= occupation_preference
     _print_pysr_settings(settings)
     fit_kwargs = {}
     if feature_names is not None:
@@ -690,7 +693,7 @@ def _fit_symbolic_regression(X, Y, feature_names=None):
             )
         fit_kwargs["variable_names"] = feature_names
         print(f"  PySR variable names: {len(feature_names)} named inputs")
-        if settings["prefer_occupations"]:
+        if occupation_preference and settings["prefer_occupations"]:
             fit_kwargs["complexity_of_variables"] = _occupation_preference_complexities(
                 feature_names
             )
@@ -699,7 +702,7 @@ def _fit_symbolic_regression(X, Y, feature_names=None):
                 f"{len(fit_kwargs['complexity_of_variables'])} weighted inputs"
             )
 
-    model = PySRRegressor(
+    kwargs = dict(
         model_selection=settings["model_selection"],
         elementwise_loss=settings["elementwise_loss"],
         progress=settings["progress"],
@@ -725,6 +728,10 @@ def _fit_symbolic_regression(X, Y, feature_names=None):
         complexity_of_constants=settings["complexity_of_constants"],
         extra_sympy_mappings=settings["extra_sympy_mappings"],
     )
+    kwargs.update(pysr_options)
+    model = PySRRegressor(**kwargs)
+    if weights is not None:
+        fit_kwargs["weights"] = weights
     model.fit(X, Y, **fit_kwargs)
     print("PySR fitting complete!")
     return model

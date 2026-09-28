@@ -5,6 +5,7 @@ import numpy as np
 from pyscf import gto
 
 from .utils import get_molecule_name
+from . import config as cfg
 from .template import TEMPLATE, TEMPLATE_INT, generate_atom_geometry
 from .config import POINTS, R_MIN, R_MAX, BASIS, MOLECULE, RDM2_SYM_TOL, PASS_INTEGRALS
 
@@ -26,6 +27,8 @@ def _geometry_data_present(molecule_folder):
         "_jkl_blocks.npz",
         "_energies.npy",
     ]
+    if cfg.REGRESSION_MODE != "element":
+        required_suffixes.append("_mutual_info.npy")
     if _pass_integrals_enabled():
         required_suffixes.extend(("_h_no.npy", "_g_no.npy"))
 
@@ -67,7 +70,11 @@ def run_files_organized():
                     ATOM_SPEC=atom_spec,
                     NAME=filename, 
                     BASIS=BASIS,
-                    RDM2_SYM_TOL=RDM2_SYM_TOL
+                    RDM2_SYM_TOL=RDM2_SYM_TOL,
+                    REGRESSION_MODE=cfg.REGRESSION_MODE,
+                    USE_MOM=cfg.USE_MOM,
+                    GAUGE_FIX_DEGENERATE=cfg.GAUGE_FIX_DEGENERATE,
+                    GAUGE_DEGENERACY_RTOL=cfg.GAUGE_DEGENERACY_RTOL,
                 ))
             total_new_files += 1
 

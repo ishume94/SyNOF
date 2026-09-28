@@ -3,7 +3,6 @@ import numpy as np
 from synof.config import BASIS, RDM2_SDP_TOL, PASS_INTEGRALS
 import os
 import re
-import json
 
 import pandas as pd
 import matplotlib.pyplot as plt
@@ -14,97 +13,7 @@ from synof.analysis import (
 )
 from synof.template import TEMPLATE
 from synof.utils import get_molecule_name
-from synof.block_utils import energy_from_jkl, reconstruct_jkl_rdm2
-from synof.calculations import _build_integrals_no
 
-
-def plot_jkl_diagnosis(basis=BASIS):
-    """Plot exact J/K/L and non-JKL contributions and their total-energy errors.
-
-    Reads saved D=Gamma/2 blocks and uses the exact FCI 1-RDM and geometry.
-    The common pppp diagonal belongs to E_J only. E_JKL is the two-electron
-    contribution; E_total also includes the one-electron and nuclear terms.
-    Non-JKL entries come from the full FCI 2-RDM minus its JKL reconstruction.
-    Adding their energy gives E_total_full, labeled JKL+non-JKL in the plots.
-    Saves three plots and a CSV in the calculation's plots folder, and
-    returns the energy table (all energies in Hartree).
-    """
-    mol_name = get_molecule_name(TEMPLATE)
-    base = f"{mol_name}_calculations"
-    rows = []
-    for root, _, files in os.walk(base):
-        if f"{mol_name}_jkl_blocks.npz" not in files:
-            continue
-        prefix = os.path.join(root, mol_name)
-        with open(prefix + "_geometry.json") as f:
-            R = json.load(f)["R"]
-        C_no = np.load(prefix + "_C_no.npy")
-        rdm1_no = np.load(prefix + "_rdm1_no.npy")
-        E_nuc, h1_no, eri_no = _build_integrals_no(
-            R, C_no, mol_name, basis, geometry_folder=root
-        )
-        with np.load(prefix + "_jkl_blocks.npz") as blocks:
-            energies = energy_from_jkl(E_nuc, h1_no, eri_no, rdm1_no, blocks)
-            rdm2_non_jkl = (
-                np.load(prefix + "_rdm2_no.npy") - reconstruct_jkl_rdm2(blocks)
-            )
-        energies["E_non_JKL"] = 0.5 * np.einsum("pqrs,pqrs->", eri_no, rdm2_non_jkl)
-        energies["E_JKL_plus_non_JKL"] = energies["E_JKL"] + energies["E_non_JKL"]
-        energies["E_total_full"] = energies["E_total"] + energies["E_non_JKL"]
-        rows.append({
-            "R": R,
-            **{name: float(value) for name, value in energies.items()},
-            "E_FCI": float(np.load(prefix + "_energies.npy")[1]),
-        })
-    if not rows:
-        raise FileNotFoundError(
-            f"No saved J/K/L blocks under '{base}'. Generate the data first."
-        )
-
-    data = pd.DataFrame(rows).sort_values("R").reset_index(drop=True)
-    data["E_total_minus_FCI"] = data["E_total"] - data["E_FCI"]
-    data["E_total_full_minus_FCI"] = data["E_total_full"] - data["E_FCI"]
-    plots_dir = os.path.join(base, "plots")
-    os.makedirs(plots_dir, exist_ok=True)
-    data.to_csv(os.path.join(plots_dir, "jkl_energies.csv"), index=False)
-
-    plt.figure()
-    plt.plot(data["R"], data["E_J"], label="J (including diagonal)")
-    plt.plot(data["R"], data["E_K"], label="K (off-diagonal)")
-    plt.plot(data["R"], data["E_L"], label="L (off-diagonal)")
-    plt.plot(data["R"], data["E_JKL"], "k--", linewidth=2, label="J + K + L")
-    plt.plot(data["R"], data["E_non_JKL"], label="non-JKL")
-    plt.plot(data["R"], data["E_JKL_plus_non_JKL"], ":", linewidth=2, label="JKL+non-JKL")
-    plt.xlabel("R (Å)")
-    plt.ylabel("Two-electron energy (Hartree)")
-    plt.legend()
-    plt.tight_layout()
-    plt.savefig(os.path.join(plots_dir, "jkl_contributions.png"), dpi=300)
-    plt.close()
-
-    plt.figure()
-    plt.plot(data["R"], data["E_FCI"], label="FCI", linewidth=3)
-    plt.plot(data["R"], data["E_total"], "--", label="Exact J/K/L approximation", linewidth=3)
-    plt.plot(data["R"], data["E_total_full"], ":", label="JKL+non-JKL", linewidth=3)
-    plt.xlabel("R (Å)")
-    plt.ylabel("Total energy (Hartree)")
-    plt.legend()
-    plt.tight_layout()
-    plt.savefig(os.path.join(plots_dir, "jkl_energies.png"), dpi=300)
-    plt.close()
-
-    plt.figure()
-    plt.plot(data["R"], data["E_total_minus_FCI"], label="E(exact J/K/L) − E(FCI)")
-    plt.plot(data["R"], data["E_total_full_minus_FCI"], "--", label="E(JKL+non-JKL) − E(FCI)")
-    plt.axhline(0.0, color="gray", linestyle=":")
-    plt.xlabel("R (Å)")
-    plt.ylabel("Energy difference (Hartree)")
-    plt.legend()
-    plt.tight_layout()
-    plt.savefig(os.path.join(plots_dir, "jkl_energy_error.png"), dpi=300)
-    plt.close()
-    print(f"Saved exact J/K/L energy diagnostics in '{plots_dir}'")
-    return data
 
 
 def _one_body_integral_indices(norb):

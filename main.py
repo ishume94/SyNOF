@@ -4,8 +4,10 @@ from synof.regression import run_regression
 from synof.analysis import *
 from synof.plotting import (
     plot_energies_and_frobenius, plot_diagonal_rdm_elements_only,
-    plot_individual_rdm_elements, plot_jkl_diagnosis,
+    plot_individual_rdm_elements,
 )
+from synof.plotting_blocks import plot_jkl_diagnosis, plot_block_regression
+from synof.regression_blocks import run_block_regression, validate_block_config
 import numpy as np
 
 if __name__ == "__main__":
@@ -19,9 +21,17 @@ if __name__ == "__main__":
     print(f"  - Molecule: {MOLECULE}")
     print("=" * 60)
     
+    if REGRESSION_MODE not in {"element", "jkl", "jkl_nonjkl"}:
+        raise ValueError("REGRESSION_MODE must be element, jkl, or jkl_nonjkl")
+    if REGRESSION_MODE != "element":
+        validate_block_config()
     run_files_organized()
     plot_jkl_diagnosis(basis=BASIS)
-    model, Yhat_tensor, eq_tensor = run_regression()
+    if REGRESSION_MODE == "element":
+        model, Yhat_tensor, eq_tensor = run_regression()
+    else:
+        model, Yhat_tensor, eq_tensor = run_block_regression()
+        plot_block_regression(model)
 
     # Save regression results
     print("\nSaving regression results...")

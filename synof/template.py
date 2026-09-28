@@ -131,6 +131,8 @@ molecule_name = "{NAME}"
 
 R = {R}  # Distance parameter
 RDM2_SYM_TOL = {RDM2_SYM_TOL}
+REGRESSION_MODE = "{REGRESSION_MODE}"
+USE_MOM = {USE_MOM}
 
 def _rdm2_symmetry_stats(rdm2):
     # Symmetry for spin-summed spatial 2-RDM in PySCF ordering:
@@ -181,7 +183,7 @@ mol.build(
 )
 
 # --- RHF reference with sequential MOM initialization ---
-has_prev_scf = os.path.exists(prev_mol_file) and os.path.exists(prev_Cmo_file)
+has_prev_scf = USE_MOM and os.path.exists(prev_mol_file) and os.path.exists(prev_Cmo_file)
 mf = scf.RHF(mol)
 
 if has_prev_scf:
@@ -203,6 +205,9 @@ mf.kernel()
 
 # --- FCI on RHF MOs ---
 cisolver = fci.FCI(mol, mf.mo_coeff)
+if REGRESSION_MODE != "element":
+    cisolver.conv_tol = 1e-12
+    cisolver.max_cycle = 500
 e_fci, fcivec = cisolver.kernel()
 
 norb = mf.mo_coeff.shape[1]
@@ -288,6 +293,28 @@ else:
     U_tr = U_diag
 _report_rdm2_symmetry("NO (tracked)", rdm2_no_tr, RDM2_SYM_TOL)
 
+# --- Orbital preparation for block regression ---
+if REGRESSION_MODE != "element":
+    from synof.block_utils import _pm_gauge, _mutual_information
+    if {GAUGE_FIX_DEGENERATE}:
+        ao_atom = np.empty(mol.nao, dtype=int)
+        for a, sl in enumerate(mol.aoslice_by_atom()):
+            ao_atom[sl[2]:sl[3]] = a
+        V, groups = _pm_gauge(C_no_tr, occ_tr, mol.intor("int1e_ovlp"),
+                              ao_atom, {GAUGE_DEGENERACY_RTOL})
+        rotated_rdm1 = V.T @ rdm1_no_tr @ V
+        offdiag = rotated_rdm1 - np.diag(np.diag(rotated_rdm1))
+        if np.max(np.abs(offdiag)) > 1e-10:
+            raise ValueError("Localization mixes unequal occupations; lower GAUGE_DEGENERACY_RTOL.")
+        C_no_tr = C_no_tr @ V
+        U_tr = U_tr @ V
+        rdm1_no_tr = rotated_rdm1
+        rdm2_no_tr = np.einsum("pi,qj,rk,sl,pqrs->ijkl", V, V, V, V,
+                               rdm2_no_tr, optimize=True)
+        occ_tr = np.real(np.diag(rdm1_no_tr))
+    ci_no = fci.addons.transform_ci_for_orbital_rotation(fcivec, norb, nelec, U_tr)
+    mutual_info = _mutual_information(ci_no, norb, nelec)
+
 # --- Energies ---
 E_rhf = mf.e_tot
 E_fci = e_fci
@@ -321,6 +348,8 @@ np.save(os.path.join(molecule_folder, title + "_rdm2_no.npy"), rdm2_no_tr)
 # Exact J/K/L blocks of D=Gamma/2 in the same tracked NO basis.
 np.savez(os.path.join(molecule_folder, title + "_jkl_blocks.npz"),
          **extract_jkl(0.5 * rdm2_no_tr))
+if REGRESSION_MODE != "element":
+    np.save(os.path.join(molecule_folder, title + "_mutual_info.npy"), mutual_info)
 
 # NOs: raw diagonal basis (for debugging/analysis)
 np.save(os.path.join(molecule_folder, title + "_C_no_diag.npy"), C_no_diag)

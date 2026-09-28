@@ -111,3 +111,63 @@ To install and run on compute canada clusters:
 - Submit your bash script.
 
 To check if a run on compute canada is close to converging, you can verify the top 10 elements with the maximum minimum loss across all files using the check_loss_and_equations.sh script. The number of elements to check needs to be modified independently.
+
+## Block regression
+
+Set `REGRESSION_MODE` in `config.py`:
+
+- `"element"`: the existing element regression, including optional integral inputs.
+- `"jkl"`: shared intra/inter J/K/L cumulant laws, using per-spin occupations.
+- `"jkl_nonjkl"`: also fit all remaining symmetry-unique entries. With
+  `NONJKL_REGRESSION_MODE="shared"`, entries share a law for each index pattern;
+  `"element"` gives each symmetry-unique non-JKL entry its own law.
+
+`JKL_JOINT_LOSS=True` searches the expressions together. `False` fits them
+independently in parallel. `PROCS` is the total CPU budget, capped by available
+CPUs. With `RANDOM_STATE=None`, this budget is divided across concurrent fits:
+eight laws and `PROCS=192` on 192 allocated CPUs gives 24 Julia workers per fit.
+A fixed seed keeps each fit serial for reproducibility while the fits run
+concurrently. Each fit keeps its own PySR output directory. `PROCS=1` runs the
+fits one at a time. Each Julia process uses one compute thread.
+`JKL_JOINT_INTER=True/False/"auto"` selects inter-subspace fits;
+`JKL_ZERO_INTER=True` forces their cumulants to zero. The `"auto"` setting uses
+exchange integrals at three geometries as a heuristic.
+
+`BLOCK_JOINT_LOSS_TYPE="Standard"` uses `ELEMENTWISE_LOSS` and optional
+`JKL_BLOCK_SCALE_NORM` weighting. `"Trace_penalties"` requires a joint fit and uses
+plain MSE on the fitted cumulant targets, plus the geometry-averaged penalties
+
+```text
+BLOCK_TRACE_ALPHA * [sum_pq Gamma[p,p,q,q] - N*(N-1)]**2
++ BLOCK_PSD_BETA * max(0, -minimum_eigenvalue)
+```
+
+Both coefficients default to 1. The eigenvalue is computed from the spin-summed
+matrix `P[(p,r),(q,s)] = Gamma[p,q,r,s]`, including the baseline, L signs, diagonal,
+and all fitted non-JKL entries. This mode evaluates complete geometries and
+turns off minibatching and block scaling. The penalties encourage physical
+constraints; they do not guarantee exact satisfaction or full N-representability.
+
+Block modes use occupation inputs regardless of `PASS_INTEGRALS` and require
+`DENOISE=False` and `SELECT_K_FEATURES=None`. They generate orbital mutual
+information in the final tracked NO basis.
+They retain the source branch's reference-derived subspaces and L signs.
+`JKL_RECONSTRUCTION="pnof"` sets unfitted non-JKL entries to zero and uses
+`Gamma[p,p,p,p]=N_p`; `"hybrid"` retains reference values outside fitted slots.
+The prescribed PNOF diagonal is an approximation for general many-electron FCI.
+Shared occupation-only laws may not describe every non-JKL sign or orbital dependence.
+
+Run `python main.py` as usual. Raw/clean laws, tensors, PySR runs, and diagnostic
+plots are saved under `<molecule>_calculations/block_discovery/`, separated by
+regression mode, non-JKL strategy, joint-loss type, inter-block setting, and
+reconstruction. For joint elementwise non-JKL fits, the total complexity budget
+is `MAXSIZE * number_of_laws` to accommodate the additional expression trees.
+`RANDOM_STATE=0` makes each block search deterministic. Independent fits run
+concurrently in separate processes even with this seed; joint fits remain serial.
+For joint fits, `RANDOM_STATE=None` requests Julia multiprocessing. For independent
+fits, it also enables Julia multiprocessing within each fit when the CPU budget
+exceeds the number of laws.
+
+The main prediction and plots use the raw selected expression; constant rounding
+in the clean expression can change constraint violations. `plot_jkl_diagnosis`
+and `plot_block_regression` live in `synof/plotting_blocks.py`.
