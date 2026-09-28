@@ -123,10 +123,7 @@ def plot_jkl_diagnosis(basis=BASIS):
     for ax in axes[-1]:
         ax.set_xlabel("R (Å)")
     fig.suptitle(f"{mol_name}: exact non-JKL energy contributions")
-    fig.text(0.5, 0.015,
-             "First four panels share a scale; abcd and the sum share a separate scale. 1 mEh = 10⁻³ Hartree.",
-             ha="center", fontsize=9)
-    fig.tight_layout(rect=(0, 0.065, 1, 0.95))
+    fig.tight_layout(rect=(0, 0, 1, 0.95))
     for extension in ("png", "svg"):
         fig.savefig(os.path.join(plots_dir, f"nonjkl_type_contributions.{extension}"), dpi=300)
     plt.close(fig)
