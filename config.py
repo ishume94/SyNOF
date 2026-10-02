@@ -6,7 +6,7 @@ BASIS = "6-31g"
 
 # Geometry selection
 # Supported values for MOLECULE:
-#   H2, LiH, He2, Be2, H4_linear, H6_linear, H8_linear, H4_rect, H8_cube, H20_cube, H2O, NH3
+#   H2, LiH, He2, Be2, H4_linear, H6_linear, H8_linear, H4_rect, H8_cube, H20_cube, H2O, NH3, N2
 MOLECULE = "He2"
 
 # Geometry-specific parameters (R is used as the bond length/scale)
