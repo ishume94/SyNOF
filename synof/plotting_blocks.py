@@ -7,11 +7,12 @@ import pandas as pd
 import matplotlib.pyplot as plt
 from synof.config import BASIS
 from synof.template import TEMPLATE
-from synof.utils import get_molecule_name
+from synof.utils import PLOT_STYLE, get_molecule_name
 from synof.block_utils import energy_from_jkl, energy_from_nonjkl, reconstruct_jkl_rdm2
 from synof.calculations import _build_integrals_no
 
 
+@plt.rc_context(PLOT_STYLE)
 def plot_jkl_diagnosis(basis=BASIS):
     """Plot exact J/K/L and non-JKL contributions and their total-energy errors.
 
@@ -22,8 +23,8 @@ def plot_jkl_diagnosis(basis=BASIS):
     Adding their energy gives E_total_full, labeled JKL+non-JKL in the plots.
     Also resolves the non-JKL energy into aaab, aabc, abac, abbc and abcd
     contributions, including their symmetry equivalents. Saves four plots
-    and a CSV in the calculation's plots folder; the non-JKL type figure
-    is saved as PNG and SVG. Returns the energy table in Hartree.
+    as PNG and SVG and a CSV in the calculation's plots folder.
+    Returns the energy table in Hartree.
     """
     mol_name = get_molecule_name(TEMPLATE)
     base = f"{mol_name}_calculations"
@@ -76,6 +77,7 @@ def plot_jkl_diagnosis(basis=BASIS):
     plt.legend()
     plt.tight_layout()
     plt.savefig(os.path.join(plots_dir, "jkl_contributions.png"), dpi=300)
+    plt.savefig(os.path.join(plots_dir, "jkl_contributions.svg"), dpi=300)
     plt.close()
 
     plt.figure()
@@ -87,6 +89,7 @@ def plot_jkl_diagnosis(basis=BASIS):
     plt.legend()
     plt.tight_layout()
     plt.savefig(os.path.join(plots_dir, "jkl_energies.png"), dpi=300)
+    plt.savefig(os.path.join(plots_dir, "jkl_energies.svg"), dpi=300)
     plt.close()
 
     plt.figure()
@@ -98,13 +101,14 @@ def plot_jkl_diagnosis(basis=BASIS):
     plt.legend()
     plt.tight_layout()
     plt.savefig(os.path.join(plots_dir, "jkl_energy_error.png"), dpi=300)
+    plt.savefig(os.path.join(plots_dir, "jkl_energy_error.svg"), dpi=300)
     plt.close()
 
     patterns = ("aaab", "aabc", "abac", "abbc", "abcd")
     columns = [f"E_non_JKL_{pattern}" for pattern in patterns] + ["E_non_JKL"]
     labels = [rf"$\Gamma_{{{pattern}}}$" for pattern in patterns] + ["Sum of all five types"]
     colors = ("#0072B2", "#D55E00", "#009E73", "#CC79A7", "#6A51A3", "#222222")
-    fig, axes = plt.subplots(2, 3, figsize=(12, 7), sharex=True)
+    fig, axes = plt.subplots(2, 3, figsize=(16, 9), sharex=True)
     for ax, column, label, color in zip(axes.flat, columns, labels, colors):
         energy = 1000.0 * data[column]
         ax.plot(data["R"], energy, color=color, linewidth=2)
@@ -113,7 +117,7 @@ def plot_jkl_diagnosis(basis=BASIS):
         ax.set_ylabel("Energy contribution (mEh)")
         ax.grid(alpha=0.25)
         ax.text(0.03, 0.05, f"max |E| = {energy.abs().max():.3g} mEh",
-                transform=ax.transAxes, fontsize=9,
+                transform=ax.transAxes, fontsize=12,
                 bbox=dict(facecolor="white", edgecolor="none", alpha=0.85))
     for group in (axes.ravel()[:4], axes.ravel()[4:]):
         limits = (min(ax.get_ylim()[0] for ax in group),
@@ -131,6 +135,7 @@ def plot_jkl_diagnosis(basis=BASIS):
     return data
 
 
+@plt.rc_context(PLOT_STYLE)
 def plot_block_regression(results, basis=BASIS):
     """Compare raw/clean block reconstructions, energies, trace and PSD margins."""
     from synof.analysis import compute_energy_from_fci_2rdm, compute_energy_from_predicted_2rdm
@@ -161,6 +166,7 @@ def plot_block_regression(results, basis=BASIS):
     plt.legend()
     plt.tight_layout()
     plt.savefig(os.path.join(plots, "block_energies.png"), dpi=300)
+    plt.savefig(os.path.join(plots, "block_energies.svg"), dpi=300)
     plt.close()
     for quantity, ylabel in (("error", "Energy difference from FCI (Hartree)"),
                               ("trace_error", "Tr(Γ) − N(N−1)"),
@@ -174,5 +180,6 @@ def plot_block_regression(results, basis=BASIS):
         plt.legend()
         plt.tight_layout()
         plt.savefig(os.path.join(plots, f"block_{quantity}.png"), dpi=300)
+        plt.savefig(os.path.join(plots, f"block_{quantity}.svg"), dpi=300)
         plt.close()
     return data

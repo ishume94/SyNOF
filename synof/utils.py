@@ -1,6 +1,21 @@
 import re 
 from collections import Counter
 
+
+# Shared by the plotting routines, including standalone convergence plots.
+PLOT_STYLE = {
+    "font.size": 14,
+    "axes.labelsize": 18,
+    "axes.titlesize": 18,
+    "xtick.labelsize": 14,
+    "ytick.labelsize": 14,
+    "legend.fontsize": 14,
+    "figure.titlesize": 20,
+    "figure.figsize": (9, 6),
+    "svg.fonttype": "none",
+}
+
+
 def get_molecule_name_from_geometry(geometry_string):
     """
     Extract molecule name from an atom geometry string.

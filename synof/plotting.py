@@ -13,7 +13,7 @@ from synof.analysis import (
     compute_frobenius_diff,
 )
 from synof.template import TEMPLATE
-from synof.utils import get_molecule_name
+from synof.utils import PLOT_STYLE, get_molecule_name
 
 
 
@@ -203,6 +203,7 @@ def _compute_trace_diagnostics(rdm2_tensor, trace_targets, tol):
     return trace_flags, traces, abs_errors
 
 
+@plt.rc_context(PLOT_STYLE)
 def plot_predicted_energy_sdp(Yhat_tensor, basis=BASIS, tol=RDM2_SDP_TOL):
     """
     Plot E(predicted 2-RDM) vs R, colored by SDP status.
@@ -230,6 +231,7 @@ def plot_predicted_energy_sdp(Yhat_tensor, basis=BASIS, tol=RDM2_SDP_TOL):
     plt.tight_layout()
     plot_path = os.path.join(plots_dir, "predicted_energy_sdp.png")
     plt.savefig(plot_path, dpi=300)
+    plt.savefig(os.path.splitext(plot_path)[0] + ".svg", dpi=300)
     plt.close()
     print(f"Saved: {plot_path}")
 
@@ -256,6 +258,7 @@ def plot_predicted_energy_sdp(Yhat_tensor, basis=BASIS, tol=RDM2_SDP_TOL):
     plt.tight_layout()
     fci_plot_path = os.path.join(plots_dir, "fci_energy_sdp.png")
     plt.savefig(fci_plot_path, dpi=300)
+    plt.savefig(os.path.splitext(fci_plot_path)[0] + ".svg", dpi=300)
     plt.close()
     print(f"Saved: {fci_plot_path}")
 
@@ -308,6 +311,7 @@ def plot_predicted_energy_sdp(Yhat_tensor, basis=BASIS, tol=RDM2_SDP_TOL):
     print(f"Saved: {trace_diag_path}")
 
 
+@plt.rc_context(PLOT_STYLE)
 def plot_thresholded_fci_energy_and_error(
     R_values, E_fci_ref, E_thresholded, threshold, plots_dir=None, output_tag=""
 ):
@@ -344,6 +348,7 @@ def plot_thresholded_fci_energy_and_error(
         f"threshold_cleanup_{_threshold_tag(threshold)}{output_tag}_energies.png",
     )
     plt.savefig(energy_plot_path, dpi=300)
+    plt.savefig(os.path.splitext(energy_plot_path)[0] + ".svg", dpi=300)
     plt.close()
 
     plt.figure()
@@ -362,10 +367,12 @@ def plot_thresholded_fci_energy_and_error(
         f"threshold_cleanup_{_threshold_tag(threshold)}{output_tag}_errors.png",
     )
     plt.savefig(error_plot_path, dpi=300)
+    plt.savefig(os.path.splitext(error_plot_path)[0] + ".svg", dpi=300)
     plt.close()
     return energy_plot_path, error_plot_path
 
 
+@plt.rc_context(PLOT_STYLE)
 def plot_thresholded_fci_pruning_fraction(
     R_values, zeroed_fraction, threshold, plots_dir=None, output_tag=""
 ):
@@ -390,6 +397,7 @@ def plot_thresholded_fci_pruning_fraction(
         f"threshold_cleanup_{_threshold_tag(threshold)}{output_tag}_fraction.png",
     )
     plt.savefig(plot_path, dpi=300)
+    plt.savefig(os.path.splitext(plot_path)[0] + ".svg", dpi=300)
     plt.close()
     return plot_path
 
@@ -401,6 +409,7 @@ def _initialize_plot_worker(rc_params):
     matplotlib.rcParams.update(rc_params)
 
 
+@plt.rc_context(PLOT_STYLE)
 def _render_rdm_element(indices, R_values, fci_values, pred_values, equation,
                        elements_dir, diagonal=False):
     p, q, r, s = indices
@@ -411,15 +420,15 @@ def _render_rdm_element(indices, R_values, fci_values, pred_values, equation,
     try:
         ax.plot(R_values, fci_values, '-', label='FCI', linewidth=4)
         ax.plot(R_values, pred_values, '--', label='SyNOF', linewidth=4)
-        ax.set_xlabel('R (Å)', fontsize=12)
-        ax.set_ylabel(f'$\\Gamma_{{{p}{q}{r}{s}}}$', fontsize=14)
+        ax.set_xlabel('R (Å)')
+        ax.set_ylabel(f'$\\Gamma_{{{p}{q}{r}{s}}}$')
         if equation_short:
             ax.set_title(f'$\\Gamma_{{{p}{q}{r}{s}}}$\n{equation_short}',
-                         fontsize=11 if diagonal else 10, pad=15)
+                         fontsize=14, pad=15)
         else:
             label = 'Diagonal 2-RDM Element' if diagonal else '2-RDM Element'
-            ax.set_title(f'{label} $\\Gamma_{{{p}{q}{r}{s}}}$', fontsize=14)
-        ax.legend(fontsize=11)
+            ax.set_title(f'{label} $\\Gamma_{{{p}{q}{r}{s}}}$')
+        ax.legend()
         ax.grid(True, alpha=0.3)
         fig.tight_layout()
         prefix = 'rdm_diagonal' if diagonal else 'rdm_element'
@@ -602,6 +611,7 @@ def plot_diagonal_rdm_elements_only(Yhat_tensor, eq_tensor=None, basis=BASIS):
         print(f"  Full equations saved as .txt files alongside plots")
 
 
+@plt.rc_context(PLOT_STYLE)
 def plot_selected_rdm_elements(Yhat_tensor, element_indices=None, basis=BASIS):
     """
     Plot specific 2-RDM elements.
@@ -669,10 +679,10 @@ def plot_selected_rdm_elements(Yhat_tensor, element_indices=None, basis=BASIS):
         plt.figure(figsize=(8, 6))
         plt.plot(R_values, fci_values, '-', label='FCI', linewidth=4)
         plt.plot(R_values, pred_values, '--', label='SyNOF', linewidth=4)
-        plt.xlabel('R (Å)', fontsize=12)
-        plt.ylabel(f'$\\Gamma_{{{p}{q}{r}{s}}}$', fontsize=14)
-        plt.title(f'2-RDM Element $\\Gamma_{{{p}{q}{r}{s}}}$', fontsize=14)
-        plt.legend(fontsize=11)
+        plt.xlabel('R (Å)')
+        plt.ylabel(f'$\\Gamma_{{{p}{q}{r}{s}}}$')
+        plt.title(f'2-RDM Element $\\Gamma_{{{p}{q}{r}{s}}}$')
+        plt.legend()
         plt.grid(True, alpha=0.3)
         plt.tight_layout()
         
@@ -685,6 +695,7 @@ def plot_selected_rdm_elements(Yhat_tensor, element_indices=None, basis=BASIS):
     
     print(f"\n✓ All {len(element_indices)} plots saved in: {elements_dir}")
 
+@plt.rc_context(PLOT_STYLE)
 def plot_energies_and_frobenius(Yhat_tensor, eq_tensor=None, basis=BASIS, plot_all_elements=True):
     """
     Produces:
@@ -724,6 +735,7 @@ def plot_energies_and_frobenius(Yhat_tensor, eq_tensor=None, basis=BASIS, plot_a
     plt.tight_layout()
     plot_path = os.path.join(plots_dir, "energies_comparison.png")
     plt.savefig(plot_path, dpi=300)
+    plt.savefig(os.path.splitext(plot_path)[0] + ".svg", dpi=300)
     plt.close()
     print(f"Saved: {plot_path}")
 
@@ -735,6 +747,7 @@ def plot_energies_and_frobenius(Yhat_tensor, eq_tensor=None, basis=BASIS, plot_a
     plt.tight_layout()
     plot_path = os.path.join(plots_dir, "frobenius_comparison.png")
     plt.savefig(plot_path, dpi=300)
+    plt.savefig(os.path.splitext(plot_path)[0] + ".svg", dpi=300)
     plt.close()
     print(f"Saved: {plot_path}")
 
@@ -748,6 +761,7 @@ def plot_energies_and_frobenius(Yhat_tensor, eq_tensor=None, basis=BASIS, plot_a
     plt.tight_layout()
     plot_path = os.path.join(plots_dir, "Sanity_Check.png")
     plt.savefig(plot_path, dpi=300)
+    plt.savefig(os.path.splitext(plot_path)[0] + ".svg", dpi=300)
     plt.close()
     print(f"Saved: {plot_path}")
 
@@ -761,6 +775,7 @@ def plot_energies_and_frobenius(Yhat_tensor, eq_tensor=None, basis=BASIS, plot_a
     plt.tight_layout()
     plot_path = os.path.join(plots_dir, "Errors.png")
     plt.savefig(plot_path, dpi=300)
+    plt.savefig(os.path.splitext(plot_path)[0] + ".svg", dpi=300)
     plt.close()
     print(f"Saved: {plot_path}")
 
@@ -774,6 +789,7 @@ def plot_energies_and_frobenius(Yhat_tensor, eq_tensor=None, basis=BASIS, plot_a
     plt.tight_layout()
     plot_path = os.path.join(plots_dir, "Error-Sanity.png")
     plt.savefig(plot_path, dpi=300)
+    plt.savefig(os.path.splitext(plot_path)[0] + ".svg", dpi=300)
     plt.close()
     print(f"Saved: {plot_path}")
     

@@ -44,6 +44,9 @@ JKL_BLOCK_SCALE_NORM = True
 JKL_BLOCK_SCALE_FLOOR = 1e-2
 JKL_RECONSTRUCTION = "pnof"  # "pnof" or "hybrid" (reference outside fitted slots)
 JKL_BLOCK_OUTPUT_SUBDIR = "jkl_blocks"
+# Save loss versus search iterations and generate PNG/SVG convergence plots.
+BLOCK_CONVERGENCE = True
+BLOCK_CONVERGENCE_INTERVAL = 1  # Average iterations per population between snapshots.
 # Block searches use these options; Trace_penalties always uses complete data.
 BATCHING = True
 BATCH_SIZE = 2000

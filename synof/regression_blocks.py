@@ -24,6 +24,7 @@ from synof.regression import (
 )
 from synof.template import TEMPLATE
 from synof.utils import get_molecule_name
+from synof.convergence import ConvergenceLoggerSpec, plot_block_convergence
 
 
 def validate_block_config():
@@ -47,6 +48,10 @@ def validate_block_config():
         raise ValueError("JKL_BLOCK_SCALE_FLOOR must be in (0, 1].")
     if cfg.DENOISE or cfg.SELECT_K_FEATURES is not None:
         raise ValueError("Block fits require DENOISE=False and SELECT_K_FEATURES=None.")
+    if getattr(cfg, "BLOCK_CONVERGENCE", False):
+        interval = getattr(cfg, "BLOCK_CONVERGENCE_INTERVAL", 1)
+        if isinstance(interval, bool) or not isinstance(interval, int) or interval < 1:
+            raise ValueError("BLOCK_CONVERGENCE_INTERVAL must be a positive integer.")
 
 
 def _geometry_folders(n_data):
@@ -300,6 +305,47 @@ def _parse_joint_equation(text, jobs):
     return equations
 
 
+def _write_pareto_front(model, path, label=None, mode="w", *, jobs=None):
+    """Save all retained candidates with PySR's search loss and complexity.
+
+    Pass ``jobs`` to name the laws in each joint template candidate; its loss
+    and complexity belong to the complete template. Independent fits append
+    separate sections using ``label`` and ``mode='a'``. Only the selected
+    candidate is used for reconstruction and diagnostic plots.
+    Returns the path, or None if the model has no equations.
+    """
+    if model is None:
+        return None
+    try:
+        model.refresh()
+    except Exception:
+        # Keep the in-memory front if the saved PySR files are unavailable.
+        pass
+    eqs = getattr(model, "equations_", None)
+    if isinstance(eqs, list):
+        eqs = eqs[0] if eqs else None
+    if eqs is None or len(eqs) == 0:
+        return None
+    with open(path, mode, encoding="utf-8") as stream:
+        if mode == "w":
+            stream.write("# Pareto front: all retained PySR candidates.\n")
+            stream.write("# Loss and complexity are those of the search objective; "
+                         "joint values refer to the complete template.\n")
+            stream.write("# Selected equations: block_equations.log.\n")
+        if label:
+            stream.write(f"\n=== {label} ===\n")
+        for _, row in eqs.iterrows():
+            stream.write(f"\ncomplexity {int(row['complexity']):3d}   "
+                         f"loss = {float(row['loss']):.6e}\n")
+            text = str(row["equation"])
+            if jobs is not None:
+                for key, expression in _parse_joint_equation(text, jobs).items():
+                    stream.write(f"    Delta[{key}] = {expression}\n")
+            else:
+                stream.write(f"    {text}\n")
+    return path
+
+
 def _snap_equation(text):
     expression = sp.sympify(text, locals=cfg.EXTRA_SYMPY_MAPPINGS)
     changes = {}
@@ -370,6 +416,10 @@ def _fit_independent_block(key, X, y, names, options, settings):
         setattr(cfg, name, value)
     X = np.column_stack((X, 1-X))
     names = names + [name.replace("n_", "h_") for name in names]
+    if getattr(cfg, "BLOCK_CONVERGENCE", False):
+        history = Path(options["output_directory"]).parent/"convergence"/f"{key}.csv"
+        options = dict(options, worker_imports=["SyNOFConvergence"], logger_spec=ConvergenceLoggerSpec(
+            str(history), getattr(cfg, "BLOCK_CONVERGENCE_INTERVAL", 1)))
     model = _fit_symbolic_regression(X, y, feature_names=names,
                                     occupation_preference=False, run_id=key, **options)
     predictions = np.asarray(model.predict(X)).reshape(-1)
@@ -380,7 +430,7 @@ def _fit_independent_block(key, X, y, names, options, settings):
 
 
 def run_block_regression(output_dir=None):
-    """Return block fit metadata, the raw reconstructed Gamma, and its equations."""
+    """Return block fit metadata, Gamma and equations; save block_pareto.log."""
     validate_block_config()
     n_data, gamma, norb = load_regression_data(include_integrals=False)
     n_data = np.clip(n_data, 0.0, 2.0)
@@ -407,6 +457,7 @@ def run_block_regression(output_dir=None):
     outdir = Path(output_dir or Path(f"{get_molecule_name(TEMPLATE)}_calculations")/
                   "block_discovery"/cfg.JKL_BLOCK_OUTPUT_SUBDIR/tag)
     outdir.mkdir(parents=True, exist_ok=True)
+    front_path = outdir/"block_pareto.log"
     options = dict(batching=cfg.BATCHING, batch_size=cfg.BATCH_SIZE,
                    parallelism="serial" if cfg.RANDOM_STATE is not None else "multiprocessing",
                    deterministic=cfg.RANDOM_STATE is not None,
@@ -419,6 +470,11 @@ def run_block_regression(output_dir=None):
     equations, models = {}, {}
     if jobs and cfg.JKL_JOINT_LOSS:
         from pysr import TemplateExpressionSpec
+        if getattr(cfg, "BLOCK_CONVERGENCE", False):
+            options["worker_imports"] = ["SyNOFConvergence"]
+            options["logger_spec"] = ConvergenceLoggerSpec(
+                str(outdir/"convergence"/"joint.csv"),
+                getattr(cfg, "BLOCK_CONVERGENCE_INTERVAL", 1))
         X,y,weights,names,combine = joint_block_dataset(jobs)
         spec = TemplateExpressionSpec(expressions=[j["tag"] for j in jobs.values()],
                                       variable_names=names, combine=combine)
@@ -434,6 +490,7 @@ def run_block_regression(output_dir=None):
             print(f"Joint element laws: total complexity budget {options['maxsize']} ({cfg.MAXSIZE} times {len(jobs)} laws).")
         model = _fit_symbolic_regression(X, y, feature_names=names, weights=weights,
                                         occupation_preference=False, run_id="joint", **options)
+        _write_pareto_front(model, front_path, label="joint", jobs=jobs)
         models["joint"] = model
         equations = _parse_joint_equation(best_equation_strings(model)[0], jobs)
         numeric_predictions = np.asarray(model.predict(X)).reshape(-1)
@@ -476,9 +533,12 @@ def run_block_regression(output_dir=None):
             finally:
                 pool.shutdown(wait=True, kill_workers=len(fitted) != len(jobs))
             # Completion order must not change the tensor-slot mapping.
+            front_mode = "w"
             for key in jobs:
                 model, prediction, equation = cloudpickle.loads(fitted[key])
                 model.set_params(extra_sympy_mappings=cfg.EXTRA_SYMPY_MAPPINGS)
+                if _write_pareto_front(model, front_path, label=key, mode=front_mode):
+                    front_mode = "a"
                 models[key] = model
                 separate_predictions.append(prediction)
                 equations[key] = equation
@@ -526,5 +586,7 @@ def run_block_regression(output_dir=None):
         for key in equations:
             stream.write(f"Delta[{key}] = {equations[key]}\nDelta_clean[{key}] = {clean[key]}\n")
     print(f"Saved block regression to {outdir}")
+    if models and getattr(cfg, "BLOCK_CONVERGENCE", False):
+        plot_block_convergence(outdir, fits=models)
     results["models"] = models
     return results, raw_gamma, _equation_tensor(norb, jobs, equations, same_pair)

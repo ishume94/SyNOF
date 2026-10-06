@@ -171,3 +171,24 @@ exceeds the number of laws.
 The main prediction and plots use the raw selected expression; constant rounding
 in the clean expression can change constraint violations. `plot_jkl_diagnosis`
 and `plot_block_regression` live in `synof/plotting_blocks.py`.
+
+`BLOCK_CONVERGENCE=True` saves retained candidates during each block search to
+`<block output directory>/convergence/<fit>.csv`, then generates
+`plots/convergence_<fit>.png` and `.svg`. The x-axis is completed population
+iterations divided by the number of populations (the same budget as
+`NITERATIONS`); it is not a mutation count. `BLOCK_CONVERGENCE_INTERVAL` controls
+the snapshot interval; the first and final observed states are also saved.
+The logarithmic y-axis is the full-dataset search loss, including any block
+weights or trace/PSD penalties, not an energy error or held-out validation loss.
+Gray points show retained candidates; shading follows the best recorded loss,
+and the red circle marks its first recorded occurrence. This can differ from
+the expression selected by `MODEL_SELECTION`. Independent fits have separate
+histories and plots. Set `BLOCK_CONVERGENCE=False` to disable this recording.
+
+Replot saved histories without rerunning PySR (also useful after interruption):
+
+```bash
+python -m synof.convergence <block-output-directory>
+```
+
+Existing Pareto logs cannot recover the search history of previous runs.
