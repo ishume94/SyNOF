@@ -4,7 +4,17 @@ setup(
     name='synof',
     version='0.1.0',
     packages=find_packages(),
-    install_requires=[],  # list dependencies here, e.g., ['numpy']
+    install_requires=[
+        'joblib',
+        'matplotlib',
+        'natsort',
+        'numpy',
+        'pandas',
+        'plotly',
+        'pyscf',
+        'pysr>=2.5.1',
+        'sympy',
+    ],
     author='Isaac Huidobro-Meezs, Alexandre De Camargo',
     author_email='huidobri@mcmaster.ca',
     description='Symbolic regression for natural orbital functionals (Sy-NOF) from Full CI 2-RDMs',
