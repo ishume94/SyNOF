@@ -172,6 +172,15 @@ The main prediction and plots use the raw selected expression; constant rounding
 in the clean expression can change constraint violations. `plot_jkl_diagnosis`
 and `plot_block_regression` live in `synof/plotting_blocks.py`.
 
+If independent fits finish but postprocessing fails, use
+`run_block_regression(load_saved=True)` in place of `run_block_regression()` in
+`main.py`, then run it from the original calculation directory with the original
+config and input data. This loads the saved `pysr_runs/<block>/` checkpoints (or
+hall-of-fame CSVs), skips the symbolic searches, and regenerates the block
+results. An explicit `output_dir` selects a different saved block directory.
+Missing fits raise an error; they are not retrained. This recovery option requires
+`JKL_JOINT_LOSS=False`. Restore the original call before starting a new search.
+
 `BLOCK_CONVERGENCE=True` saves retained candidates during each block search to
 `<block output directory>/convergence/<fit>.csv`, then generates
 `plots/convergence_<fit>.png` and `.svg`. The x-axis is completed population

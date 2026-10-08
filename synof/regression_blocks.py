@@ -367,7 +367,9 @@ def evaluate_block_equations(equations, jobs):
         symbols = {name: sp.Symbol(name) for name in names}
         holes = {name.replace("n_", "h_"): 1-symbols[name] for name in names}
         expression = sp.sympify(equations[key], locals={**cfg.EXTRA_SYMPY_MAPPINGS, **symbols, **holes})
-        func = sp.lambdify(list(symbols.values()), expression, "numpy")
+        # Match PySR's export backend: defaults include SciPy special functions
+        # (e.g. vectorized erf), which NumPy alone can map to scalar math calls.
+        func = sp.lambdify(list(symbols.values()), expression)
         values = np.asarray(func(*job["X"].T), dtype=float)
         values = np.broadcast_to(values, job["y"].shape)
         if not np.all(np.isfinite(values)):
@@ -429,9 +431,35 @@ def _fit_independent_block(key, X, y, names, options, settings):
     return cloudpickle.dumps((model, predictions, equation))
 
 
-def run_block_regression(output_dir=None):
-    """Return block fit metadata, Gamma and equations; save block_pareto.log."""
+def _load_independent_block(run_directory, job):
+    """Recover a saved independent fit, including CSV-only PySR outputs."""
+    from pysr import PySRRegressor
+
+    names = job["names"] + [name.replace("n_", "h_") for name in job["names"]]
+    options = {"extra_sympy_mappings": cfg.EXTRA_SYMPY_MAPPINGS}
+    if not (run_directory / "checkpoint.pkl").is_file():
+        options.update(binary_operators=cfg.BINARY_OPERATORS,
+                       unary_operators=cfg.CUSTOM_OPERATORS,
+                       model_selection=cfg.MODEL_SELECTION,
+                       n_features_in=len(names), feature_names_in=names)
+    model = PySRRegressor.from_file(run_directory=str(run_directory), **options)
+    # Refresh the final hall of fame, including after moving a saved run.
+    model.refresh(run_directory=str(run_directory))
+    if list(model.feature_names_in_) != names:
+        raise ValueError(f"Saved block features do not match the current dataset: {run_directory}")
+    X = np.column_stack((job["X"], 1-job["X"]))
+    return model, np.asarray(model.predict(X)).reshape(-1), best_equation_strings(model)[0]
+
+
+def run_block_regression(output_dir=None, *, load_saved=False):
+    """Return block fit metadata, Gamma and equations; save block_pareto.log.
+
+    ``load_saved=True`` skips search and recovers independent fits from
+    ``output_dir/pysr_runs``. Use the original run's config and input data.
+    """
     validate_block_config()
+    if load_saved and cfg.JKL_JOINT_LOSS:
+        raise ValueError("load_saved currently requires independent block fits (JKL_JOINT_LOSS=False).")
     n_data, gamma, norb = load_regression_data(include_integrals=False)
     n_data = np.clip(n_data, 0.0, 2.0)
     if not check_rdm2_symmetry(gamma)[0]:
@@ -468,7 +496,19 @@ def run_block_regression(output_dir=None):
     if "sqrt" in cfg.CUSTOM_OPERATORS:
         options["nested_constraints"] = {"sqrt": {"sqrt": 0}}
     equations, models = {}, {}
-    if jobs and cfg.JKL_JOINT_LOSS:
+    if load_saved:
+        separate_predictions = []
+        front_mode = "w"
+        for key, job in jobs.items():
+            model, prediction, equation = _load_independent_block(outdir/"pysr_runs"/key, job)
+            if _write_pareto_front(model, front_path, label=key, mode=front_mode):
+                front_mode = "a"
+            models[key] = model
+            separate_predictions.append(prediction)
+            equations[key] = equation
+            print(f"Loaded independent block fit: {key}")
+        numeric_predictions = np.concatenate(separate_predictions) if jobs else np.empty(0)
+    elif jobs and cfg.JKL_JOINT_LOSS:
         from pysr import TemplateExpressionSpec
         if getattr(cfg, "BLOCK_CONVERGENCE", False):
             options["worker_imports"] = ["SyNOFConvergence"]
