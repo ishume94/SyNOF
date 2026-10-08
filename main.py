@@ -30,7 +30,7 @@ if __name__ == "__main__":
     if REGRESSION_MODE == "element":
         model, Yhat_tensor, eq_tensor = run_regression()
     else:
-        model, Yhat_tensor, eq_tensor = run_block_regression()
+        model, Yhat_tensor, eq_tensor = run_block_regression() #run_block_regression(load_saved=True) #Use for saved results or in case something failed!!
         plot_block_regression(model)
 
     # Save regression results
